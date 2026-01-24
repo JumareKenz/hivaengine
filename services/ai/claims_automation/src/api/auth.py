@@ -38,57 +38,90 @@ class TokenData(BaseModel):
 def create_access_token(user: User) -> str:
     """Create JWT access token"""
     expire = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
-    
+
     to_encode = {
         "user_id": user.user_id,
         "username": user.username,
         "roles": user.roles,
-        "exp": expire
+        "exp": int(expire.timestamp())  # Explicit UNIX timestamp per JWT spec
     }
-    
+
     encoded_jwt = jwt.encode(
         to_encode,
         settings.JWT_SECRET_KEY,
         algorithm=settings.JWT_ALGORITHM
     )
-    
+
     return encoded_jwt
 
 
 def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)) -> TokenData:
     """
     Verify JWT token.
-    
+
     Raises:
         HTTPException: If token is invalid or expired
     """
     token = credentials.credentials
-    
+
     try:
+        # PyJWT validates exp automatically and raises ExpiredSignatureError if expired
         payload = jwt.decode(
             token,
             settings.JWT_SECRET_KEY,
             algorithms=[settings.JWT_ALGORITHM]
         )
-        
-        token_data = TokenData(
-            user_id=payload["user_id"],
-            username=payload["username"],
-            roles=payload.get("roles", []),
-            exp=datetime.fromtimestamp(payload["exp"])
-        )
-        
-        # Check expiration
-        if token_data.exp < datetime.utcnow():
+
+        # Extract claims safely (no KeyError on missing claims)
+        user_id = payload.get("user_id")
+        username = payload.get("username")
+        roles = payload.get("roles", [])
+        exp = payload.get("exp")
+
+        # Validate required claims exist and have correct types
+        if not user_id or not isinstance(user_id, str):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token expired"
+                detail="Invalid authentication token"
             )
-        
+
+        if not username or not isinstance(username, str):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token"
+            )
+
+        if not isinstance(roles, list):
+            roles = []
+
+        if exp is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token"
+            )
+
+        token_data = TokenData(
+            user_id=user_id,
+            username=username,
+            roles=roles,
+            exp=datetime.fromtimestamp(exp)
+        )
+
         return token_data
-        
-    except jwt.InvalidTokenError as e:
-        logger.error(f"Invalid token: {e}")
+
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token expired"
+        )
+    except jwt.InvalidTokenError:
+        logger.warning("JWT validation failed")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token"
+        )
+    except (ValueError, TypeError):
+        # Handle malformed payload (e.g., invalid timestamp)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication token"
