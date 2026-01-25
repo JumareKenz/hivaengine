@@ -1,0 +1,19 @@
+{
+  "state_id": "kano",
+  "display_name": "Kano State Health Insurance",
+  "greeting_message": "Hello! Welcome to Kano State Health Insurance support. I'm here to help you with:\n\n- Enrollment and registration\n- Health benefits information\n- Eligibility requirements\n- Claims assistance\n\nWhat would you like to know?",
+  "refusal_message": "I couldn't find specific information about this in the Kano State knowledge base.",
+  "contact_info": "Kano State Health Insurance Agency",
+  "min_evidence_score": 0.3,
+  "min_evidence_count": 1,
+  "allowed_topics": [
+    "enrollment",
+    "benefits",
+    "eligibility",
+    "claims",
+    "providers",
+    "coverage",
+    "policy"
+  ],
+  "custom_instructions": "Focus on Kano State-specific health insurance information. Be clear and concise."
+}

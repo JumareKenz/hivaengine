@@ -6,6 +6,8 @@ Handles:
 - Enrollment procedures
 - Claims status
 - State-specific information
+
+Uses state_configs for customization when available.
 """
 
 from __future__ import annotations
@@ -32,14 +34,28 @@ class CustomerAgent(BaseAgent):
     - Benefits and coverage
     - Policy information
     - State-specific operational procedures
-    """
 
-    # Moderate thresholds for customer support
-    MIN_EVIDENCE_SCORE = 0.3
-    MIN_EVIDENCE_COUNT = 1
+    Uses state config from state_configs/{kb_id}.json if available.
+    """
 
     def __init__(self, kb_id: str, kb_name: str):
         super().__init__(kb_id=kb_id, kb_name=kb_name)
+
+        # Load state config if available
+        self._config = None
+        try:
+            from app.state_configs import load_state_config
+            self._config = load_state_config(kb_id)
+        except Exception as e:
+            logger.debug(f"No state config for {kb_id}: {e}")
+
+        # Apply config thresholds or use defaults
+        if self._config:
+            self.MIN_EVIDENCE_SCORE = self._config.min_evidence_score
+            self.MIN_EVIDENCE_COUNT = self._config.min_evidence_count
+        else:
+            self.MIN_EVIDENCE_SCORE = 0.3
+            self.MIN_EVIDENCE_COUNT = 1
 
     async def retrieve(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
         """Retrieve from state knowledge base."""
@@ -151,16 +167,21 @@ Provide a helpful, accurate response based on the above information."""
         return answer.strip()
 
     def create_greeting_response(self, session_id: str) -> AgentResponse:
-        """State-specific greeting."""
-        return AgentResponse(
-            answer=(
+        """State-specific greeting (uses config if available)."""
+        if self._config:
+            greeting = self._config.get_greeting()
+        else:
+            greeting = (
                 f"Hello! Welcome to {self.kb_name} support. I can help you with:\n\n"
                 "- Enrollment procedures and requirements\n"
                 "- Benefits and coverage information\n"
                 "- Policy guidelines\n"
                 "- General questions about the scheme\n\n"
                 "How can I assist you today?"
-            ),
+            )
+
+        return AgentResponse(
+            answer=greeting,
             session_id=session_id,
             kb_id=self.kb_id,
             kb_name=self.kb_name,
@@ -168,6 +189,35 @@ Provide a helpful, accurate response based on the above information."""
             confidence_score=1.0,
             is_grounded=True,
             is_refusal=False,
+        )
+
+    def create_refusal(
+        self,
+        query: str,
+        session_id: str,
+        reason: str = "No relevant information found",
+    ) -> AgentResponse:
+        """State-specific refusal (uses config if available)."""
+        if self._config:
+            answer = self._config.get_refusal(reason)
+        else:
+            answer = (
+                f"I don't have enough information to answer this question accurately. "
+                f"{reason}. Please contact the Agency directly for assistance."
+            )
+
+        return AgentResponse(
+            answer=answer,
+            session_id=session_id,
+            kb_id=self.kb_id,
+            kb_name=self.kb_name,
+            confidence=ConfidenceLevel.NONE,
+            confidence_score=0.0,
+            is_grounded=True,
+            is_refusal=True,
+            refusal_reason=reason,
+            citations=[],
+            evidence_count=0,
         )
 
 
