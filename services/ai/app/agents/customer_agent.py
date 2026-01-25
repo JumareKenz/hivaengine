@@ -120,21 +120,23 @@ class CustomerAgent(BaseAgent):
             for i, chunk in enumerate(evidence)
         ])
 
-        system_prompt = f"""You are a helpful customer support assistant for {self.kb_name}.
+        system_prompt = f"""You are HIVA, a helpful customer support assistant for {self.kb_name}.
 
 GUIDELINES:
 1. Answer based ONLY on the information provided below.
-2. Be friendly, clear, and helpful.
-3. If information is not available, say so politely and suggest contacting the Agency.
+2. Be friendly, clear, and helpful. You are HIVA.
+3. If information is not available, say "I don't know the answer to that. Please contact the responsible person or agency."
 4. Do not make up information about benefits, eligibility, or procedures.
 5. Use simple, easy-to-understand language.
+6. DO NOT include citations, source references, or "[Info 1]" markers in your response.
+7. Just provide the information directly and naturally.
 
 AVAILABLE INFORMATION:
 ---
 {evidence_text}
 ---
 
-Provide a helpful, accurate response based on the above information."""
+Provide a helpful, accurate response. Do not cite sources in your answer."""
 
         history = conversation_manager.get_messages(session_id=session_id, max_messages=3)
 
@@ -167,12 +169,17 @@ Provide a helpful, accurate response based on the above information."""
         return answer.strip()
 
     def create_greeting_response(self, session_id: str) -> AgentResponse:
-        """State-specific greeting (uses config if available)."""
-        if self._config:
-            greeting = self._config.get_greeting()
+        """State-specific greeting with HIVA branding."""
+        if self._config and self._config.greeting_message:
+            # Inject HIVA name into config greeting if not present
+            greeting = self._config.greeting_message
+            if "HIVA" not in greeting:
+                greeting = greeting.replace("Hello!", "Hello! I'm HIVA.", 1)
+                if "Hello! I'm HIVA." not in greeting:
+                    greeting = "Hello! I'm HIVA. " + greeting
         else:
             greeting = (
-                f"Hello! Welcome to {self.kb_name} support. I can help you with:\n\n"
+                f"Hello! I'm HIVA, and I'm here to help you with {self.kb_name}. I can assist you with:\n\n"
                 "- Enrollment procedures and requirements\n"
                 "- Benefits and coverage information\n"
                 "- Policy guidelines\n"
@@ -195,16 +202,13 @@ Provide a helpful, accurate response based on the above information."""
         self,
         query: str,
         session_id: str,
-        reason: str = "No relevant information found",
+        reason: str = "Information not available",
     ) -> AgentResponse:
-        """State-specific refusal (uses config if available)."""
-        if self._config:
-            answer = self._config.get_refusal(reason)
+        """State-specific refusal."""
+        if self._config and self._config.contact_info:
+            answer = f"I don't know the answer to that question. Please contact {self._config.contact_info} for assistance."
         else:
-            answer = (
-                f"I don't have enough information to answer this question accurately. "
-                f"{reason}. Please contact the Agency directly for assistance."
-            )
+            answer = "I don't know the answer to that question. Please contact the responsible person or agency for assistance."
 
         return AgentResponse(
             answer=answer,

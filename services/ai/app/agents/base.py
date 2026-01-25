@@ -120,11 +120,11 @@ class BaseAgent(ABC):
         self,
         query: str,
         session_id: str,
-        reason: str = "Insufficient evidence in knowledge base",
+        reason: str = "Information not available",
     ) -> AgentResponse:
         """Create a safe refusal response."""
         return AgentResponse(
-            answer=f"I don't have enough information to answer this question accurately. {reason}. Please consult with a specialist or contact the Agency directly.",
+            answer="I don't know the answer to that question. Please contact the responsible person or agency for assistance.",
             session_id=session_id,
             kb_id=self.kb_id,
             kb_name=self.kb_name,
@@ -140,7 +140,7 @@ class BaseAgent(ABC):
     def create_greeting_response(self, session_id: str) -> AgentResponse:
         """Create a greeting response."""
         return AgentResponse(
-            answer=f"Hello! I'm here to help you with information about {self.kb_name}. How can I assist you today?",
+            answer=f"Hello! I'm HIVA, and I'm here to help you with information about {self.kb_name}. How can I assist you today?",
             session_id=session_id,
             kb_id=self.kb_id,
             kb_name=self.kb_name,
@@ -153,7 +153,7 @@ class BaseAgent(ABC):
     def create_thanks_response(self, session_id: str) -> AgentResponse:
         """Create a thanks response."""
         return AgentResponse(
-            answer=f"You're welcome! If you have any other questions about {self.kb_name}, feel free to ask.",
+            answer=f"You're welcome! If you have any other questions about {self.kb_name}, feel free to ask. I'm HIVA, always here to help!",
             session_id=session_id,
             kb_id=self.kb_id,
             kb_name=self.kb_name,

@@ -237,7 +237,7 @@ class TestZeroHallucinationContract:
 
         assert response.is_refusal is True
         assert response.confidence == ConfidenceLevel.NONE
-        assert "don't have enough information" in response.answer.lower() or "no relevant information" in response.answer.lower()
+        assert "don't know" in response.answer.lower() or "contact" in response.answer.lower()
 
     @pytest.mark.asyncio
     async def test_low_evidence_returns_refusal(self):
@@ -301,4 +301,4 @@ class TestZeroHallucinationContract:
 
         assert retrieve_called is False
         assert response.is_refusal is False
-        assert "hello" in response.answer.lower() or "help" in response.answer.lower()
+        assert "hiva" in response.answer.lower() or "help" in response.answer.lower()
