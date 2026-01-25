@@ -7,6 +7,11 @@ Handles:
 - Claims status
 - State-specific information
 
+CRITICAL: State Isolation
+- Each agent answers ONLY from its state's KB
+- Cross-state information is NEVER mixed
+- Queries about other states are refused with redirect
+
 Uses state_configs for customization when available.
 """
 
@@ -24,6 +29,26 @@ from app.state_kb.service import state_kb_service
 
 logger = logging.getLogger(__name__)
 
+# List of all known state identifiers for cross-state detection
+KNOWN_STATES = {
+    "adamawa", "fct", "abuja", "kano", "zamfara", "kogi",
+    "osun", "rivers", "sokoto", "kaduna", "lagos", "oyo",
+    "edo", "delta", "enugu", "anambra", "imo", "abia",
+}
+
+# State name variations for detection
+STATE_ALIASES = {
+    "fct": ["fct", "abuja", "federal capital"],
+    "adamawa": ["adamawa", "aschema"],
+    "kano": ["kano", "kschema"],
+    "zamfara": ["zamfara", "zamchema"],
+    "kogi": ["kogi", "kgshia"],
+    "osun": ["osun", "oshia"],
+    "rivers": ["rivers", "rivchpp"],
+    "sokoto": ["sokoto", "sohema"],
+    "kaduna": ["kaduna", "kadchma"],
+}
+
 
 class CustomerAgent(BaseAgent):
     """
@@ -35,7 +60,10 @@ class CustomerAgent(BaseAgent):
     - Policy information
     - State-specific operational procedures
 
-    Uses state config from state_configs/{kb_id}.json if available.
+    CRITICAL: Enforces state isolation.
+    - Only answers from this state's KB
+    - Refuses queries about other states
+    - Uses state config for boundaries and custom prompts
     """
 
     def __init__(self, kb_id: str, kb_name: str):
@@ -56,6 +84,42 @@ class CustomerAgent(BaseAgent):
         else:
             self.MIN_EVIDENCE_SCORE = 0.3
             self.MIN_EVIDENCE_COUNT = 1
+
+    def _detect_cross_state_query(self, query: str) -> Optional[str]:
+        """
+        Detect if query is asking about a different state.
+
+        Returns the other state name if detected, None otherwise.
+
+        CRITICAL: This enforces state isolation.
+        """
+        query_lower = query.lower()
+
+        for state_id, aliases in STATE_ALIASES.items():
+            # Don't flag our own state
+            if state_id == self.kb_id:
+                continue
+
+            for alias in aliases:
+                # Check for state name mentions
+                if alias in query_lower:
+                    # Avoid false positives for common words
+                    # e.g., "how can I register" shouldn't match "kano"
+                    pattern = rf'\b{re.escape(alias)}\b'
+                    if re.search(pattern, query_lower):
+                        return state_id
+
+        return None
+
+    def _is_provider_query(self, query: str) -> bool:
+        """Check if this is a provider/facility query (different domain)."""
+        provider_indicators = [
+            "provider portal", "claim submission", "authorization code",
+            "submit claim", "facility login", "healthcare provider",
+            "hospital registration", "clinic portal"
+        ]
+        query_lower = query.lower()
+        return any(indicator in query_lower for indicator in provider_indicators)
 
     async def retrieve(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
         """Retrieve from state knowledge base."""
@@ -114,24 +178,41 @@ class CustomerAgent(BaseAgent):
         evidence: list[RetrievedChunk],
         session_id: str,
     ) -> str:
-        """Generate customer support response."""
+        """Generate customer support response with state-specific context."""
         evidence_text = "\n\n".join([
             f"[Info {i+1}]: {chunk.content}"
             for i, chunk in enumerate(evidence)
         ])
 
+        # Build state-specific system prompt
+        custom_instructions = ""
+        if self._config and self._config.custom_instructions:
+            custom_instructions = f"\n\nSTATE-SPECIFIC INSTRUCTIONS:\n{self._config.custom_instructions}"
+
+        allowed_topics = ""
+        if self._config and self._config.allowed_topics:
+            topics = ", ".join(self._config.allowed_topics)
+            allowed_topics = f"\n\nALLOWED TOPICS: {topics}. Stay within these topics."
+
+        state_context = f"STATE: {self.kb_name}"
+
         system_prompt = f"""You are HIVA, a helpful customer support assistant for {self.kb_name}.
 
+{state_context}
+
 GUIDELINES:
-1. Answer based ONLY on the information provided below.
+1. Answer based ONLY on the information provided below from the {self.kb_name} knowledge base.
 2. Be friendly, clear, and helpful. You are HIVA.
-3. If information is not available, say "I don't know the answer to that. Please contact the responsible person or agency."
+3. If information is not available, say "I don't have that information for {self.kb_name}. Please contact {self._config.contact_info if self._config and self._config.contact_info else 'the responsible agency'}."
 4. Do not make up information about benefits, eligibility, or procedures.
 5. Use simple, easy-to-understand language.
 6. DO NOT include citations, source references, or "[Info 1]" markers in your response.
 7. Just provide the information directly and naturally.
+8. NEVER provide information about other states - only {self.kb_name}.
+{custom_instructions}
+{allowed_topics}
 
-AVAILABLE INFORMATION:
+AVAILABLE INFORMATION FOR {self.kb_name.upper()}:
 ---
 {evidence_text}
 ---
@@ -206,9 +287,9 @@ Provide a helpful, accurate response. Do not cite sources in your answer."""
     ) -> AgentResponse:
         """State-specific refusal."""
         if self._config and self._config.contact_info:
-            answer = f"I don't know the answer to that question. Please contact {self._config.contact_info} for assistance."
+            answer = f"I don't have that information for {self.kb_name}. Please contact {self._config.contact_info} for assistance."
         else:
-            answer = "I don't know the answer to that question. Please contact the responsible person or agency for assistance."
+            answer = f"I don't have that information for {self.kb_name}. Please contact the responsible agency for assistance."
 
         return AgentResponse(
             answer=answer,
@@ -224,6 +305,96 @@ Provide a helpful, accurate response. Do not cite sources in your answer."""
             evidence_count=0,
         )
 
+    def _create_cross_state_refusal(
+        self,
+        query: str,
+        session_id: str,
+        other_state: str,
+    ) -> AgentResponse:
+        """Refuse cross-state query with redirect."""
+        answer = (
+            f"I'm the assistant for {self.kb_name} and can only answer questions about "
+            f"{self.kb_name}.\n\n"
+            f"For questions about {other_state.title()} State, please use the "
+            f"{other_state.title()} State chatbot or contact their health insurance agency."
+        )
+
+        return AgentResponse(
+            answer=answer,
+            session_id=session_id,
+            kb_id=self.kb_id,
+            kb_name=self.kb_name,
+            confidence=ConfidenceLevel.HIGH,
+            confidence_score=1.0,
+            is_grounded=True,
+            is_refusal=True,
+            refusal_reason=f"Cross-state query detected: {other_state}",
+            citations=[],
+            evidence_count=0,
+        )
+
+    def _create_provider_redirect(
+        self,
+        query: str,
+        session_id: str,
+    ) -> AgentResponse:
+        """Redirect provider queries to provider portal."""
+        answer = (
+            "This appears to be a question for healthcare providers about the provider portal "
+            "or claims submission.\n\n"
+            "As a customer support assistant, I help with:\n"
+            "- Enrollment and registration\n"
+            "- Benefits and coverage questions\n"
+            "- Eligibility information\n\n"
+            "For provider portal support, please use the Provider chatbot or contact ICT support."
+        )
+
+        return AgentResponse(
+            answer=answer,
+            session_id=session_id,
+            kb_id=self.kb_id,
+            kb_name=self.kb_name,
+            confidence=ConfidenceLevel.HIGH,
+            confidence_score=1.0,
+            is_grounded=True,
+            is_refusal=True,
+            refusal_reason="Provider query detected",
+            citations=[],
+            evidence_count=0,
+        )
+
+    async def process(
+        self,
+        query: str,
+        session_id: str,
+        top_k: int = 5,
+    ) -> AgentResponse:
+        """
+        Main entry point with state isolation enforcement.
+
+        CRITICAL CHECKS:
+        1. Cross-state query detection -> refuse with redirect
+        2. Provider query detection -> refuse with redirect
+        3. Standard processing for valid queries
+        """
+        query = (query or "").strip()
+        if not query:
+            return self.create_refusal(query, session_id, "Empty query")
+
+        # Check for cross-state queries (STATE ISOLATION)
+        other_state = self._detect_cross_state_query(query)
+        if other_state:
+            logger.info(f"Cross-state query detected: {other_state} (current: {self.kb_id})")
+            return self._create_cross_state_refusal(query, session_id, other_state)
+
+        # Check for provider queries (wrong domain)
+        if self._is_provider_query(query):
+            logger.info(f"Provider query detected on customer agent: {query[:50]}...")
+            return self._create_provider_redirect(query, session_id)
+
+        # Standard processing
+        return await super().process(query, session_id, top_k)
+
 
 # Cache for agent instances
 _customer_agents: dict[str, CustomerAgent] = {}
@@ -234,3 +405,9 @@ def get_customer_agent(kb_id: str, kb_name: str) -> CustomerAgent:
     if kb_id not in _customer_agents:
         _customer_agents[kb_id] = CustomerAgent(kb_id=kb_id, kb_name=kb_name)
     return _customer_agents[kb_id]
+
+
+def clear_agent_cache():
+    """Clear the agent cache (useful for testing)."""
+    global _customer_agents
+    _customer_agents = {}
