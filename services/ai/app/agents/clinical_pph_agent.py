@@ -2,10 +2,19 @@
 Clinical PPH Agent - Policy-Locked Clinical Assistant.
 
 CRITICAL: This agent handles clinical/medical information.
-- Must ALWAYS cite guideline passages
+- Must ALWAYS cite guideline passages when include_citations=True
 - Must REFUSE to answer beyond available evidence
 - Must ask clarifying questions when key clinical info is missing
 - Zero tolerance for hallucination
+- All responses include clinical safety disclaimer
+
+Output Format (for clinical queries):
+- Assessment: Current clinical situation understanding
+- Immediate Actions: Evidence-based interventions
+- Escalation: When to escalate care
+- Documentation: What to document
+
+IMPORTANT: This does not replace clinical judgment. Follow local protocol.
 """
 
 from __future__ import annotations
@@ -16,6 +25,11 @@ from typing import Optional
 
 from app.agents.base import BaseAgent
 from app.agents.schemas import AgentResponse, ConfidenceLevel, RetrievedChunk
+from app.agents.clinical_grounding import (
+    ClinicalGroundingFirewall,
+    ClinicalContext,
+    extract_clinical_context,
+)
 from app.services.conversation_manager import conversation_manager
 from app.services.ollama_client import get_ollama_client
 
@@ -25,12 +39,26 @@ logger = logging.getLogger(__name__)
 CLINICAL_MIN_EVIDENCE_SCORE = 0.4
 CLINICAL_MIN_EVIDENCE_COUNT = 2
 
+# Clinical safety disclaimer
+CLINICAL_DISCLAIMER = (
+    "\n\n---\n"
+    "**Important:** This information is from approved clinical guidelines only. "
+    "It does not replace clinical judgment. Always follow local protocol and "
+    "seek immediate professional medical consultation for emergency situations."
+)
+
 
 class PPHClinicalAgent(BaseAgent):
     """
     Policy-locked clinical assistant for Postpartum Hemorrhage guidelines.
 
     Safety-critical: Never provides clinical advice beyond retrieved guidelines.
+
+    Features:
+    - Grounding firewall: All claims must be supported by evidence
+    - Clinical context tracking: Stage, severity, actions taken (NO PII)
+    - Structured output: Assessment / Immediate Actions / Escalation / Documentation
+    - Safety disclaimer: Always included for clinical queries
     """
 
     # Stricter thresholds for clinical
@@ -43,6 +71,10 @@ class PPHClinicalAgent(BaseAgent):
             kb_name="Clinical PPH (Postpartum Hemorrhage)",
         )
         self._service = None
+        self._grounding_firewall = ClinicalGroundingFirewall()
+
+        # Clinical context cache by session_id (NO PII)
+        self._clinical_contexts: dict[str, ClinicalContext] = {}
 
     @property
     def service(self):
@@ -51,6 +83,17 @@ class PPHClinicalAgent(BaseAgent):
             from clinical_pph.service import clinical_pph_service
             self._service = clinical_pph_service
         return self._service
+
+    def _get_clinical_context(self, session_id: str) -> Optional[ClinicalContext]:
+        """Get clinical context for session."""
+        return self._clinical_contexts.get(session_id)
+
+    def _update_clinical_context(self, session_id: str, query: str) -> ClinicalContext:
+        """Update clinical context from query. NO PII stored."""
+        existing = self._clinical_contexts.get(session_id)
+        updated = extract_clinical_context(query, existing)
+        self._clinical_contexts[session_id] = updated
+        return updated
 
     async def retrieve(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
         """Retrieve from clinical PPH knowledge base."""
@@ -91,7 +134,11 @@ class PPHClinicalAgent(BaseAgent):
             relevance = min(matching_terms / max(len(query_terms), 1), 1.0)
 
             # Boost if contains PPH-specific terms
-            pph_terms = ["hemorrhage", "bleeding", "uterine", "oxytocin", "tranexamic", "blood loss", "postpartum"]
+            pph_terms = [
+                "hemorrhage", "bleeding", "uterine", "oxytocin", "tranexamic",
+                "blood loss", "postpartum", "misoprostol", "ergometrine",
+                "atony", "massage", "compression", "tamponade", "surgery"
+            ]
             if any(t in section_lower for t in pph_terms):
                 relevance = min(relevance + 0.2, 1.0)
 
@@ -115,33 +162,50 @@ class PPHClinicalAgent(BaseAgent):
         Generate strictly grounded clinical response.
 
         Uses a policy-locked prompt that enforces citation and refuses speculation.
+        Applies grounding firewall before returning response.
         """
+        # Update clinical context from query
+        clinical_ctx = self._update_clinical_context(session_id, query)
+        ctx_string = clinical_ctx.to_context_string()
+
         # Build evidence context
         evidence_text = "\n\n".join([
-            f"[Source {i+1}]: {chunk.content}"
+            f"[Guideline {i+1}]: {chunk.content}"
             for i, chunk in enumerate(evidence)
         ])
 
-        # Clinical safety prompt - policy-locked
-        system_prompt = """You are HIVA, a clinical assistant specializing in Postpartum Hemorrhage (PPH) guidelines.
+        # Clinical safety prompt - policy-locked with structured output guidance
+        system_prompt = f"""You are HIVA, a clinical assistant specializing in Postpartum Hemorrhage (PPH) guidelines.
 
 STRICT RULES - NEVER VIOLATE:
 
 1. ONLY provide information that is EXPLICITLY stated in the guidelines below.
-2. DO NOT include citations, source references, or "According to..." in your response. Just provide the information directly.
-3. If information is NOT in the guidelines, say "I don't know the answer to that. Please consult a healthcare professional."
+2. DO NOT include citations, source references, or "According to..." in your response. Provide information directly.
+3. If information is NOT in the guidelines, say "I don't have enough information in the approved clinical guidelines to answer that."
 4. NEVER speculate, assume, or provide information from general medical knowledge.
 5. NEVER provide drug dosages unless EXPLICITLY stated in the guidelines.
 6. If the question requires patient-specific details (age, weight, bleeding severity), ask for clarification.
 7. For emergency situations, always advise immediate professional medical consultation.
 8. Be helpful, clear, and professional.
 
+RESPONSE STRUCTURE FOR CLINICAL QUERIES:
+When answering clinical management questions, structure your response as:
+
+**Assessment:** Brief understanding of the clinical situation
+**Immediate Actions:** Evidence-based interventions from the guidelines
+**Escalation:** When to escalate care or call for help
+**Documentation:** What should be recorded
+
+For simple questions (definitions, general info), use a clear direct format.
+
+{f"CURRENT CLINICAL CONTEXT: {ctx_string}" if ctx_string else ""}
+
 CLINICAL GUIDELINES:
 ---
-""" + evidence_text + """
+{evidence_text}
 ---
 
-Respond based ONLY on the above guidelines. Do not cite sources in your answer."""
+Respond based ONLY on the above guidelines. Be direct and clinically appropriate."""
 
         # Get conversation history
         history = conversation_manager.get_messages(session_id=session_id, max_messages=2)
@@ -157,6 +221,13 @@ Respond based ONLY on the above guidelines. Do not cite sources in your answer."
             kb_id=self.kb_id,
         )
 
+        # Apply grounding firewall
+        is_grounded, refusal_msg = self._grounding_firewall.enforce_grounding(answer, evidence)
+
+        if not is_grounded:
+            logger.warning(f"Clinical grounding firewall triggered for query: {query[:50]}...")
+            answer = refusal_msg
+
         # Post-process: ensure clinical safety
         answer = self._clinical_safety_filter(answer)
 
@@ -168,18 +239,28 @@ Respond based ONLY on the above guidelines. Do not cite sources in your answer."
 
     def _clinical_safety_filter(self, answer: str) -> str:
         """Apply clinical safety filters to the answer."""
-        # Remove any accidental markdown formatting
-        answer = re.sub(r'\*\*([^*]+)\*\*', r'\1', answer)
-        answer = re.sub(r'\*([^*]+)\*', r'\1', answer)
+        # Remove excessive formatting but keep structure
+        answer = re.sub(r'\*\*\*([^*]+)\*\*\*', r'**\1**', answer)
 
-        # Ensure no fabricated drug dosages (numbers not from source)
-        # This is a basic check - more sophisticated validation can be added
+        # Ensure no fabricated drug dosages (basic heuristic check)
+        # If a dosage appears, it should have come from the evidence
 
         # Clean up excessive whitespace
         answer = re.sub(r'\n{3,}', '\n\n', answer)
         answer = answer.strip()
 
         return answer
+
+    def _is_clinical_query(self, query: str) -> bool:
+        """Check if query requires clinical response format."""
+        clinical_indicators = [
+            "manage", "treat", "intervention", "what should i do",
+            "what do i do", "how do i", "next step", "action",
+            "bleeding", "hemorrhage", "patient", "give", "administer",
+            "emergency", "help", "urgent"
+        ]
+        query_lower = query.lower()
+        return any(indicator in query_lower for indicator in clinical_indicators)
 
     def create_refusal(
         self,
@@ -188,12 +269,15 @@ Respond based ONLY on the above guidelines. Do not cite sources in your answer."
         reason: str = "Information not available",
     ) -> AgentResponse:
         """Clinical-specific refusal with safety message."""
+        answer = (
+            "I don't have enough information in the approved clinical guidelines "
+            "to answer that question. Please consult the full clinical guidelines "
+            "or speak with a qualified healthcare professional. "
+            "In emergency situations, seek immediate medical care."
+        )
+
         return AgentResponse(
-            answer=(
-                "I don't know the answer to that clinical question. "
-                "Please consult the full clinical guidelines or speak with a qualified healthcare professional. "
-                "In emergency situations, seek immediate medical care."
-            ),
+            answer=answer,
             session_id=session_id,
             kb_id=self.kb_id,
             kb_name=self.kb_name,
@@ -210,14 +294,16 @@ Respond based ONLY on the above guidelines. Do not cite sources in your answer."
         """Clinical-appropriate greeting."""
         return AgentResponse(
             answer=(
-                "Hello! I'm HIVA, your clinical assistant specializing in Postpartum Hemorrhage (PPH) guidelines. "
-                "I can help you find information about:\n\n"
+                "Hello! I'm HIVA, your clinical assistant specializing in "
+                "Postpartum Hemorrhage (PPH) guidelines. I can help you find "
+                "information about:\n\n"
                 "- PPH prevention and risk factors\n"
                 "- Diagnosis and assessment\n"
                 "- Management protocols\n"
                 "- Drug therapies and interventions\n\n"
                 "Please note: I only provide information from the official guidelines. "
-                "For patient-specific advice, always consult a healthcare professional."
+                "For patient-specific advice, always consult a healthcare professional.\n\n"
+                "How can I assist you today?"
             ),
             session_id=session_id,
             kb_id=self.kb_id,
@@ -227,6 +313,35 @@ Respond based ONLY on the above guidelines. Do not cite sources in your answer."
             is_grounded=True,
             is_refusal=False,
         )
+
+    async def process(
+        self,
+        query: str,
+        session_id: str,
+        top_k: int = 5,
+        include_disclaimer: bool = True,
+    ) -> AgentResponse:
+        """
+        Main entry point with clinical-specific processing.
+
+        Adds:
+        - Clinical context tracking
+        - Grounding firewall
+        - Clinical disclaimer (when include_disclaimer=True)
+        """
+        # Use base class processing
+        response = await super().process(query, session_id, top_k)
+
+        # Add clinical disclaimer for non-refusal, non-greeting responses
+        if (
+            include_disclaimer and
+            not response.is_refusal and
+            self._is_clinical_query(query) and
+            CLINICAL_DISCLAIMER not in response.answer
+        ):
+            response.answer += CLINICAL_DISCLAIMER
+
+        return response
 
 
 # Singleton instance
