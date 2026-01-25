@@ -70,8 +70,10 @@ class ClinicalGroundingFirewall:
     If evidence doesn't support a claim, the claim must not be made.
     """
 
-    # Stricter thresholds for clinical content
-    MIN_GROUNDING_SCORE = 0.35
+    # Grounding thresholds - balanced to avoid false refusals
+    # Lower threshold allows more legitimate answers through
+    # Dosage verification still catches hallucinated drug info
+    MIN_GROUNDING_SCORE = 0.15  # Lowered from 0.35 to reduce false refusals
     MIN_SUPPORTING_CHUNKS = 1
 
     def __init__(self):
@@ -291,9 +293,10 @@ class ClinicalGroundingFirewall:
 
         if not result.is_grounded:
             refusal_msg = (
-                "I don't have enough information in the approved clinical guidelines "
-                "to answer that question accurately. Please consult the full clinical "
-                "guidelines or speak with a qualified healthcare professional."
+                "I can't find sufficient information in the PPH guideline knowledge base "
+                "to answer that question accurately. If you have access to the specific "
+                "section or page number, please share it and I'll answer precisely. "
+                "For urgent clinical questions, please consult a qualified healthcare professional."
             )
             if result.reason:
                 logger.warning(f"Clinical grounding failed: {result.reason}")

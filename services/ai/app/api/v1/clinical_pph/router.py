@@ -32,7 +32,7 @@ KB_DISPLAY_NAME = "Clinical PPH (Postpartum Hemorrhage)"
 @router.post("/ask")
 async def ask_clinical_pph(
     payload: dict,
-    include_citations: bool = Query(default=False, description="Include citations in response"),
+    include_citations: bool = Query(default=True, description="Include citations in response (enabled by default for clinical)"),
 ):
     """
     Query the Clinical PPH knowledge base.
