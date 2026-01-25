@@ -281,50 +281,89 @@ class SafetyGate:
 class QueryClassifier:
     """
     Classifies incoming queries to detect edge cases.
-    
+
     Identifies:
     - Greetings
     - Off-topic questions
     - Ambiguous queries
     - Follow-up questions
+    - Domain boundary violations
+
+    STRICT MODE: Queries outside provider portal/claims domain are refused.
     """
-    
+
     def __init__(self):
         # Greeting patterns
         self._greeting_patterns = [
             r"^(hi|hello|hey|yo|greetings|good\s+(morning|afternoon|evening))[!.,\s]*$",
         ]
-        
+
         # Thank you patterns
         self._thanks_patterns = [
             r"\b(thank|thanks|thank\s+you|appreciate|grateful)\b",
         ]
-        
-        # Off-topic indicators - expanded list
+
+        # Off-topic indicators - expanded and tightened list
         self._offtopic_patterns = [
+            # General knowledge
             r"\b(weather|sports|news|politics|movie|music|game|recipe)\b",
             r"\b(who is|what is the capital|how tall|how old)\b",
             r"\b(joke|funny|laugh|entertain)\b",
+            # Tech unrelated to portal
             r"\b(ai[- ]?powered|machine learning|blockchain|crypto)\b",
-            r"\b(salary|wage|compensation|pay scale)\b",
             r"\b(aws|azure|google cloud|kubernetes)\b",
+            # HR/salary topics (not portal domain)
+            r"\b(salary|wage|compensation|pay scale|bonus|promotion)\b",
+            # Medical advice (redirect to clinical resources)
+            r"\b(diagnose|diagnosis|treatment plan|prescription|dosage)\b",
+            r"\b(symptoms|side effects|drug interaction)\b",
+            # Customer/beneficiary topics (different domain)
+            r"\b(my coverage|my benefits|am i eligible|can i enroll)\b",
+            # General chat
+            r"\b(tell me about yourself|who are you|your name)\b",
+            r"\b(what can you do|help me with|capabilities)\b",
         ]
-        
+
         # Ambiguous query indicators
         self._ambiguous_patterns = [
             r"^(it|this|that|they|them|those|these)[\s\?]*$",
             r"^(what|how|why|when|where)[\s\?]*$",
         ]
-        
-        # Domain-relevant keywords - if query lacks these, more likely off-topic
+
+        # Domain-relevant keywords - PROVIDER PORTAL SPECIFIC
+        # Queries must relate to provider operations, not customer/beneficiary
         self._domain_keywords = {
-            "portal", "login", "password", "claim", "claims", "submit", "authorization",
-            "auth", "code", "enrollee", "enrolment", "enrollment", "provider", "facility",
-            "dependant", "dependent", "principal", "benefit", "service", "drug", "drugs",
-            "ict", "system", "error", "access", "account", "referral", "encounter",
-            "emr", "m&e", "offline", "online", "batch", "sector", "health", "insurance",
-            "ohis", "kgshia", "claimify", "browser", "chrome", "firefox"
+            # Portal operations
+            "portal", "login", "password", "reset", "access", "account",
+            # Claims processing
+            "claim", "claims", "submit", "submission", "authorization", "auth", "code",
+            # Provider operations
+            "provider", "facility", "healthcare", "hospital", "clinic",
+            # Enrollee management (provider side)
+            "enrollee", "enrolment", "enrollment", "lookup", "search", "find",
+            "dependant", "dependent", "principal",
+            # Services and benefits (provider side)
+            "benefit", "service", "drug", "drugs", "tariff",
+            # Technical support
+            "ict", "system", "error", "issue", "problem", "not working",
+            "browser", "chrome", "firefox", "loading",
+            # Specific features
+            "referral", "encounter", "emr", "m&e", "offline", "online", "batch",
+            # Organizations
+            "ohis", "kgshia", "claimify", "sector",
         }
+
+        # Keywords that indicate CUSTOMER queries (should be redirected)
+        self._customer_keywords = {
+            "my coverage", "my policy", "my card", "my enrollment",
+            "am i covered", "am i eligible", "how do i enroll",
+            "where can i go", "which hospital", "nearest facility",
+        }
+
+    def _is_customer_query(self, query: str) -> bool:
+        """Check if this is a customer/beneficiary query (wrong domain)."""
+        query_lower = query.lower()
+        return any(kw in query_lower for kw in self._customer_keywords)
     
     def is_greeting(self, query: str) -> bool:
         """Check if query is a greeting."""
@@ -397,29 +436,36 @@ class QueryClassifier:
     def classify(self, query: str) -> dict:
         """
         Classify a query and return classification results.
-        
+
         Returns dict with classification flags.
+        STRICT: Off-topic and customer queries are refused with redirect.
         """
         is_greeting = self.is_greeting(query)
         is_thanks = self.is_thanks(query)
         is_offtopic = self.is_offtopic(query)
         is_ambiguous = self.is_ambiguous(query)
         has_domain_relevance = self.has_domain_relevance(query)
-        
+        is_customer_query = self._is_customer_query(query)
+
+        # STRICT: Customer queries are off-topic for provider portal
+        if is_customer_query:
+            is_offtopic = True
+
         # Query needs retrieval if it's not a special case AND has domain relevance
         needs_retrieval = (
-            not is_greeting and 
-            not is_thanks and 
+            not is_greeting and
+            not is_thanks and
             not is_ambiguous and
             not is_offtopic and
             (has_domain_relevance or len(query.split()) > 5)  # Long queries get a chance
         )
-        
+
         return {
             "is_greeting": is_greeting,
             "is_thanks": is_thanks,
             "is_offtopic": is_offtopic,
             "is_ambiguous": is_ambiguous,
             "has_domain_relevance": has_domain_relevance,
+            "is_customer_query": is_customer_query,
             "needs_retrieval": needs_retrieval,
         }

@@ -240,15 +240,39 @@ If you have any other questions about the Provider Portal, claims submission, or
             result.session_id = session_id
             return result
         
+        # Handle customer queries with redirect
+        if classification.get("is_customer_query"):
+            logger.info(f"Query classified as customer/beneficiary query: {query[:50]}...")
+            result = QueryResult(
+                query=query,
+                answer=(
+                    "This appears to be a question about your personal coverage or benefits. "
+                    "As a provider portal assistant, I help healthcare providers with claims "
+                    "submission, authorization codes, and portal operations.\n\n"
+                    "For questions about your personal health insurance coverage, eligibility, "
+                    "or enrollment, please contact your state health insurance agency directly "
+                    "or use the customer support chatbot."
+                ),
+                confidence=ConfidenceLevel.HIGH,
+                confidence_score=1.0,
+                citations=[],
+                is_grounded=True,
+                is_refusal=True,
+            )
+            result.session_id = session_id
+            return result
+
         # Handle off-topic or non-domain queries with refusal
         if classification["is_offtopic"] or (
-            not classification["has_domain_relevance"] and 
+            not classification["has_domain_relevance"] and
             not classification["needs_retrieval"]
         ):
             logger.info(f"Query classified as off-topic or non-domain: {query[:50]}...")
             result = self.safety_gate.create_safe_refusal(
                 query,
-                "Query does not appear to be related to the provider portal or claims system."
+                "This question is outside the scope of the provider portal support. "
+                "I can help with claims submission, authorization codes, enrollee lookup, "
+                "and portal technical issues."
             )
             result.session_id = session_id
             return result
