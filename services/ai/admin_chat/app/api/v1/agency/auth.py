@@ -33,10 +33,11 @@ Usage in route handlers
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
-from typing import Optional
 
 import jwt
+import httpx
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -45,6 +46,15 @@ from app.core.config import settings
 logger = logging.getLogger("hiva.agency_auth")
 
 _bearer = HTTPBearer(auto_error=True)
+
+# UUID pattern: chatbot platform tokens are raw org UUIDs
+_UUID_RE = re.compile(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+    re.IGNORECASE,
+)
+
+# Internal URL for chatbot platform (same host, port 8400)
+_CHATBOT_PLATFORM_URL = "http://127.0.0.1:8400"
 
 
 @dataclass(frozen=True)
@@ -61,44 +71,72 @@ async def get_current_org_user(
     credentials: HTTPAuthorizationCredentials = Depends(_bearer),
 ) -> OrgUser:
     """
-    Decode and validate the Bearer JWT.
-    Raises HTTP 401 on any failure (expired, invalid signature, missing claims).
+    Decode and validate the Bearer token.
+
+    Accepts two token formats:
+    1. HS256 JWT (issued by /api/v1/agency/auth/token)
+    2. Raw org UUID (issued by chatbot platform /api/v1/agency/auth/login)
+       — validated via internal call to port 8400.
+
+    Raises HTTP 401 on any failure.
     """
-    secret = _get_jwt_secret()
     token = credentials.credentials
 
+    # ── Path 1: JWT ───────────────────────────────────────────────────────────
     try:
+        secret = _get_jwt_secret()
         payload = jwt.decode(
             token,
             secret,
             algorithms=["HS256"],
             options={"require": ["sub", "org_id", "org_role", "exp"]},
         )
+        user_id = payload.get("sub") or payload.get("user_id", "")
+        org_id = payload.get("org_id", "")
+        org_role = payload.get("org_role", "")
+        if not org_id or not org_role:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token is missing org_id or org_role claims",
+            )
+        return OrgUser(user_id=user_id, org_id=org_id, org_role=org_role)
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has expired",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    except jwt.InvalidTokenError as exc:
-        logger.warning("JWT validation failed: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    except HTTPException:
+        raise
+    except jwt.InvalidTokenError:
+        pass  # fall through to UUID path
 
-    user_id = payload.get("sub") or payload.get("user_id", "")
-    org_id = payload.get("org_id", "")
-    org_role = payload.get("org_role", "")
+    # ── Path 2: UUID org token from chatbot platform ──────────────────────────
+    if _UUID_RE.match(token):
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(
+                    f"{_CHATBOT_PLATFORM_URL}/api/v1/agency/chatbots",
+                    headers={"Authorization": f"Bearer {token}"},
+                    params={"limit": 1},
+                )
+            if resp.status_code == 200:
+                # UUID is a valid live org token; org_id == the UUID itself
+                logger.debug("UUID token validated via chatbot platform: %s…", token[:8])
+                return OrgUser(
+                    user_id=f"user-{token}",
+                    org_id=token,
+                    org_role="org_admin",
+                )
+            logger.warning("UUID token rejected by chatbot platform (HTTP %s)", resp.status_code)
+        except Exception as exc:
+            logger.warning("UUID token validation call failed: %s", exc)
 
-    if not org_id or not org_role:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token is missing org_id or org_role claims",
-        )
-
-    return OrgUser(user_id=user_id, org_id=org_id, org_role=org_role)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid authentication token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 # ── Role-checking dependencies ────────────────────────────────────────────────

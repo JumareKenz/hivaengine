@@ -336,10 +336,16 @@ app.include_router(admin.router, prefix="/api/v1", tags=["admin"])
 from app.api.v1.agency.connections import router as connections_router
 from app.api.v1.agency.insights import router as insights_router
 from app.api.v1.agency.chat import router as agency_chat_router
+from app.api.v1.agency.auth_token_exchange import router as token_exchange_router
 app.include_router(
     connections_router,
     prefix="/api/v1/agency/connections",
     tags=["agency-connections"],
+)
+app.include_router(
+    token_exchange_router,
+    prefix="/api/v1/agency/auth",
+    tags=["agency-auth"],
 )
 app.include_router(
     insights_router,

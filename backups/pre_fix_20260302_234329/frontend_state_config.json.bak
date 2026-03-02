@@ -1,0 +1,92 @@
+{
+  "adamawa": {
+    "name": "Adamawa State Health Insurance Agency",
+    "orgId": "80cc3e27-554c-4d08-9265-5389138d5b88",
+    "chatbotSlug": "adm-health-assistant",
+    "apiKey": "cp_Q1vMtvyarNmL1tVaLy7hRLcHtooiX8-IOHFeKMP_z8A",
+    "status": "Active",
+    "hasData": false,
+    "documents": 0,
+    "chunks": 0
+  },
+  "fct": {
+    "name": "FCT Health Insurance Agency",
+    "orgId": "ac03735e-3d55-45d8-8819-9e79fcf8a0e4",
+    "chatbotSlug": "fct-health-assistant",
+    "apiKey": "cp_R30osyE21dTKaWUu8x_u6b8FQ15ySt7oB6RCO2nrhLo",
+    "status": "Active",
+    "hasData": false,
+    "documents": 0,
+    "chunks": 0
+  },
+  "kaduna": {
+    "name": "Kaduna State Health Insurance Agency",
+    "orgId": "f7078523-1cbe-4937-9a79-5e98c2068605",
+    "chatbotSlug": "kad-health-assistant",
+    "apiKey": "cp_aV0UHKYfyRNeoQ7-X0PGKR0KG-oZQNKxd3MDzH1XBWg",
+    "status": "Active",
+    "hasData": false,
+    "documents": 0,
+    "chunks": 0
+  },
+  "kano": {
+    "name": "Kano State Health Insurance Agency",
+    "orgId": "708058ca-7907-48bb-b9c5-138264bf759f",
+    "chatbotSlug": "kan-health-assistant",
+    "apiKey": "cp_Rrdo5Pb2rTgJ0lXS-1jjd-t9PFCqvvVsuMvoQ1zhFqU",
+    "status": "Active",
+    "hasData": false,
+    "documents": 0,
+    "chunks": 0
+  },
+  "kogi": {
+    "name": "Kogi State Health Insurance Agency",
+    "orgId": "7d2b508b-fca5-4eda-8f4a-27507b5f20ea",
+    "chatbotSlug": "kog-health-assistant",
+    "apiKey": "cp_FghZ1X7HoPyWtuHcM5P7Z0k81XI8V_sHbf3Scs_9W7M",
+    "status": "Active",
+    "hasData": false,
+    "documents": 0,
+    "chunks": 0
+  },
+  "osun": {
+    "name": "Osun State Health Insurance Scheme (OSHIS)",
+    "orgId": "aabe0acc-7f3e-484a-a250-a1e4caa1ade3",
+    "chatbotSlug": "ohis-assistant",
+    "apiKey": "cp_F5NfneseYX6_8OkqiXKAruY9RQLmZSsC_3tYHP48Za0",
+    "status": "Active",
+    "hasData": true,
+    "documents": 4,
+    "chunks": 87
+  },
+  "rivers": {
+    "name": "Rivers State Health Insurance Agency",
+    "orgId": "7ad6a26e-6a49-486a-9b3d-24cca20ddcaa",
+    "chatbotSlug": "riv-health-assistant",
+    "apiKey": "cp_IGpamw_MO8XNxcOGEv4XxtxYrfkh_4MS32SOgBcOSD0",
+    "status": "Active",
+    "hasData": false,
+    "documents": 0,
+    "chunks": 0
+  },
+  "sokoto": {
+    "name": "Sokoto State Health Insurance Agency",
+    "orgId": "b30c0117-481d-4bb3-bbef-2be56e3bf9b5",
+    "chatbotSlug": "sok-health-assistant",
+    "apiKey": "cp_2LuDs_6hpK7GixvXucjhFRoedxZMN2mXa38Bc1U00Bg",
+    "status": "Active",
+    "hasData": false,
+    "documents": 0,
+    "chunks": 0
+  },
+  "zamfara": {
+    "name": "Zamfara State Health Insurance (ZAMCHEMA)",
+    "orgId": "ecb78e13-28ba-44c1-aabe-a544304bda69",
+    "chatbotSlug": "zam-health-assistant",
+    "apiKey": "cp_xG0WwEDGGMBF-fQLpb21H8a06cqXgrKOrG0BmsdnrIk",
+    "status": "Active",
+    "hasData": true,
+    "documents": 2,
+    "chunks": 282
+  }
+}
