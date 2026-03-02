@@ -64,22 +64,35 @@ class SQLRewriter:
                 sql = new_sql
                 rewritten = True
 
-            # Remove non-state user/state joins safely when no state is requested
-            new_sql = re.sub(
-                r'\s+JOIN\s+users\s+u\s+ON\s+c\.user_id\s*=\s*u\.id',
-                '',
-                sql,
-                flags=re.IGNORECASE
-            )
-            new_sql = re.sub(
-                r'\s+JOIN\s+states\s+s\s+ON\s+u\.state\s*=\s*s\.id',
-                '',
-                new_sql,
-                flags=re.IGNORECASE
-            )
-            if new_sql != sql:
-                sql = new_sql
-                rewritten = True
+            # Remove non-state user/state joins safely when no state is requested,
+            # BUT only if none of the joined table's columns are referenced elsewhere.
+            sql_upper_check = sql.upper()
+
+            # Only drop users join if no u.* columns appear in SELECT/WHERE/GROUP BY
+            users_cols_used = bool(re.search(r'\bu\.', sql, re.IGNORECASE))
+            if not users_cols_used:
+                new_sql = re.sub(
+                    r'\s+JOIN\s+users\s+u\s+ON\s+c\.user_id\s*=\s*u\.id',
+                    '',
+                    sql,
+                    flags=re.IGNORECASE
+                )
+                if new_sql != sql:
+                    sql = new_sql
+                    rewritten = True
+
+            # Only drop states join if no s.* columns appear in SELECT/WHERE/GROUP BY
+            states_cols_used = bool(re.search(r'\bs\.', sql, re.IGNORECASE))
+            if not states_cols_used:
+                new_sql = re.sub(
+                    r'\s+JOIN\s+states\s+s\s+ON\s+u\.state\s*=\s*s\.id',
+                    '',
+                    sql,
+                    flags=re.IGNORECASE
+                )
+                if new_sql != sql:
+                    sql = new_sql
+                    rewritten = True
 
         
         # REWRITE 1: GROUP BY diagnoses.id → GROUP BY diagnoses.name
@@ -183,6 +196,18 @@ class SQLRewriter:
                             # Just log that it might be an issue
                             pass
         
+        # REWRITE 4: Fix invalid users.name → CONCAT(u.firstname, ' ', u.lastname)
+        # The users table has no 'name' column — only firstname and lastname.
+        new_sql = re.sub(
+            r'\bu\.name\b',
+            "CONCAT(u.firstname, ' ', u.lastname)",
+            sql,
+            flags=re.IGNORECASE
+        )
+        if new_sql != sql:
+            sql = new_sql
+            rewritten = True
+
         # Validate that rewrite is safe
         if rewritten:
             # Check that rewritten SQL is still valid

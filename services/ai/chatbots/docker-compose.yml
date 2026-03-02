@@ -1,0 +1,115 @@
+# Docker Compose for HIVA Chatbots
+# 
+# Usage:
+#   docker-compose up -d          # Start all services
+#   docker-compose logs -f        # View logs
+#   docker-compose down           # Stop services
+
+version: '3.8'
+
+services:
+  # ============================================
+  # HIVA Public Chatbot (Port 8002)
+  # ============================================
+  hiva-public-chatbot:
+    build:
+      context: ..
+      dockerfile: chatbots/hiva_chatbot/Dockerfile
+    container_name: hiva-public-chatbot
+    ports:
+      - "8004:8004"
+    environment:
+      # Required
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      
+      # Optional configuration
+      - PORT=8002
+      - HOST=0.0.0.0
+      - LOG_LEVEL=INFO
+      - RATE_LIMIT_RPM=10
+      - RATE_LIMIT_BURST=3
+      
+      # Knowledge sources
+      - ENABLE_MEDLINE_PLUS=true
+      - ENABLE_HEALTH_GOV=true
+      - ENABLE_WIKIPEDIA_FALLBACK=true
+      
+      # Safety
+      - BLOCK_EMERGENCY_QUERIES=true
+      - REQUIRE_MEDICAL_DISCLAIMER=true
+    restart: unless-stopped
+    networks:
+      - chatbot-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # ============================================
+  # Provider Chatbot (Port 8003)
+  # ============================================
+  provider-chatbot:
+    build:
+      context: ..
+      dockerfile: chatbots/provider_chatbot/Dockerfile
+    container_name: provider-chatbot
+    ports:
+      - "8005:8005"
+    volumes:
+      # Mount knowledge base documents
+      - ./provider_docs:/app/knowledge_base:ro
+      # Persist vector store
+      - provider-vector-store:/app/vector_store
+    environment:
+      # Required
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      
+      # Authentication
+      - PROVIDER_API_KEY=${PROVIDER_API_KEY:-change-me-in-production}
+      - REQUIRE_API_KEY=${REQUIRE_API_KEY:-true}
+      
+      # Configuration
+      - PORT=8003
+      - HOST=0.0.0.0
+      - LOG_LEVEL=INFO
+      
+      # Knowledge base
+      - KNOWLEDGE_BASE_PATH=/app/knowledge_base
+      - VECTOR_STORE_PATH=/app/vector_store
+      - COLLECTION_NAME=provider_claimify_kb
+      
+      # RAG Settings
+      - RETRIEVAL_TOP_K=5
+      - MIN_SIMILARITY_THRESHOLD=0.6
+      - CHUNK_SIZE=500
+      - EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+      
+      # Hallucination Prevention
+      - STRICT_RETRIEVAL=true
+      - REQUIRE_CITATIONS=true
+      - MIN_RESPONSE_CONFIDENCE=0.6
+    restart: unless-stopped
+    networks:
+      - chatbot-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s  # Longer for model loading
+
+# ============================================
+# Networks
+# ============================================
+networks:
+  chatbot-network:
+    driver: bridge
+
+# ============================================
+# Volumes
+# ============================================
+volumes:
+  provider-vector-store:
+    driver: local

@@ -1,0 +1,27 @@
+"""Aggregate all API v1 routers."""
+
+from fastapi import APIRouter
+
+from app.api.v1.health import router as health_router
+from app.api.v1.organizations import router as organizations_router
+from app.api.v1.chatbots import router as chatbots_router
+from app.api.v1.documents import router as documents_router
+from app.api.v1.conversations import router as conversations_router
+from app.api.v1.query import router as query_router
+from app.api.v1.analytics import router as analytics_router
+from app.api.v1.billing import router as billing_router
+from app.api.v1.widget import router as widget_router
+from app.api.v1.agency import router as agency_router
+
+api_router = APIRouter(prefix="/api/v1")
+
+api_router.include_router(health_router)
+api_router.include_router(organizations_router)
+api_router.include_router(chatbots_router)
+api_router.include_router(documents_router)
+api_router.include_router(conversations_router)
+api_router.include_router(query_router)
+api_router.include_router(analytics_router)
+api_router.include_router(billing_router)
+api_router.include_router(widget_router)
+api_router.include_router(agency_router)

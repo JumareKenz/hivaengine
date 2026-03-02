@@ -28,8 +28,12 @@ class AdminSettings(BaseSettings):
     
     ALLOWED_ORIGINS: list = [
         "https://hiva.chat",
+        "https://admin.hiva.chat",
         "https://api.hiva.chat",
+        "https://admin-api.hiva.chat",
+        "https://ai.hiva.chat",  # AI Frontend
         "http://localhost:3000",
+        "http://localhost:3001",
         "http://localhost:5173",
         "https://hiva-two.vercel.app",
     ]
@@ -70,7 +74,85 @@ class AdminSettings(BaseSettings):
     # Vanna AI Feature Flags
     USE_VANNA_AI: bool = True  # Set to True to enable Vanna AI for SQL generation
     VANNA_FALLBACK_TO_LEGACY: bool = True  # Fallback to legacy SQL generator if Vanna fails
-    
+
+    # V2 State Isolation Configuration
+    JWT_SECRET_KEY: Optional[str] = None  # Env fallback only; prefer Vault at runtime
+    STATE_CONFIG_PATH: Optional[str] = None  # Path to states.yaml (defaults to config/states.yaml)
+    ENABLE_STATE_ISOLATION: bool = True  # Enable v2 state-isolated endpoints
+    GROQ_PRIMARY_MODEL: Optional[str] = None  # Override Groq model for v2 (default: auto-select)
+    AUDIT_LOG_ENABLED: bool = False  # Enable audit logging for v2 queries
+
+    # HashiCorp Vault Configuration
+    VAULT_URL: Optional[str] = None  # e.g. "http://vault:8200"
+    VAULT_ROLE_ID: Optional[str] = None
+    VAULT_SECRET_ID: Optional[str] = None
+    VAULT_MOUNT_POINT: str = "secret"
+    VAULT_ENABLED: bool = False  # Set True when Vault is provisioned
+
+    # Redis Configuration
+    REDIS_URL: Optional[str] = None  # Fallback; prefer Vault path hiva/redis
+    REDIS_MAX_CONNECTIONS: int = 50
+    REDIS_CACHE_DEFAULT_TTL: int = 3600  # 1 hour default
+
+    # Telegram Alerting
+    TELEGRAM_BOT_TOKEN: Optional[str] = None  # Fallback; prefer Vault path hiva/telegram
+    TELEGRAM_WEBHOOK_URL: Optional[str] = None
+    TELEGRAM_ENABLED: bool = False
+
+    # Morning Briefing
+    BRIEFING_ENABLED: bool = False
+    BRIEFING_HOUR: int = 8  # 08:00
+    BRIEFING_MINUTE: int = 0
+    BRIEFING_TIMEZONE: str = "Africa/Lagos"
+
+    # ── Org DB connections (plug-and-play multi-tenant) ──────────────────────
+    # PostgreSQL DSN for the platform metadata DB (orgs, connections, audit log).
+    # If unset, agency endpoints return 503 until configured.
+    PLATFORM_DB_URL: Optional[str] = None
+
+    # 32-byte base64-encoded key used as the HKDF master KEK when Vault
+    # transit is unavailable. Generate with: python -c "import os,base64; print(base64.b64encode(os.urandom(32)).decode())"
+    MASTER_ENCRYPTION_KEY: Optional[str] = None
+
+    # Vault transit mount for DEK wrapping (requires VAULT_ENABLED=True)
+    VAULT_TRANSIT_MOUNT: str = "transit"
+
+    # Maximum pools kept in the DynamicConnectionManager registry per org.
+    # Oldest-idle pool is evicted when limit is reached.
+    MAX_POOLS_PER_ORG: int = 3
+
+    # Seconds before an idle (unused) pool is evicted from the registry.
+    POOL_IDLE_TIMEOUT_SECONDS: int = 300
+
+    # Maximum SQL rows returned from any org DB query (hard cap appended as LIMIT).
+    ORG_QUERY_MAX_ROWS: int = 1000
+
+    # Per-org rate limits (checked against Redis sliding window).
+    ORG_CHAT_RATE_LIMIT_PER_HOUR: int = 60
+    ORG_INSIGHT_RATE_LIMIT_PER_HOUR: int = 20
+
+    # Schema cache TTL in seconds (4 hours default).
+    SCHEMA_CACHE_TTL_SECONDS: int = 14400
+
+    # Whether to auto-create platform DB tables at startup (dev convenience;
+    # use Alembic migrations in production).
+    PLATFORM_DB_AUTO_MIGRATE: bool = True
+
+    # ── Connection health monitor ───────────────────────────────────────────────
+    # How often to run background health checks (seconds; default 4 hours).
+    CONNECTION_HEALTH_CHECK_INTERVAL: int = 14400
+    # Consecutive failures before setting status='error' and alerting.
+    CONNECTION_HEALTH_FAILURE_THRESHOLD: int = 3
+
+    # ── Per-org enterprise rate limits ─────────────────────────────────────────
+    # Used when org.tier = 'enterprise' and no org-level override exists.
+    ENTERPRISE_CHAT_RATE_LIMIT: int = 500
+    ENTERPRISE_INSIGHT_RATE_LIMIT: int = 200
+
+    # ── Intent classification for large schemas ────────────────────────────────
+    # Maximum tables to include in the system prompt after intent filtering.
+    INTENT_SCHEMA_MAX_TABLES: int = 12
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

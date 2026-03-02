@@ -1,48 +1,39 @@
 """
-Document ingestion for Clinical PPH knowledge base (ChromaDB).
+Document ingestion for Clinical PPH knowledge base (Qdrant).
 
-This module handles ingestion of FAQ and policy documents into the vector store.
-Supports multiple document formats: PDF, DOCX, TXT, MD, and JSONL.
+Ingests FAQ and policy documents into Qdrant vector store.
 
 Usage:
-  - Ingest all documents:
-      python -m clinical_pph.ingest
-  - Clear and re-ingest:
-      python -m clinical_pph.ingest --clear
+    python -m clinical_pph.ingest
+    python -m clinical_pph.ingest --clear
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Any, Iterable
-import hashlib
-import logging
+import uuid
 
+from qdrant_client.models import PointStruct
 from sentence_transformers import SentenceTransformer
 
 from app.core.config import settings
 from app.rag.utils import extract_text_from_pdf, extract_text_from_docx, chunk_text
-from .store import get_or_create_collection, delete_collection
+from .store import get_client, get_or_create_collection, delete_collection, COLLECTION_NAME
 
 logger = logging.getLogger(__name__)
 
-# Base directory for Clinical PPH documents
+# Document directories
 BASE_DIR = Path(__file__).resolve().parent
 DOCS_DIR = BASE_DIR / "docs"
 
 
 def _iter_files(root: Path) -> Iterable[Path]:
-    """
-    Iterate over all supported document files in a directory tree.
-    
-    Args:
-        root: Root directory to search
-        
-    Yields:
-        Path objects for supported files
-    """
+    """Iterate over supported document files."""
     if not root.exists():
         logger.warning(f"Document directory does not exist: {root}")
         return
@@ -57,17 +48,7 @@ def _read_text_file(p: Path) -> str:
 
 
 def _load_jsonl(p: Path) -> list[dict[str, Any]]:
-    """
-    Load Q&A pairs from JSONL file.
-    
-    Expected format: One JSON object per line with 'question' and 'answer' fields.
-    
-    Args:
-        p: Path to JSONL file
-        
-    Returns:
-        List of Q&A dictionaries
-    """
+    """Load Q&A pairs from JSONL file."""
     items = []
     try:
         with open(p, "r", encoding="utf-8") as f:
@@ -80,164 +61,129 @@ def _load_jsonl(p: Path) -> list[dict[str, Any]]:
                     items.append(item)
                 except json.JSONDecodeError as e:
                     logger.warning(f"Invalid JSON on line {line_num} in {p}: {e}")
-                    continue
     except Exception as e:
         logger.error(f"Error reading JSONL file {p}: {e}")
     return items
 
 
 def _extract_text(p: Path) -> str:
-    """
-    Extract text content from a document file.
-    
-    Supports PDF, DOCX, TXT, and MD formats.
-    Uses OCR fallback for PDFs that fail regular extraction.
-    
-    Args:
-        p: Path to document file
-        
-    Returns:
-        Extracted text content
-    """
+    """Extract text content from a document file."""
     suffix = p.suffix.lower()
     if suffix == ".pdf":
-        # Try regular extraction first, then OCR if needed
         try:
             text = extract_text_from_pdf(str(p), use_ocr=False)
-            if len(text) < 100:  # If minimal text, try OCR
+            if len(text) < 100:
                 logger.info(f"Minimal text from {p.name}, trying OCR...")
                 text = extract_text_from_pdf(str(p), use_ocr=True)
             return text
         except Exception as e:
-            logger.warning(f"Regular PDF extraction failed for {p.name}: {e}, trying OCR...")
+            logger.warning(f"PDF extraction failed for {p.name}: {e}")
             try:
                 return extract_text_from_pdf(str(p), use_ocr=True)
-            except Exception as ocr_e:
-                logger.error(f"OCR also failed for {p.name}: {ocr_e}")
+            except Exception:
                 return ""
     if suffix == ".docx":
         return extract_text_from_docx(str(p))
     if suffix in {".txt", ".md"}:
         return _read_text_file(p)
     if suffix == ".jsonl":
-        # JSONL files are handled separately
         return ""
     return ""
 
 
 def _stable_id(*parts: str) -> str:
-    """
-    Generate a stable, deterministic ID from parts.
-    
-    Args:
-        *parts: Parts to combine into an ID
-        
-    Returns:
-        MD5 hash of combined parts
-    """
+    """Generate a stable, deterministic ID."""
     return hashlib.md5("::".join(parts).encode("utf-8")).hexdigest()
 
 
 def ingest(clear: bool = False) -> dict[str, Any]:
     """
-    Ingest all documents from the Clinical PPH docs directory into ChromaDB.
-    
-    This function:
-    1. Scans the docs directory for supported document formats
-    2. Extracts text from documents
-    3. Chunks text into smaller pieces for embedding
-    4. Generates embeddings using sentence transformers
-    5. Stores documents, embeddings, and metadata in ChromaDB
-    
+    Ingest all documents into Qdrant.
+
     Args:
         clear: If True, delete existing collection before ingesting
-        
+
     Returns:
         Dictionary with ingestion status and statistics
     """
     if clear:
-        logger.info("Clearing existing Clinical PPH collection...")
+        logger.info("Clearing existing collection...")
         delete_collection()
-    
-    collection = get_or_create_collection()
+
+    # Ensure collection exists
+    get_or_create_collection()
+    client = get_client()
+
     embedder = SentenceTransformer(
         getattr(settings, "EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
     )
 
-    docs: list[str] = []
-    metadatas: list[dict[str, Any]] = []
+    documents: list[str] = []
+    payloads: list[dict[str, Any]] = []
     ids: list[str] = []
 
-    # Process all files in the docs directory
     files_processed = 0
     for p in _iter_files(DOCS_DIR):
         files_processed += 1
         logger.info(f"Processing file {files_processed}: {p.name}")
-        
-        # Handle JSONL files specially (Q&A format)
+
+        # Handle JSONL files (Q&A format)
         if p.suffix.lower() == ".jsonl":
             jsonl_items = _load_jsonl(p)
             logger.info(f"Found {len(jsonl_items)} Q&A pairs in {p.name}")
             for item in jsonl_items:
-                # Format Q&A as a single document chunk
                 question = item.get("question", "").strip()
                 answer = item.get("answer", "").strip()
                 if not question and not answer:
                     continue
-                
-                # Combine Q&A into a single text chunk
+
                 qa_text = f"Question: {question}\n\nAnswer: {answer}"
                 if item.get("section"):
                     qa_text = f"Section: {item.get('section')}\n\n{qa_text}"
-                
-                # Use the Q&A as-is (no chunking for JSONL items)
+
                 doc_id = _stable_id("clinical_pph", str(p), item.get("intent", ""), question)
-                docs.append(qa_text)
-                metadatas.append(
-                    {
-                        "kb_id": "clinical_pph",
-                        "source_path": str(p),
-                        "doc_type": "qa_pair",
-                        "intent": item.get("intent", ""),
-                        "section": item.get("section", ""),
-                        "question": question[:200],  # Store first 200 chars for reference
-                    }
-                )
+                documents.append(qa_text)
+                payloads.append({
+                    "text": qa_text,
+                    "kb_id": "clinical_pph",
+                    "source_path": str(p),
+                    "doc_type": "qa_pair",
+                    "intent": item.get("intent", ""),
+                    "section": item.get("section", ""),
+                    "question": question[:200],
+                })
                 ids.append(doc_id)
             continue
-        
-        # Handle regular documents (PDF, DOCX, TXT, MD)
+
+        # Handle regular documents
         text = _extract_text(p)
         if not text:
             logger.warning(f"No text extracted from {p.name}")
             continue
-        
+
         logger.info(f"Extracted {len(text)} characters from {p.name}, chunking...")
-        chunks = chunk_text(
+        chunks = list(chunk_text(
             text,
             chunk_size=getattr(settings, "RAG_CHUNK_SIZE", 900),
             overlap=getattr(settings, "RAG_CHUNK_OVERLAP", 120),
-        )
-        
-        chunk_count = 0
-        for i, chunk in enumerate(chunks):
-            chunk_count += 1
-            doc_id = _stable_id("clinical_pph", str(p), str(i))
-            docs.append(chunk)
-            metadatas.append(
-                {
-                    "kb_id": "clinical_pph",
-                    "source_path": str(p),
-                    "chunk_index": i,
-                    "doc_type": "document",
-                    "file_name": p.name,
-                }
-            )
-            ids.append(doc_id)
-        
-        logger.info(f"Created {chunk_count} chunks from {p.name}")
+        ))
 
-    if not docs:
+        for i, chunk in enumerate(chunks):
+            doc_id = _stable_id("clinical_pph", str(p), str(i))
+            documents.append(chunk)
+            payloads.append({
+                "text": chunk,
+                "kb_id": "clinical_pph",
+                "source_path": str(p),
+                "chunk_index": i,
+                "doc_type": "document",
+                "file_name": p.name,
+            })
+            ids.append(doc_id)
+
+        logger.info(f"Created {len(chunks)} chunks from {p.name}")
+
+    if not documents:
         logger.warning("No documents found to ingest")
         return {
             "kb_id": "clinical_pph",
@@ -246,47 +192,53 @@ def ingest(clear: bool = False) -> dict[str, Any]:
             "files_processed": files_processed,
         }
 
-    logger.info(f"Generating embeddings for {len(docs)} document chunks...")
-    embeddings = embedder.encode(docs, show_progress_bar=True).tolist()
+    logger.info(f"Generating embeddings for {len(documents)} document chunks...")
+    embeddings = embedder.encode(documents, show_progress_bar=True).tolist()
 
-    logger.info(f"Storing {len(docs)} documents in ChromaDB...")
-    try:
-        collection.upsert(documents=docs, embeddings=embeddings, metadatas=metadatas, ids=ids)
-        logger.info("Successfully upserted documents")
-    except Exception as e:
-        logger.warning(f"Upsert failed, trying add: {e}")
-        collection.add(documents=docs, embeddings=embeddings, metadatas=metadatas, ids=ids)
-        logger.info("Successfully added documents")
+    logger.info(f"Storing {len(documents)} documents in Qdrant...")
+
+    # Create points
+    points = [
+        PointStruct(
+            id=idx,
+            vector=embedding,
+            payload=payload,
+        )
+        for idx, (embedding, payload) in enumerate(zip(embeddings, payloads))
+    ]
+
+    # Upsert in batches
+    batch_size = 100
+    for i in range(0, len(points), batch_size):
+        batch = points[i:i + batch_size]
+        client.upsert(collection_name=COLLECTION_NAME, points=batch)
+        logger.info(f"Upserted batch {i // batch_size + 1}/{(len(points) - 1) // batch_size + 1}")
+
+    logger.info("Ingestion complete")
 
     return {
         "kb_id": "clinical_pph",
         "status": "ok",
-        "count": len(docs),
+        "count": len(documents),
         "files_processed": files_processed,
-        "collection": collection.name,
+        "collection": COLLECTION_NAME,
     }
 
 
 def ingest_all() -> dict[str, Any]:
-    """
-    Convenience function to ingest all documents.
-    
-    Returns:
-        Dictionary with ingestion status and statistics
-    """
+    """Convenience function to ingest all documents."""
     return ingest(clear=False)
 
 
 def main():
-    """Command-line interface for document ingestion."""
-    parser = argparse.ArgumentParser(
-        description="Ingest Clinical PPH documents into ChromaDB."
+    """CLI entry point."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
-    parser.add_argument(
-        "--clear",
-        action="store_true",
-        help="Clear the existing collection before ingesting"
-    )
+
+    parser = argparse.ArgumentParser(description="Ingest Clinical PPH documents into Qdrant")
+    parser.add_argument("--clear", action="store_true", help="Clear existing collection")
     args = parser.parse_args()
 
     result = ingest(clear=args.clear)
@@ -295,4 +247,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

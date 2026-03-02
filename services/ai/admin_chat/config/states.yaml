@@ -1,0 +1,132 @@
+# Nigerian State Configurations for HIVA Admin Analytics
+# State isolation ensures queries are filtered by state via users.state -> states.id join path
+
+states:
+  zamfara:
+    name: "Zamfara State"
+    code: "zamfara"
+    region: "North-West"
+    capital: "Gusau"
+    db_filter: "Zamfara"
+    hospitals:
+      - "Federal Medical Centre Gusau"
+      - "Yariman Bakura Specialist Hospital"
+    health_context: >
+      Zamfara State faces challenges including lead poisoning from artisanal gold mining,
+      high maternal mortality, and malaria prevalence. Primary healthcare coverage is expanding
+      through NHIS integration.
+
+  kano:
+    name: "Kano State"
+    code: "kano"
+    region: "North-West"
+    capital: "Kano"
+    db_filter: "Kano"
+    hospitals:
+      - "Aminu Kano Teaching Hospital"
+      - "Murtala Muhammad Specialist Hospital"
+    health_context: >
+      Kano is Nigeria's most populous state. Key health challenges include communicable diseases,
+      maternal health, and childhood immunization coverage gaps. Has the largest NHIS enrollee base
+      in the North-West zone.
+
+  kaduna:
+    name: "Kaduna State"
+    code: "kaduna"
+    region: "North-West"
+    capital: "Kaduna"
+    db_filter: "Kaduna"
+    hospitals:
+      - "Barau Dikko Teaching Hospital"
+      - "44 Nigerian Army Reference Hospital"
+    health_context: >
+      Kaduna State has a mixed urban-rural health landscape. Significant investment in primary
+      healthcare infrastructure. Key focus areas include maternal health and disease surveillance.
+
+  sokoto:
+    name: "Sokoto State"
+    code: "sokoto"
+    region: "North-West"
+    capital: "Sokoto"
+    db_filter: "Sokoto"
+    hospitals:
+      - "Usmanu Danfodiyo University Teaching Hospital"
+      - "Specialist Hospital Sokoto"
+    health_context: >
+      Sokoto State has among the highest maternal mortality rates in Nigeria. Healthcare
+      infrastructure is concentrated in the capital with limited rural coverage. Meningitis
+      outbreaks are a recurring concern.
+
+  kogi:
+    name: "Kogi State"
+    code: "kogi"
+    region: "North-Central"
+    capital: "Lokoja"
+    db_filter: "Kogi"
+    hospitals:
+      - "Federal Medical Centre Lokoja"
+      - "Kogi State Specialist Hospital"
+    health_context: >
+      Kogi State is strategically located at the confluence of the Niger and Benue rivers.
+      Key health challenges include malaria, waterborne diseases, and maternal health.
+      NHIS coverage is expanding across urban and rural LGAs.
+
+  osun:
+    name: "Osun State"
+    code: "osun"
+    region: "South-West"
+    capital: "Osogbo"
+    db_filter: "Osun"
+    hospitals:
+      - "LAUTECH Teaching Hospital Osogbo"
+      - "Asubiaro State Hospital"
+    health_context: >
+      Osun State has a relatively developed healthcare infrastructure in the South-West zone.
+      Focus areas include non-communicable diseases, maternal health, and expanding primary
+      healthcare access to rural communities.
+
+  adamawa:
+    name: "Adamawa State"
+    code: "adamawa"
+    region: "North-East"
+    capital: "Yola"
+    db_filter: "Adamawa"
+    hospitals:
+      - "Federal Medical Centre Yola"
+      - "Specialist Hospital Yola"
+    health_context: >
+      Adamawa State faces healthcare challenges compounded by insurgency-related displacement.
+      Key focus areas include emergency healthcare, childhood immunization, and rebuilding
+      health infrastructure in affected communities.
+
+  rivers:
+    name: "Rivers State"
+    code: "rivers"
+    region: "South-South"
+    capital: "Port Harcourt"
+    db_filter: "Rivers"
+    hospitals:
+      - "University of Port Harcourt Teaching Hospital"
+      - "Rivers State University Teaching Hospital"
+    health_context: >
+      Rivers State has significant healthcare infrastructure in Port Harcourt. Key challenges
+      include oil pollution-related health issues, waterborne diseases, and ensuring healthcare
+      access in riverine communities.
+
+  fct:
+    name: "Federal Capital Territory"
+    code: "fct"
+    region: "North-Central"
+    capital: "Abuja"
+    db_filter: "FCT"
+    hospitals:
+      - "National Hospital Abuja"
+      - "University of Abuja Teaching Hospital"
+    health_context: >
+      The Federal Capital Territory has Nigeria's most concentrated healthcare infrastructure.
+      Challenges include population growth outpacing facilities, disparities between urban
+      Abuja and satellite towns, and serving as a referral destination for the entire country.
+
+# Database join path for state isolation:
+# users.state -> states.id WHERE states.name LIKE '%{db_filter}%'
+# This is the canonical path used by the isolation guard.

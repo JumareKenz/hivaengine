@@ -1,87 +1,76 @@
 """
-Vector store helpers for Clinical PPH knowledge base (ChromaDB).
+Vector store for Clinical PPH knowledge base (Qdrant).
 
-This module provides a persistent vector store using ChromaDB, isolated
-from other knowledge bases in the system.
+Provides persistent vector storage using Qdrant for the Clinical PPH KB.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
+import logging
 from typing import Optional
 
-from chromadb import PersistentClient
-from chromadb.config import Settings as ChromaSettings
-from chromadb.api.models.Collection import Collection
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, VectorParams
+
+logger = logging.getLogger(__name__)
+
+# Collection configuration
+COLLECTION_NAME = "clinical_pph"
+VECTOR_SIZE = 384  # BAAI/bge-small-en-v1.5
+
+# Qdrant server URL
+QDRANT_URL = "http://localhost:6333"
+
+_client: Optional[QdrantClient] = None
 
 
-# Base directory for the clinical_pph module
-BASE_DIR = Path(__file__).resolve().parent
-CHROMA_DIR = BASE_DIR / "db"
-COLLECTION_NAME = "clinical_pph_collection"
-
-_client: Optional[PersistentClient] = None
-
-
-def get_client() -> PersistentClient:
-    """
-    Get or create the ChromaDB persistent client.
-    
-    Returns:
-        Persistent ChromaDB client instance
-    """
+def get_client() -> QdrantClient:
+    """Get or create the Qdrant client."""
     global _client
     if _client is None:
-        CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-        _client = PersistentClient(
-            path=str(CHROMA_DIR),
-            settings=ChromaSettings(anonymized_telemetry=False),
-        )
+        _client = QdrantClient(url=QDRANT_URL)
+        logger.info(f"Qdrant client connected to: {QDRANT_URL}")
     return _client
 
 
-def get_or_create_collection() -> Collection:
+def get_or_create_collection() -> str:
     """
-    Get or create the Clinical PPH collection in ChromaDB.
-    
+    Ensure the Clinical PPH collection exists.
+
     Returns:
-        ChromaDB collection for Clinical PPH documents
+        Collection name
     """
     client = get_client()
-    return client.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={
-            "kb_id": "clinical_pph",
-            "description": "Clinical PPH (Postpartum Hemorrhage) knowledge base - FAQs and policy documents",
-            "domain": "clinical",
-            "topic": "postpartum_hemorrhage"
-        },
-    )
+    collections = client.get_collections().collections
+    existing = [c.name for c in collections]
+
+    if COLLECTION_NAME not in existing:
+        logger.info(f"Creating collection: {COLLECTION_NAME}")
+        client.create_collection(
+            collection_name=COLLECTION_NAME,
+            vectors_config=VectorParams(
+                size=VECTOR_SIZE,
+                distance=Distance.COSINE,
+            ),
+        )
+    return COLLECTION_NAME
 
 
 def delete_collection():
-    """
-    Delete the Clinical PPH collection.
-    Useful for re-ingestion or cleanup.
-    """
+    """Delete the Clinical PPH collection."""
     client = get_client()
     try:
         client.delete_collection(COLLECTION_NAME)
+        logger.info(f"Deleted collection: {COLLECTION_NAME}")
     except Exception:
         pass
 
 
 def get_collection_count() -> int:
-    """
-    Get the number of documents in the collection.
-    
-    Returns:
-        Number of documents in the collection, or 0 if collection doesn't exist
-    """
+    """Get the number of documents in the collection."""
     try:
-        collection = get_or_create_collection()
-        return collection.count()
+        client = get_client()
+        info = client.get_collection(COLLECTION_NAME)
+        return info.points_count or 0
     except Exception:
         return 0
-
-

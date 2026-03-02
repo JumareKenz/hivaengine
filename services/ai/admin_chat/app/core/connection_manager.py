@@ -1,0 +1,526 @@
+"""
+Dynamic per-org database connection pool manager.
+
+Design
+──────
+• One asyncpg / aiomysql pool per ``conn_id`` (org DB connection record).
+• Pools are created lazily on first use (cold-start safe).
+• Idle pools (unused for > IDLE_TIMEOUT seconds) are evicted by a background
+  task started in the FastAPI lifespan.
+• Read-only mode is enforced at session level for every new connection:
+    MySQL:    SET SESSION TRANSACTION READ ONLY
+    Postgres: default_transaction_read_only = on  (server_settings)
+• Credentials are decrypted in memory only for the duration of pool
+  construction, then zeroed.  Python str internment limits zeroing of the
+  plaintext password string; pools are built in an isolated helper scope to
+  minimise the window.
+
+Thread / async safety
+─────────────────────
+The registry uses asyncio.Lock so concurrent coroutines do not race on
+pool creation.  All public methods are async.
+
+Singleton
+─────────
+  init_connection_manager(crypto)   ← call once in FastAPI lifespan
+  get_connection_manager()          ← inject in route handlers
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+from typing import Any, AsyncGenerator, Dict, Optional, Tuple
+
+import aiomysql
+import asyncpg
+
+from .credential_crypto import CredentialCrypto, _zero_bytes
+
+logger = logging.getLogger("hiva.conn_manager")
+
+# Seconds without activity before a pool is evicted from the registry
+_DEFAULT_IDLE_TIMEOUT = 300
+# Per-pool limits (kept small so customer DBs aren't overwhelmed)
+_POOL_MIN = 1
+_POOL_MAX = 5
+# Query / statement timeout (ms for MySQL, ms for Postgres via server_settings)
+_STMT_TIMEOUT_MS = 30_000
+
+
+# ── Pool type alias ────────────────────────────────────────────────────────────
+
+# Registry entry: (pool_object, db_type_string)
+_PoolEntry = Tuple[Any, str]
+
+
+class DynamicConnectionManager:
+    """
+    Per-org lazy connection pool registry with idle eviction.
+
+    Parameters
+    ──────────
+    crypto            CredentialCrypto instance for DEK unwrapping.
+    max_pools_per_org Maximum pools an org may hold simultaneously.
+                      Oldest-idle pool is evicted when exceeded.
+    idle_timeout      Seconds before an unused pool is closed.
+    """
+
+    def __init__(
+        self,
+        crypto: CredentialCrypto,
+        max_pools_per_org: int = 3,
+        idle_timeout: int = _DEFAULT_IDLE_TIMEOUT,
+    ):
+        self._crypto = crypto
+        self._max_pools_per_org = max_pools_per_org
+        self._idle_timeout = idle_timeout
+
+        self._registry: Dict[str, _PoolEntry] = {}
+        self._last_used: Dict[str, float] = {}
+        self._org_conn_ids: Dict[str, list] = {}  # org_id → [conn_id, ...]
+        self._lock: asyncio.Lock = asyncio.Lock()
+
+    # ── Pool construction ─────────────────────────────────────────────────────
+
+    async def _build_pool(
+        self, conn_row: Dict[str, Any], org_id: str
+    ) -> _PoolEntry:
+        """
+        Decrypt credentials, create the pool, zero the DEK.
+        Credentials live in local vars only; not assigned to self.
+        """
+        dek = self._crypto.unwrap_dek(conn_row["encryption_key_id"], org_id)
+        try:
+            plain = self._crypto.decrypt_connection(
+                {
+                    "host": conn_row["host_encrypted"],
+                    "database_name": conn_row["database_name_encrypted"],
+                    "username": conn_row["username_encrypted"],
+                    "password": conn_row["encrypted_password"],
+                },
+                dek,
+            )
+        finally:
+            _zero_bytes(dek)
+
+        db_type = conn_row["db_type"]
+        host = plain["host"]
+        port = int(conn_row["port"])
+        db = plain["database_name"]
+        user = plain["username"]
+        pwd = plain["password"]
+
+        try:
+            if db_type == "mysql":
+                pool = await aiomysql.create_pool(
+                    host=host,
+                    port=port,
+                    user=user,
+                    password=pwd,
+                    db=db,
+                    minsize=_POOL_MIN,
+                    maxsize=_POOL_MAX,
+                    autocommit=False,
+                    connect_timeout=10,
+                    # Read-only at session level (Layer 2 of 3-layer read-only)
+                    init_command="SET SESSION TRANSACTION READ ONLY",
+                )
+            elif db_type == "postgresql":
+                pool = await asyncpg.create_pool(
+                    host=host,
+                    port=port,
+                    user=user,
+                    password=pwd,
+                    database=db,
+                    min_size=_POOL_MIN,
+                    max_size=_POOL_MAX,
+                    command_timeout=_STMT_TIMEOUT_MS / 1000,
+                    server_settings={
+                        "statement_timeout": str(_STMT_TIMEOUT_MS),
+                        "default_transaction_read_only": "on",
+                        "application_name": "hiva-org-query",
+                    },
+                )
+            elif db_type in ("qdrant", "pgvector"):
+                # Vector DB connections are handled via get_vector_client(), not pool
+                raise ValueError(
+                    f"db_type={db_type!r} is a vector database. "
+                    f"Use get_vector_client() instead of get_connection()."
+                )
+            else:
+                raise ValueError(f"Unsupported db_type: {db_type!r}")
+        except Exception as exc:
+            # Re-raise without credential details
+            raise ConnectionError(
+                f"Failed to build pool for conn {conn_row.get('id', '?')} "
+                f"(db_type={db_type}): {type(exc).__name__}"
+            ) from exc
+
+        logger.info(
+            "Pool created: conn_id=%s db_type=%s",
+            conn_row.get("id"), db_type,
+        )
+        return pool, db_type
+
+    # ── Lazy pool acquisition ─────────────────────────────────────────────────
+
+    @asynccontextmanager
+    async def get_connection(
+        self,
+        conn_id: str,
+        conn_row: Dict[str, Any],
+        org_id: str,
+    ) -> AsyncGenerator[Tuple[Any, str], None]:
+        """
+        Async context manager that yields ``(connection, db_type)``.
+
+        On first call for a given conn_id the pool is created lazily.
+        Subsequent calls reuse the pooled connection.
+
+        Usage::
+
+            async with manager.get_connection(cid, row, org_id) as (conn, db_type):
+                if db_type == "mysql":
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT 1")
+                else:
+                    result = await conn.fetch("SELECT 1")
+        """
+        async with self._lock:
+            if conn_id not in self._registry:
+                await self._ensure_org_pool_limit(org_id, conn_id)
+                pool, db_type = await self._build_pool(conn_row, org_id)
+                self._registry[conn_id] = (pool, db_type)
+                self._org_conn_ids.setdefault(org_id, []).append(conn_id)
+
+            pool, db_type = self._registry[conn_id]
+            self._last_used[conn_id] = time.monotonic()
+
+        if db_type == "mysql":
+            async with pool.acquire() as conn:
+                yield conn, db_type
+        else:
+            async with pool.acquire() as conn:
+                yield conn, db_type
+
+    # ── Standalone connection test (no pool) ──────────────────────────────────
+
+    async def test_connection(
+        self,
+        *,
+        host: str,
+        port: int,
+        db_type: str,
+        database_name: str,
+        username: str,
+        password: str,
+        ssl_mode: str = "require",
+    ) -> Dict[str, Any]:
+        """
+        Open a bare (non-pooled) connection, run SELECT 1 + VERSION query,
+        immediately close.  Returns a dict matching ``TestResult`` schema.
+
+        Credentials are NEVER logged in this method.
+        """
+        import time as _time
+
+        t0 = _time.monotonic()
+        result: Dict[str, Any] = {
+            "success": False,
+            "latency_ms": None,
+            "message": "",
+            "server_version": None,
+            "tables_count": None,
+        }
+
+        try:
+            if db_type == "mysql":
+                conn = await asyncio.wait_for(
+                    aiomysql.connect(
+                        host=host,
+                        port=port,
+                        user=username,
+                        password=password,
+                        db=database_name,
+                        connect_timeout=10,
+                    ),
+                    timeout=15,
+                )
+                try:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT VERSION()")
+                        row = await cur.fetchone()
+                        result["server_version"] = (
+                            f"MySQL {row[0]}" if row else "MySQL (unknown version)"
+                        )
+                        await cur.execute(
+                            "SELECT COUNT(*) FROM information_schema.tables "
+                            "WHERE table_schema = DATABASE()"
+                        )
+                        count_row = await cur.fetchone()
+                        result["tables_count"] = count_row[0] if count_row else 0
+                finally:
+                    conn.close()
+
+            elif db_type == "postgresql":
+                conn = await asyncio.wait_for(
+                    asyncpg.connect(
+                        host=host,
+                        port=port,
+                        user=username,
+                        password=password,
+                        database=database_name,
+                        timeout=15,
+                    ),
+                    timeout=15,
+                )
+                try:
+                    version = await conn.fetchval("SELECT version()")
+                    result["server_version"] = str(version) if version else "PostgreSQL"
+                    tables_count = await conn.fetchval(
+                        "SELECT count(*)::int FROM information_schema.tables "
+                        "WHERE table_schema NOT IN ('pg_catalog','information_schema')"
+                    )
+                    result["tables_count"] = tables_count or 0
+                finally:
+                    await conn.close()
+
+            else:
+                result["message"] = f"Unsupported db_type: {db_type!r}"
+                return result
+
+            elapsed = int((time.monotonic() - t0) * 1000)
+            result["success"] = True
+            result["latency_ms"] = elapsed
+            result["message"] = "Connection successful"
+
+        except asyncio.TimeoutError:
+            result["message"] = "Connection timed out (>15s)"
+        except Exception as exc:
+            # Sanitise: strip anything that might echo credentials back
+            msg = str(exc)
+            for secret in (password, username):
+                if secret and secret in msg:
+                    msg = msg.replace(secret, "***")
+            result["message"] = msg
+
+        if result["latency_ms"] is None:
+            result["latency_ms"] = int((time.monotonic() - t0) * 1000)
+
+        return result
+
+    async def test_connection_by_row(
+        self, conn_row: Dict[str, Any], org_id: str
+    ) -> Dict[str, Any]:
+        """
+        Decrypt a stored connection row and run a test.  Zeros DEK after use.
+        """
+        dek = self._crypto.unwrap_dek(conn_row["encryption_key_id"], org_id)
+        try:
+            plain = self._crypto.decrypt_connection(
+                {
+                    "host": conn_row["host_encrypted"],
+                    "database_name": conn_row["database_name_encrypted"],
+                    "username": conn_row["username_encrypted"],
+                    "password": conn_row["encrypted_password"],
+                },
+                dek,
+            )
+        finally:
+            _zero_bytes(dek)
+
+        return await self.test_connection(
+            host=plain["host"],
+            port=int(conn_row["port"]),
+            db_type=conn_row["db_type"],
+            database_name=plain["database_name"],
+            username=plain["username"],
+            password=plain["password"],
+            ssl_mode=conn_row.get("ssl_mode", "require"),
+        )
+
+    # ── Pool eviction ─────────────────────────────────────────────────────────
+
+    async def evict_pool(self, conn_id: str) -> None:
+        """Close and remove a pool from the registry (credential rotation, deletion)."""
+        async with self._lock:
+            entry = self._registry.pop(conn_id, None)
+            self._last_used.pop(conn_id, None)
+            # Remove from org index
+            for conn_ids in self._org_conn_ids.values():
+                if conn_id in conn_ids:
+                    conn_ids.remove(conn_id)
+
+        if entry:
+            pool, db_type = entry
+            try:
+                if db_type == "mysql":
+                    pool.close()
+                    await pool.wait_closed()
+                else:
+                    await pool.close()
+            except Exception:
+                pass
+            logger.info("Pool evicted: conn_id=%s", conn_id)
+
+    async def evict_idle_pools(self) -> int:
+        """
+        Close all pools that have been idle longer than ``idle_timeout``.
+        Returns the number of pools evicted.  Called by the background task.
+        """
+        now = time.monotonic()
+        to_evict = [
+            cid
+            for cid, last in self._last_used.items()
+            if now - last > self._idle_timeout
+        ]
+        for cid in to_evict:
+            await self.evict_pool(cid)
+        if to_evict:
+            logger.info("Evicted %d idle pools: %s", len(to_evict), to_evict)
+        return len(to_evict)
+
+    async def evict_all(self) -> None:
+        """Close every pool.  Called on application shutdown."""
+        conn_ids = list(self._registry.keys())
+        for cid in conn_ids:
+            await self.evict_pool(cid)
+        logger.info("All %d org DB pools closed", len(conn_ids))
+
+    # ── Per-org pool limit ────────────────────────────────────────────────────
+
+    async def _ensure_org_pool_limit(self, org_id: str, new_conn_id: str) -> None:
+        """
+        If adding new_conn_id would exceed max_pools_per_org for this org,
+        evict the oldest-idle existing pool belonging to this org.
+        Must be called inside self._lock.
+        """
+        org_ids = self._org_conn_ids.get(org_id, [])
+        while len(org_ids) >= self._max_pools_per_org:
+            # Find oldest-idle pool for this org
+            oldest = min(
+                (cid for cid in org_ids if cid in self._last_used),
+                key=lambda c: self._last_used.get(c, 0),
+                default=None,
+            )
+            if oldest:
+                logger.warning(
+                    "Org %s hit pool limit (%d); evicting idle pool %s",
+                    org_id, self._max_pools_per_org, oldest,
+                )
+                # Release lock temporarily to evict (evict_pool acquires it)
+                # We remove manually here since we hold the lock
+                entry = self._registry.pop(oldest, None)
+                self._last_used.pop(oldest, None)
+                org_ids.remove(oldest)
+                if entry:
+                    pool, db_type = entry
+                    try:
+                        if db_type == "mysql":
+                            pool.close()
+                        else:
+                            await pool.close()
+                    except Exception:
+                        pass
+            else:
+                break
+
+    # ── Vector DB stubs ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def is_vector_db(conn_row: Dict[str, Any]) -> bool:
+        """
+        Return True if *conn_row* represents a vector database (Qdrant or pgvector).
+
+        Vector connections use extra_options for collection_name / api_key and
+        cannot use get_connection() — call get_vector_client() instead.
+        """
+        return conn_row.get("db_type") in ("qdrant", "pgvector")
+
+    async def get_vector_client(
+        self,
+        conn_id: str,
+        conn_row: Dict[str, Any],
+        org_id: str,
+    ):
+        """
+        Return an appropriate vector-DB client for *conn_row*.
+
+        Currently a scaffold.  Full implementation routes to:
+          • Qdrant  → providers_rag QdrantClient (REST / gRPC)
+          • pgvector → asyncpg pool with pgvector extension
+
+        The existing providers_rag pipeline (app/providers_rag/) handles actual
+        RAG retrieval once a client is obtained.
+
+        Raises NotImplementedError until full RAG routing is wired in.
+        """
+        db_type = conn_row.get("db_type")
+        if db_type == "qdrant":
+            # Future: decrypt host/api_key from extra_options, create QdrantClient
+            raise NotImplementedError(
+                "Qdrant vector client is scaffolded but not yet fully implemented. "
+                "Use the existing providers_rag pipeline for Qdrant access."
+            )
+        elif db_type == "pgvector":
+            # Future: create asyncpg pool with pgvector extension loaded
+            raise NotImplementedError(
+                "pgvector client is scaffolded but not yet fully implemented."
+            )
+        else:
+            raise ValueError(
+                f"get_vector_client() called for non-vector db_type={db_type!r}"
+            )
+
+    # ── Diagnostics ──────────────────────────────────────────────────────────
+
+    @property
+    def pool_count(self) -> int:
+        return len(self._registry)
+
+    def pool_ids(self) -> list:
+        return list(self._registry.keys())
+
+
+# ── Module-level singleton ────────────────────────────────────────────────────
+
+_manager: Optional[DynamicConnectionManager] = None
+
+
+def init_connection_manager(
+    crypto: CredentialCrypto,
+    max_pools_per_org: int = 3,
+    idle_timeout: int = _DEFAULT_IDLE_TIMEOUT,
+) -> DynamicConnectionManager:
+    """Initialise the global DynamicConnectionManager.  Call once in lifespan."""
+    global _manager
+    _manager = DynamicConnectionManager(
+        crypto=crypto,
+        max_pools_per_org=max_pools_per_org,
+        idle_timeout=idle_timeout,
+    )
+    return _manager
+
+
+def get_connection_manager() -> DynamicConnectionManager:
+    """Return the singleton.  Raises RuntimeError if not yet initialised."""
+    if _manager is None:
+        raise RuntimeError(
+            "DynamicConnectionManager not initialised.  "
+            "Call init_connection_manager() during app startup."
+        )
+    return _manager
+
+
+# ── Module-level exports for convenience ─────────────────────────────────────
+
+def is_vector_db(conn_row: Dict[str, Any]) -> bool:
+    """
+    Return True if *conn_row* represents a vector database (Qdrant or pgvector).
+    
+    This is a convenience wrapper around DynamicConnectionManager.is_vector_db().
+    """
+    return DynamicConnectionManager.is_vector_db(conn_row)

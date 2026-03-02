@@ -1,0 +1,524 @@
+# HIVA AI Services - Docker Compose Development Environment
+# POST-MIGRATION CONFIGURATION (February 2026)
+#
+# First Principles Design:
+# - Single command startup: docker-compose up -d
+# - Hot reload for development (code changes reflect immediately)
+# - Schema isolation for shared PostgreSQL (dcal_claims, chatbot_platform)
+# - Health checks ensure proper startup order
+# - Network isolation between services
+#
+# Services:
+# - PostgreSQL: Shared database (dcal_claims, chatbot_platform schemas)
+# - MySQL: Admin Chat analytics (read-only replica)
+# - Redis: Shared caching, sessions, conversation persistence
+# - Qdrant: Vector database for RAG
+# - Main RAG (Port 8000): Provider RAG + Clinical PPH (state chatbots removed)
+# - Clinical PPH (Port 8002): Clinical document retrieval service
+# - Claims Automation (Port 8003): DCAL claims processing service
+# - Admin Chat (Port 8001): SQL analytics chatbot service
+# - Chatbot Platform (Port 8400): Multi-tenant state chatbots (Osun, Zamfara, etc.)
+# - NGINX: API gateway with unified routing
+#
+# Migration Notes:
+# - All state-specific chatbots (Osun, Zamfara, etc.) migrated to platform on :8400
+# - Main RAG (:8000) is now provider-only
+# - Redis promoted to primary for conversation persistence
+
+version: "3.8"
+
+services:
+  # ============================================
+  # INFRASTRUCTURE SERVICES
+  # ============================================
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: hiva_postgres
+    environment:
+      POSTGRES_USER: hiva
+      POSTGRES_PASSWORD: hiva_dev_password
+      POSTGRES_DB: hiva_shared
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-postgres-schemas.sql:/docker-entrypoint-initdb.d/init-schemas.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hiva -d hiva_shared"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hiva_network
+    command: >
+      postgres 
+      -c shared_preload_libraries=pg_stat_statements
+      -c max_connections=200
+
+  mysql:
+    image: mysql:8.0
+    container_name: hiva_mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: hiva_root_password
+      MYSQL_DATABASE: analytics
+      MYSQL_USER: hiva_readonly
+      MYSQL_PASSWORD: hiva_readonly_password
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./scripts/init-mysql-analytics.sql:/docker-entrypoint-initdb.d/init-analytics.sql:ro
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hiva_network
+    # Read-only configuration for analytics
+    command: >
+      --default-authentication-plugin=mysql_native_password
+      --read-only=1
+
+  redis:
+    image: redis:7-alpine
+    container_name: hiva_redis
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - hiva_network
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: hiva_qdrant
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hiva_network
+    environment:
+      QDRANT__SERVICE__HTTP_PORT: 6333
+      QDRANT__SERVICE__GRPC_PORT: 6334
+
+  # ============================================
+# AI SERVICES
+  # ============================================
+
+  # Clinical PPH Service (Port 8002)
+  clinical_pph:
+    build:
+      context: ./services/ai
+      dockerfile: clinical_pph/Dockerfile
+    container_name: hiva_clinical_pph
+    environment:
+      # Service Configuration
+      SERVICE_NAME: clinical-pph
+      PORT: 8002
+      
+      # JWT Configuration (using shared auth)
+      JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
+      JWT_ISSUER: hiva-auth
+      
+      # Qdrant Vector Database
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+      QDRANT_COLLECTION: clinical_pph
+      
+      # Redis Cache
+      REDIS_URL: redis://redis:6379/0
+      
+      # Logging
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    volumes:
+      - ./services/ai/clinical_pph:/app/clinical_pph:ro
+      - ./services/ai/shared:/app/shared:ro
+      - ./keys:/run/secrets:ro
+    ports:
+      - "8002:8002"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    # Development: Hot reload
+    command: uvicorn clinical_pph.main:app --host 0.0.0.0 --port 8002 --reload --reload-dir /app
+
+  # Claims Automation Service (Port 8003)
+  claims_automation:
+    build:
+      context: ./services/ai/claims_automation
+      dockerfile: Dockerfile
+    container_name: hiva_claims_automation
+    environment:
+      # Service Configuration
+      SERVICE_NAME: claims-automation
+      PORT: 8003
+      
+      # Database (PostgreSQL with dcal_claims schema)
+      DATABASE_URL: postgresql://hiva:hiva_dev_password@postgres:5432/hiva_shared?options=-csearch_path=dcal_claims,public
+      
+      # JWT Configuration
+      JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
+      JWT_ISSUER: hiva-auth
+      
+      # Redis
+      REDIS_URL: redis://redis:6379/1
+      
+      # Groq API
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      
+      # Logging
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    volumes:
+      - ./services/ai/claims_automation/src:/app/src:ro
+      - ./services/ai/shared:/app/shared:ro
+      - ./keys:/run/secrets:ro
+    ports:
+      - "8003:8003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8003 --reload --reload-dir /app/src
+
+  # Admin Chat Service (Port 8001)
+  admin_chat:
+    build:
+      context: ./services/ai/admin_chat
+      dockerfile: Dockerfile
+    container_name: hiva_admin_chat
+    environment:
+      # Service Configuration
+      SERVICE_NAME: admin-chat
+      HOST: 0.0.0.0
+      PORT: 8001
+      
+      # Database (MySQL analytics - read only)
+      ANALYTICS_DB_HOST: mysql
+      ANALYTICS_DB_PORT: 3306
+      ANALYTICS_DB_NAME: analytics
+      ANALYTICS_DB_USER: hiva_readonly
+      ANALYTICS_DB_PASSWORD: hiva_readonly_password
+      
+      # JWT Configuration
+      JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
+      JWT_PRIVATE_KEY: /run/secrets/jwt-private.pem
+      JWT_ISSUER: hiva-auth
+      
+      # Redis
+      REDIS_URL: redis://redis:6379/2
+      
+      # Groq API
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      
+      # Legacy Migration (backward compat)
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+      MIGRATION_PHASE: grace
+      
+      # Logging
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    volumes:
+      - ./services/ai/admin_chat/app:/app/app:ro
+      - ./services/ai/shared:/app/shared:ro
+      - ./keys:/run/secrets:ro
+    ports:
+      - "8001:8001"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: python -m main --reload
+
+  # ============================================
+  # POST-MIGRATION ARCHITECTURE (Feb 2026)
+  # ============================================
+  # Port 8000: Main RAG - Provider-only (state chatbots moved to platform)
+  # Port 8400: Chatbot Platform - Multi-tenant state chatbots
+  # 
+  # Migration Notes:
+  # - State-specific chatbots (Osun, Zamfara, etc.) now run on :8400
+  # - Main RAG (:8000) handles Provider RAG + Clinical PPH only
+  # - Qdrant stores all vector data
+  # - Redis used for conversation persistence
+
+  # Main RAG Service - Provider RAG + Clinical PPH (Port 8000)
+  main_rag:
+    build:
+      context: ./services/ai
+      dockerfile: Dockerfile
+    container_name: hiva_main_rag
+    environment:
+      # Service Configuration
+      SERVICE_NAME: provider-rag
+      PORT: 8000
+      
+      # JWT Configuration
+      JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
+      JWT_ISSUER: hiva-auth
+      
+      # Qdrant Vector Database
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+      
+      # Redis (conversation persistence)
+      REDIS_URL: redis://redis:6379/3
+      
+      # Groq API
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      
+      # Logging
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    volumes:
+      - ./services/ai/app:/app/app:ro
+      - ./services/ai/shared:/app/shared:ro
+      - ./keys:/run/secrets:ro
+    ports:
+      - "8000:8000"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: uvicorn main:app --host 0.0.0.0 --port 8400 --reload --reload-dir /app
+
+  # Chatbot Platform Service - Multi-tenant State Chatbots (Port 8400)
+  chatbot_platform:
+    build:
+      context: ./services/ai/chatbot_platform
+      dockerfile: Dockerfile
+    container_name: hiva_chatbot_platform
+    environment:
+      # Service Configuration
+      SERVICE_NAME: chatbot-platform
+      PORT: 8400
+      
+      # Database (PostgreSQL with chatbot_platform schema)
+      DATABASE_URL: postgresql+asyncpg://hiva:hiva_dev_password@postgres:5432/hiva_shared?options=-csearch_path=chatbot_platform,public
+      
+      # JWT Configuration
+      JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
+      JWT_ISSUER: hiva-auth
+      
+      # Redis
+      REDIS_URL: redis://redis:6379/3
+      
+      # Qdrant for embeddings
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+      
+      # Legacy Migration
+      PLATFORM_ADMIN_KEY: ${PLATFORM_ADMIN_KEY}
+      MIGRATION_PHASE: grace
+      
+      # Logging
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    volumes:
+      - ./services/ai/chatbot_platform/app:/app/app:ro
+      - ./services/ai/shared:/app/shared:ro
+      - ./keys:/run/secrets:ro
+    ports:
+      - "8400:8400"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      main_rag:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8400/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app
+
+  # ============================================
+  # GATEWAY & FRONTEND
+  # ============================================
+
+  # NGINX API Gateway (Port 80/443)
+  nginx:
+    image: nginx:alpine
+    container_name: hiva_nginx
+    volumes:
+      - ./services/ai/nginx_gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./services/ai/nginx_gateway/conf.d:/etc/nginx/conf.d:ro
+      - ./keys:/etc/nginx/keys:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      clinical_pph:
+        condition: service_healthy
+      claims_automation:
+        condition: service_healthy
+      admin_chat:
+        condition: service_healthy
+      chatbot_platform:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
+  # ============================================
+  # OBSERVABILITY
+  # ============================================
+
+  # Prometheus for metrics collection
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: hiva_prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
+  # Grafana for dashboards
+  grafana:
+    image: grafana/grafana:latest
+    container_name: hiva_grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
+  # Loki for log aggregation
+  loki:
+    image: grafana/loki:latest
+    container_name: hiva_loki
+    volumes:
+      - ./monitoring/loki-config.yml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
+  # Promtail for log shipping
+  promtail:
+    image: grafana/promtail:latest
+    volumes:
+      - ./monitoring/promtail-config.yml:/etc/promtail/config.yml:ro
+      - /var/log:/var/log:ro
+    depends_on:
+      - loki
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: -config.file=/etc/promtail/config.yml
+
+# ============================================
+# VOLUMES
+# ============================================
+
+volumes:
+  postgres_data:
+    driver: local
+  mysql_data:
+    driver: local
+  redis_data:
+    driver: local
+  qdrant_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+  loki_data:
+    driver: local
+
+# ============================================
+# NETWORKS
+# ============================================
+
+networks:
+  hiva_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

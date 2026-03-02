@@ -172,11 +172,19 @@ class SafetyGovernance:
         
         # Check for Cartesian joins (no ON clause)
         if 'JOIN' in sql_upper:
-            # Count JOINs and ON clauses
-            join_count = len(re.findall(r'\bJOIN\b', sql_upper))
-            on_count = len(re.findall(r'\bON\b', sql_upper))
-            
-            if join_count > on_count:
+            # Split SQL at each JOIN keyword and verify every segment has an ON or USING clause.
+            # This avoids false positives from counting ON in string literals or other contexts.
+            join_segments = re.split(r'\bJOIN\b', sql_upper)
+            # join_segments[0] = text before first JOIN; segments[1..] = text after each JOIN
+            cartesian_count = 0
+            for seg in join_segments[1:]:
+                # Capture content up to the next structural keyword (next JOIN, WHERE, GROUP, etc.)
+                content_before_next_clause = re.split(
+                    r'\b(JOIN|WHERE|GROUP|ORDER|HAVING|LIMIT|UNION)\b', seg
+                )[0]
+                if not re.search(r'\b(ON|USING)\b', content_before_next_clause):
+                    cartesian_count += 1
+            if cartesian_count > 0:
                 return (
                     False,
                     "Query contains Cartesian join (missing ON clause). "

@@ -1,0 +1,48 @@
+# Per-state Groq API configuration
+# API keys are loaded from Vault (path: hiva/groq/{state_code})
+# Shared GROQ_API_KEY from env is used as fallback if Vault is unavailable
+
+groq:
+  default_model: "openai/gpt-oss-20b"
+  states:
+    zamfara:
+      key_path: "hiva/groq/zamfara"
+      budget: 100
+      rpm: 100
+    kano:
+      key_path: "hiva/groq/kano"
+      budget: 200
+      rpm: 150
+    kaduna:
+      key_path: "hiva/groq/kaduna"
+      budget: 150
+      rpm: 120
+    sokoto:
+      key_path: "hiva/groq/sokoto"
+      budget: 100
+      rpm: 100
+    kogi:
+      key_path: "hiva/groq/kogi"
+      budget: 100
+      rpm: 100
+    osun:
+      key_path: "hiva/groq/osun"
+      budget: 100
+      rpm: 100
+    adamawa:
+      key_path: "hiva/groq/adamawa"
+      budget: 100
+      rpm: 100
+    rivers:
+      key_path: "hiva/groq/rivers"
+      budget: 150
+      rpm: 120
+    fct:
+      key_path: "hiva/groq/fct"
+      budget: 200
+      rpm: 150
+
+redis:
+  url: "redis://localhost:6379/0"
+  max_connections: 50
+  default_ttl: 3600

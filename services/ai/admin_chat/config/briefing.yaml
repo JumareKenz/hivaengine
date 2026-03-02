@@ -1,0 +1,24 @@
+# Morning briefing automation configuration
+# Generates daily insights per state and delivers via Telegram
+
+briefing:
+  schedule: "0 8 * * *"  # 08:00 daily
+  timezone: "Africa/Lagos"  # WAT (UTC+1)
+  states:
+    - zamfara
+    - kano
+    - kaduna
+    - sokoto
+    - kogi
+    - osun
+    - adamawa
+    - rivers
+    - fct
+  content:
+    sections:
+      - yesterday_snapshot
+      - anomalies
+      - trends
+      - recommended_actions
+    max_length: 4000  # Telegram message limit
+  stagger_seconds: 10  # Delay between states to avoid rate limits

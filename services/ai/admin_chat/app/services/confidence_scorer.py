@@ -34,20 +34,21 @@ class ConfidenceScorer:
     }
     
     # Domain 1 tables (allowed)
+    # users/states are bridge tables required for provider names and state lookups
     DOMAIN1_TABLES = [
         'claims', 'service_summaries', 'service_summary_diagnosis',
-        'diagnoses', 'claims_services', 'services'
+        'diagnoses', 'claims_services', 'services', 'users', 'states'
     ]
-    
+
     # Domain 2 tables (allowed)
     DOMAIN2_TABLES = [
         'providers', 'claims', 'service_summaries', 'service_summary_diagnosis',
-        'diagnoses', 'claims_services', 'services'
+        'diagnoses', 'claims_services', 'services', 'users', 'states'
     ]
-    
+
     # Out-of-domain tables (not allowed)
     OUT_OF_DOMAIN_TABLES = [
-        'users', 'payments', 'roles', 'permissions',
+        'payments', 'roles', 'permissions',
         'accreditation', 'telescope', 'admin', 'metadata', 'wallets', 'ratings'
     ]
     

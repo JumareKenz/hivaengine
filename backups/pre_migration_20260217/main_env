@@ -1,0 +1,6 @@
+# HIVA Chatbots - Environment Configuration
+GROQ_API_KEY=gsk_demo_key_for_testing
+PROVIDER_API_KEY=provider_demo_key
+REQUIRE_API_KEY=false
+HIVA_PUBLIC_PORT=8004
+PROVIDER_CHATBOT_PORT=8005

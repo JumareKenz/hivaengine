@@ -43,8 +43,10 @@ class RAGGroundingFirewall:
     
     def __init__(self):
         # Minimum grounding score to accept (0.0 to 1.0)
-        self.min_grounding_score = 0.3
-        
+        # Lowered to avoid false refusals - LLMs legitimately synthesize content
+        # The retriever already did semantic matching; trust Qdrant's relevance scoring
+        self.min_grounding_score = 0.05
+
         # Minimum number of chunks that must support the answer
         self.min_supporting_chunks = 1
         

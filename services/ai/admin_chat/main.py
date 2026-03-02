@@ -2,6 +2,7 @@
 Admin Chat Service - Main FastAPI Application
 Natural language to SQL analytics for internal staff
 """
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -12,6 +13,17 @@ from app.services.database_service import database_service
 from app.services.schema_mapper import schema_mapper
 from app.services.domain_router import domain_router
 from app.api.v1 import admin
+
+# Phase 0: org DB connection infrastructure
+from app.core.platform_db import (
+    init_platform_db,
+    close_platform_db,
+    is_platform_db_available,
+)
+from app.core.credential_crypto import init_crypto
+from app.core.connection_manager import init_connection_manager, get_connection_manager
+
+logger = logging.getLogger("hiva.main")
 
 # Import Vanna service (optional)
 try:
@@ -26,63 +38,280 @@ except ImportError:
 async def lifespan(app: FastAPI):
     """Application lifespan: startup and shutdown"""
     # Startup
-    print("🚀 Starting Admin Chat Service...")
+    print("Starting Admin Chat Service...")
     print(f"   Service: {settings.SERVICE_NAME}")
     print(f"   Host: {settings.HOST}")
     print(f"   Port: {settings.PORT}")
-    
-    # Initialize database connection
-    print("📊 Initializing database connection...")
+
+    # --- Vault initialization (must be first: other features read secrets from it) ---
+    if settings.VAULT_ENABLED:
+        print("Initializing HashiCorp Vault...")
+        try:
+            from app.core.vault_client import initialize_vault
+            vault = initialize_vault(
+                vault_url=settings.VAULT_URL,
+                role_id=settings.VAULT_ROLE_ID,
+                secret_id=settings.VAULT_SECRET_ID,
+                mount_point=settings.VAULT_MOUNT_POINT,
+            )
+            health = vault.health_check()
+            print(f"   Vault connected: sealed={health.get('sealed', 'unknown')}")
+        except Exception as e:
+            print(f"   Vault initialization failed: {e} — using env fallbacks")
+
+    # --- Database ---
+    print("Initializing database connection...")
     await database_service.initialize()
-    
+
     if database_service.pool:
-        print("✅ Database connection pool initialized")
-        
-        # Initialize schema mapper for intelligent domain routing
-        print("🗺️  Initializing schema mapper...")
+        print("   Database connection pool initialized")
+
+        # Schema mapper
+        print("   Initializing schema mapper...")
         try:
             await schema_mapper.initialize()
-            print("✅ Schema mapper initialized")
+            print("   Schema mapper initialized")
         except Exception as e:
-            print(f"⚠️  Schema mapper initialization error: {e}")
-        
-        # Initialize domain router
-        print("🔄 Initializing domain router...")
+            print(f"   Schema mapper initialization error: {e}")
+
+        # Domain router
+        print("   Initializing domain router...")
         try:
             await domain_router.initialize()
-            print("✅ Domain router initialized")
+            print("   Domain router initialized")
         except Exception as e:
-            print(f"⚠️  Domain router initialization error: {e}")
-        
-        # Initialize Vanna AI if enabled
+            print(f"   Domain router initialization error: {e}")
+
+        # Vanna AI
         if settings.USE_VANNA_AI and VANNA_AVAILABLE:
-            print("🤖 Initializing Vanna AI...")
+            print("   Initializing Vanna AI...")
             try:
                 vanna_initialized = await vanna_service.initialize()
                 if vanna_initialized:
-                    print("✅ Vanna AI initialized successfully")
+                    print("   Vanna AI initialized successfully")
                 else:
-                    print("⚠️  Vanna AI initialization failed, will use legacy SQL generator")
+                    print("   Vanna AI initialization failed, will use legacy SQL generator")
             except Exception as e:
-                print(f"⚠️  Vanna AI initialization error: {e}, will use legacy SQL generator")
+                print(f"   Vanna AI initialization error: {e}, will use legacy SQL generator")
         elif settings.USE_VANNA_AI:
-            print("⚠️  Vanna AI not available (package not installed), will use legacy SQL generator")
+            print("   Vanna AI not available (package not installed), will use legacy SQL generator")
     else:
-        print("⚠️  Database not configured - admin insights will be disabled")
-    
+        print("   Database not configured - admin insights will be disabled")
+
+    # --- Phase 0: Credential crypto + platform DB + connection manager ---
+    print("Initializing org DB infrastructure...")
+    try:
+        # Initialise CredentialCrypto (Vault transit or HKDF local key)
+        vault_for_crypto = None
+        if settings.VAULT_ENABLED:
+            try:
+                from app.core.vault_client import get_vault_client
+                vault_for_crypto = get_vault_client()
+            except Exception:
+                pass
+
+        init_crypto(
+            master_key_b64=settings.MASTER_ENCRYPTION_KEY,
+            vault_client=vault_for_crypto,
+            vault_transit_mount=settings.VAULT_TRANSIT_MOUNT,
+        )
+        print("   CredentialCrypto initialized")
+    except Exception as e:
+        print(f"   CredentialCrypto init failed: {e} — agency endpoints will be unavailable")
+
+    if settings.PLATFORM_DB_URL:
+        try:
+            await init_platform_db(
+                dsn=settings.PLATFORM_DB_URL,
+                auto_migrate=settings.PLATFORM_DB_AUTO_MIGRATE,
+            )
+            print("   Platform metadata DB connected")
+        except Exception as e:
+            print(f"   Platform DB init failed: {e} — agency endpoints will return 503")
+    else:
+        print("   PLATFORM_DB_URL not set — agency endpoints will return 503")
+
+    try:
+        from app.core.credential_crypto import get_crypto
+        crypto = get_crypto()
+        mgr = init_connection_manager(
+            crypto=crypto,
+            max_pools_per_org=settings.MAX_POOLS_PER_ORG,
+            idle_timeout=settings.POOL_IDLE_TIMEOUT_SECONDS,
+        )
+        print(f"   DynamicConnectionManager ready (max_pools_per_org={settings.MAX_POOLS_PER_ORG})")
+
+        # Schedule idle pool eviction every 60 seconds
+        try:
+            from apscheduler.schedulers.asyncio import AsyncIOScheduler
+            pool_scheduler = AsyncIOScheduler(timezone="UTC")
+            pool_scheduler.add_job(
+                mgr.evict_idle_pools,
+                trigger="interval",
+                seconds=60,
+                id="evict_idle_pools",
+                name="Evict idle org DB pools",
+            )
+            pool_scheduler.start()
+            print("   Idle pool eviction task scheduled (60s interval)")
+
+            # Schedule connection health monitor (every 4-6 hours)
+            try:
+                from app.services.connection_health_monitor import monitor_all_connections
+                from app.core.config import settings as _settings
+                interval = getattr(_settings, "CONNECTION_HEALTH_CHECK_INTERVAL", 14400)
+                if interval > 0:
+                    pool_scheduler.add_job(
+                        monitor_all_connections,
+                        trigger="interval",
+                        seconds=interval,
+                        id="connection_health_monitor",
+                        name="Monitor org DB connection health",
+                        replace_existing=True,
+                    )
+                    print(f"   Connection health monitor scheduled ({interval}s interval)")
+            except Exception as e:
+                print(f"   Health monitor scheduler failed to start: {e}")
+        except Exception as e:
+            print(f"   Pool eviction scheduler failed to start: {e}")
+    except Exception as e:
+        print(f"   ConnectionManager init skipped: {e}")
+
+    # --- State configuration (v2) ---
+    if settings.ENABLE_STATE_ISOLATION:
+        print("Initializing state configuration for v2...")
+        try:
+            from app.core.state_config import state_config_manager
+            state_config_manager.initialize(settings.STATE_CONFIG_PATH)
+            states = state_config_manager.list_codes()
+            print(f"   State config loaded: {len(states)} states ({', '.join(states)})")
+        except Exception as e:
+            print(f"   State configuration error: {e} - v2 endpoints may not work")
+
+    # --- Redis cache ---
+    redis_url = None
+    try:
+        from app.core.vault_client import get_vault_client
+        vault = get_vault_client()
+        if vault:
+            redis_url = vault.get_redis_url()
+    except Exception:
+        pass
+    if not redis_url:
+        redis_url = settings.REDIS_URL
+
+    if redis_url:
+        print("Initializing Redis cache...")
+        try:
+            from app.core.redis_cache import initialize_cache
+            cache = await initialize_cache(redis_url, settings.REDIS_MAX_CONNECTIONS)
+            if cache.is_available:
+                print(f"   Redis cache connected: {redis_url}")
+            else:
+                print("   Redis cache failed to connect — caching disabled")
+        except Exception as e:
+            print(f"   Redis initialization failed: {e} — caching disabled")
+    else:
+        print("   Redis not configured — caching disabled")
+
+    # --- Per-state Groq manager ---
+    if settings.ENABLE_STATE_ISOLATION:
+        print("Initializing per-state Groq manager...")
+        try:
+            from app.core.groq_state_manager import initialize_state_groq
+            import yaml
+            from pathlib import Path
+            groq_config_path = Path(__file__).parent / "config" / "groq.yaml"
+            state_configs = None
+            if groq_config_path.exists():
+                with open(groq_config_path) as f:
+                    raw = yaml.safe_load(f)
+                state_configs = raw.get("groq", {}).get("states")
+            manager = initialize_state_groq(state_configs)
+            print(f"   StateGroqManager: {manager.state_count} state clients")
+        except Exception as e:
+            print(f"   StateGroqManager initialization failed: {e} — using shared Groq client")
+
+    # --- Telegram alerts ---
+    telegram_token = None
+    try:
+        from app.core.vault_client import get_vault_client
+        vault = get_vault_client()
+        if vault:
+            telegram_token = vault.get_telegram_token()
+    except Exception:
+        pass
+    if not telegram_token:
+        telegram_token = settings.TELEGRAM_BOT_TOKEN
+
+    if telegram_token and settings.TELEGRAM_ENABLED:
+        print("Initializing Telegram alert system...")
+        try:
+            from app.core.telegram_alerts import initialize_telegram
+            tg = initialize_telegram(telegram_token)
+            print(f"   Telegram alerts enabled (pending alerts: {tg.pending_alerts_count})")
+        except Exception as e:
+            print(f"   Telegram initialization failed: {e}")
+    else:
+        print("   Telegram alerts disabled (TELEGRAM_ENABLED=False or no token)")
+
+    # --- Morning briefing scheduler ---
+    if settings.BRIEFING_ENABLED:
+        print("Initializing morning briefing scheduler...")
+        try:
+            from app.core.briefing import initialize_briefing
+            scheduler = initialize_briefing()
+            print(f"   Briefing scheduler running: {scheduler.is_running}")
+        except Exception as e:
+            print(f"   Briefing scheduler failed: {e}")
+    else:
+        print("   Morning briefings disabled (BRIEFING_ENABLED=False)")
+
     yield
-    
+
     # Shutdown
-    print("🛑 Shutting down Admin Chat Service...")
+    print("Shutting down Admin Chat Service...")
     await database_service.close()
-    print("✅ Database connection pool closed")
+    print("   Database connection pool closed")
+
+    # Close all org DB pools
+    try:
+        mgr = get_connection_manager()
+        await mgr.evict_all()
+        print("   Org DB pools closed")
+    except Exception:
+        pass
+
+    # Close platform metadata DB
+    await close_platform_db()
+    print("   Platform metadata DB closed")
+
+    # Close Redis
+    try:
+        from app.core.redis_cache import get_query_cache
+        cache = get_query_cache()
+        if cache:
+            await cache.close()
+            print("   Redis cache closed")
+    except Exception:
+        pass
+
+    # Stop briefing scheduler
+    try:
+        from app.core.briefing import get_briefing_scheduler
+        scheduler = get_briefing_scheduler()
+        if scheduler:
+            scheduler.shutdown()
+            print("   Briefing scheduler stopped")
+    except Exception:
+        pass
 
 
 # Create FastAPI app
 app = FastAPI(
     title="Hiva Admin Chat API",
     description="Natural language to SQL analytics for internal staff",
-    version="1.0.0",
+    version="2.1.0",
     lifespan=lifespan
 )
 
@@ -95,8 +324,48 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Audit middleware for v2 endpoints
+if settings.ENABLE_STATE_ISOLATION:
+    from app.api.middleware import AuditMiddleware
+    app.add_middleware(AuditMiddleware)
+
 # Include routers
 app.include_router(admin.router, prefix="/api/v1", tags=["admin"])
+
+# Agency org-DB endpoints  (Phase 0 + 1 + 2 + 3)
+from app.api.v1.agency.connections import router as connections_router
+from app.api.v1.agency.insights import router as insights_router
+from app.api.v1.agency.chat import router as agency_chat_router
+app.include_router(
+    connections_router,
+    prefix="/api/v1/agency/connections",
+    tags=["agency-connections"],
+)
+app.include_router(
+    insights_router,
+    prefix="/api/v1/agency/insights",
+    tags=["agency-insights"],
+)
+app.include_router(
+    agency_chat_router,
+    prefix="/api/v1/agency/chat",
+    tags=["agency-chat"],
+)
+
+# Include v2 state-isolated routes
+if settings.ENABLE_STATE_ISOLATION:
+    from app.api.v2.routes import router as v2_router
+    app.include_router(v2_router, prefix="/api/v2", tags=["admin-v2"])
+
+# Include enhanced health checks and metrics
+from app.api.health import router as health_router
+app.include_router(health_router, tags=["health"])
+
+
+@app.get("/status")
+async def status():
+    """Simple status endpoint for frontend polling."""
+    return {"status": "running", "database_available": database_service.pool is not None}
 
 
 @app.get("/")
@@ -105,22 +374,59 @@ async def root():
     vanna_enabled = settings.USE_VANNA_AI and VANNA_AVAILABLE and (
         vanna_service.is_available() if vanna_service else False
     )
+
+    # Vault status
+    vault_status = "disabled"
+    try:
+        from app.core.vault_client import get_vault_client
+        vault = get_vault_client()
+        if vault:
+            health = vault.health_check()
+            vault_status = "connected" if health.get("connected") else "disconnected"
+    except Exception:
+        pass
+
     return {
         "service": "Hiva Admin Chat API",
-        "version": "1.0.0",
+        "version": "2.1.0",
         "status": "running",
         "database_available": database_service.pool is not None,
-        "vanna_ai_enabled": vanna_enabled
+        "vanna_ai_enabled": vanna_enabled,
+        "state_isolation_enabled": settings.ENABLE_STATE_ISOLATION,
+        "vault": vault_status,
+        "telegram_enabled": settings.TELEGRAM_ENABLED,
+        "briefing_enabled": settings.BRIEFING_ENABLED,
     }
 
 
 @app.get("/health")
 async def health():
     """Health check endpoint"""
-    return {
+    health_data = {
         "status": "healthy",
-        "database_available": database_service.pool is not None
+        "database_available": database_service.pool is not None,
     }
+
+    # Vault
+    try:
+        from app.core.vault_client import get_vault_client
+        vault = get_vault_client()
+        if vault:
+            health_data["vault"] = vault.health_check()
+        else:
+            health_data["vault"] = {"connected": False, "reason": "not initialized"}
+    except Exception:
+        health_data["vault"] = {"connected": False, "reason": "disabled"}
+
+    # Redis
+    try:
+        from app.core.redis_cache import get_query_cache
+        cache = get_query_cache()
+        health_data["redis"] = {"available": cache.is_available if cache else False}
+    except Exception:
+        health_data["redis"] = {"available": False}
+
+    return health_data
 
 
 if __name__ == "__main__":
@@ -133,7 +439,3 @@ if __name__ == "__main__":
         timeout_keep_alive=300,  # Keep connections alive for 5 minutes
         timeout_graceful_shutdown=30
     )
-
-
-
-

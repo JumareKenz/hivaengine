@@ -1,19 +1,19 @@
 """
-Main HIVA AI service configuration.
+Main HIVA AI service configuration (Groq-Only).
 
 This module is imported throughout the codebase as `from app.core.config import settings`.
-It intentionally mirrors the style used by `admin_chat/app/core/config.py`, but is scoped to
-the main AI service (port 8000).
+All LLM operations now use Groq API exclusively for consistency and reliability.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
+import warnings
 
 from dotenv import load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings
-
 
 # Load a shared .env from the ai/ directory (if present).
 app_root = Path(__file__).parent.parent.parent  # .../ai/app -> .../ai
@@ -25,7 +25,7 @@ else:
 
 
 class Settings(BaseSettings):
-    """HIVA AI Service Configuration (RAG + Chat)."""
+    """HIVA AI Service Configuration (Groq-Only)."""
 
     # Service configuration
     SERVICE_NAME: str = "hiva-ai"
@@ -40,30 +40,78 @@ class Settings(BaseSettings):
         "https://hiva-two.vercel.app",
     ]
 
-    # LLM configuration (defaults to local Ollama-compatible server)
-    LLM_API_URL: str = "http://localhost:11434"
-    LLM_MODEL: str = "openai/gpt-oss-20b"  # Using GPT OSS 20B model
-    LLM_API_KEY: Optional[str] = None  # For Groq/OpenAI APIs
-    LLM_TIMEOUT_SECONDS: int = 120
-    TEMPERATURE: float = 0.2
+    # Groq-Only LLM Configuration
+    GROQ_API_KEY: str  # Required - no default
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+    GROQ_MODELS: List[str] = [
+        "openai/gpt-oss-20b",         # Primary: GPT OSS 20B
+        "openai/gpt-oss-120b",        # Fallback 1: GPT OSS 120B
+        "llama-3.3-70b-versatile",    # Fallback 2: Llama
+    ]
+    GROQ_TIMEOUT_SECONDS: int = 60
+    GROQ_MAX_RETRIES: int = 3
+    GROQ_TEMPERATURE: float = 0.2
+    GROQ_MAX_TOKENS: int = 2000
+
+    # Legacy configuration (deprecated, ignored if GROQ_API_KEY is set)
+    LLM_API_URL: Optional[str] = None  # Deprecated: Ollama URL
+    LLM_MODEL: str = "llama-3.3-70b-versatile"  # Now refers to Groq model
+    LLM_API_KEY: Optional[str] = None  # Deprecated: use GROQ_API_KEY
+    LLM_TIMEOUT_SECONDS: int = 60  # Mirrored to GROQ_TIMEOUT_SECONDS
+    TEMPERATURE: float = 0.2  # Mirrored to GROQ_TEMPERATURE
 
     # Embeddings / RAG configuration
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
-    RAG_CHUNK_SIZE: int = 900  # characters (fast, language-agnostic)
+    RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120
     RAG_DEFAULT_TOP_K: int = 5
 
-    # Vector store configuration for state/provider knowledge bases
-    # Currently implemented: "chroma"
+    # Vector store configuration
     STATE_KB_VECTOR_STORE: str = "chroma"
+    
+    # Qdrant configuration
+    QDRANT_HOST: str = "localhost"
+    QDRANT_PORT: int = 6333
+    
+    # Long-term memory configuration
+    MEMORY_SALT: str = "hiva-memory-salt-2024"  # For hashing user IDs
+    MEMORY_RETENTION_DAYS: int = 90
+    
+    # PostgreSQL for state configs
+    POSTGRES_URL: Optional[str] = None
 
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
         case_sensitive = False
-        extra = "allow"  # allow shared env fields (admin_chat, etc.)
+        extra = "allow"
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._validate_and_warn()
+
+    def _validate_and_warn(self):
+        """Validate configuration and emit deprecation warnings."""
+        if not self.GROQ_API_KEY:
+            raise ValueError(
+                "GROQ_API_KEY is required. "
+                "Ollama/local LLM support has been deprecated. "
+                "Please set GROQ_API_KEY in your environment."
+            )
+        
+        # Warn about deprecated settings
+        if self.LLM_API_URL and "localhost" in self.LLM_API_URL:
+            warnings.warn(
+                "LLM_API_URL pointing to localhost is deprecated. "
+                "Using Groq-only configuration. "
+                "Please remove LLM_API_URL from your environment.",
+                DeprecationWarning,
+                stacklevel=2
+            )
+        
+        # Sync legacy settings to Groq settings for backward compatibility
+        if self.LLM_API_KEY and not self.GROQ_API_KEY:
+            self.GROQ_API_KEY = self.LLM_API_KEY
 
 
 settings = Settings()
-
-

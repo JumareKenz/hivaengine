@@ -1,0 +1,1138 @@
+"""Agency self-service API endpoints for state health administrators."""
+
+import hashlib
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import desc, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_db, get_current_org
+from app.core.config import settings
+from app.core.security import hash_api_key
+from app.models.chatbot import Chatbot, ChatbotStatus
+from app.models.conversation import Conversation, Message, MessageRole
+from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.models.organization import ApiKey, Organization
+from app.models.support_ticket import SupportTicket, TicketPriority, TicketStatus
+from app.services.agency_analytics import (
+    get_hourly_activity,
+    get_intent_distribution,
+    get_org_summary,
+    get_top_queries,
+    parse_period,
+    VALID_PERIODS,
+)
+from app.schemas.agency import (
+    AgencyChatbotCreate,
+    AgencyChatbotResponse,
+    AgencyUserLogin,
+    AgencyUserResponse,
+    AnalyticsSummary,
+    AnalyticsSummaryResponse,
+    AnomaliesResponse,
+    AuditLogEntry,
+    ChatbotTemplate,
+    ChatbotUpdateRequest,
+    ConversationSummary,
+    DocumentMetadata,
+    DocumentStatusResponse,
+    DocumentUploadResponse,
+    EmbedCodeResponse,
+    FlaggedSession,
+    HourlyActivityItem,
+    IntentItem,
+    ProcessingProgress,
+    QualityMetrics,
+    SupportTicketCreate,
+    SupportTicketDetail,
+    SupportTicketResponse,
+    TopQueryItem,
+    ValidationResult,
+)
+from app.schemas.chatbot import ChatbotResponse
+from app.schemas.common import PaginatedResponse
+from app.services.slug_generator import generate_unique_slug
+from app.services.validation_service import DocumentValidator
+from app.tasks.document_tasks import process_document_task, delete_document_task
+from app.safety.grounding_firewall import check_grounding
+
+router = APIRouter(prefix="/agency", tags=["agency"])
+security = HTTPBearer()
+
+# Template configurations
+TEMPLATE_CONFIGS = {
+    ChatbotTemplate.OSUN_LEGACY: {
+        "system_prompt": """You are the OHIS Benefits Assistant for Osun State Health Insurance Scheme.
+You help citizens understand their health insurance benefits, enrollment process, and covered services.
+Always be helpful, accurate, and refer to official OHIS documentation.
+If unsure, direct users to contact OHIS directly.""",
+        "welcome_message": "Welcome to Osun Health Insurance! How can I help you understand your benefits?",
+        "fallback_message": "I don't have specific information about that. Please contact OHIS at 0800-OHIS-HELP or visit ohis.osun.gov.ng",
+        "brand_color": "#2563eb",
+        "domain_keywords": ["ohis", "osun", "health insurance", "benefits", "enrollment", "coverage"],
+    },
+    ChatbotTemplate.ZAMFARA_LEGACY: {
+        "system_prompt": """You are the Zamfara Health Assistant, providing information about the Zamfara State Health Insurance Scheme and BHCPF integration.
+Help users understand their health rights, available services, and how to access care.""",
+        "welcome_message": "Sannu! Welcome to Zamfara Health Scheme. How may I assist you today?",
+        "fallback_message": "I apologize, I don't have that information. Please contact Zamfara SHIA for assistance.",
+        "brand_color": "#059669",
+        "domain_keywords": ["zamfara", "bhcpf", "health scheme", "primary healthcare"],
+    },
+    ChatbotTemplate.IMO_LEGACY: {
+        "system_prompt": """You are the ISCHS Assistant for Imo State Health Insurance Scheme.
+Provide accurate information about health services, providers, and insurance coverage in Imo State.""",
+        "welcome_message": "Welcome to Imo State Health Insurance. How can I assist you?",
+        "brand_color": "#dc2626",
+        "domain_keywords": ["ischs", "imo", "health insurance", "providers"],
+    },
+    ChatbotTemplate.KEBBI_LEGACY: {
+        "system_prompt": """You are the KEBSCHMA Assistant for Kebbi State Health Insurance.
+Help residents understand their health coverage and access healthcare services.""",
+        "welcome_message": "Welcome to Kebbi Health Insurance. How can I help you?",
+        "brand_color": "#7c3aed",
+        "domain_keywords": ["kebschma", "kebbi", "health insurance"],
+    },
+    ChatbotTemplate.BLANK: {
+        "system_prompt": None,
+        "welcome_message": "Hello! How can I help you today?",
+        "fallback_message": "I don't have information about that. Please contact support.",
+        "brand_color": "#2563eb",
+        "domain_keywords": [],
+    },
+}
+
+
+async def get_current_agency_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db)
+) -> Organization:
+    """
+    Validate bearer token and return organization.
+
+    Accepts two token formats:
+    1. Org UUID (returned by /auth/login)
+    2. Raw API key (issued via /organizations/{id}/api-keys)
+    """
+    token = credentials.credentials
+
+    # Try org-ID token (issued by /auth/login)
+    try:
+        org_id = uuid.UUID(token)
+        result = await db.execute(
+            select(Organization).where(
+                Organization.id == org_id,
+                Organization.is_active.is_(True),
+            )
+        )
+        org = result.scalar_one_or_none()
+        if org:
+            return org
+    except (ValueError, AttributeError):
+        pass
+
+    # Try raw API key — hash it and look up in api_keys table
+    key_hash = hash_api_key(token)
+    now = datetime.now(timezone.utc)
+    result = await db.execute(
+        select(Organization)
+        .join(ApiKey, ApiKey.organization_id == Organization.id)
+        .where(
+            ApiKey.key_hash == key_hash,
+            ApiKey.is_active.is_(True),
+            Organization.is_active.is_(True),
+        )
+    )
+    org = result.scalar_one_or_none()
+
+    if not org:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    return org
+
+
+@router.post("/auth/login", response_model=AgencyUserResponse)
+async def agency_login(
+    data: AgencyUserLogin,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Authenticate agency user and return tokens.
+    
+    Note: This is a simplified implementation. In production:
+    - Use proper password hashing (bcrypt)
+    - Implement rate limiting
+    - Add MFA for sensitive operations
+    - Use RS256 JWT with proper key management
+    """
+    # Look up org by email (+ optional state_code); take most recent to handle duplicates
+    where_clauses = [Organization.contact_email == data.email]
+    if data.state_code:
+        where_clauses.append(Organization.state_code == data.state_code.upper())
+
+    result = await db.execute(
+        select(Organization)
+        .where(*where_clauses)
+        .order_by(desc(Organization.created_at))
+    )
+    org = result.scalars().first()
+
+    if not org:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    # In production: verify password hash
+    # For now, accept any password for development
+    
+    # Generate tokens (simplified - use proper JWT in production)
+    # Return org ID as the bearer token; get_current_agency_user accepts it
+    access_token = str(org.id)
+    refresh_token = f"refresh_{uuid.uuid4()}"
+    
+    return AgencyUserResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        org_id=org.id,
+        org_name=org.name,
+        state_code=org.state_code,
+        role="state_admin",  # Could be derived from user record
+        expires_in=3600
+    )
+
+
+@router.post("/chatbots/create", response_model=AgencyChatbotResponse, status_code=201)
+async def create_chatbot(
+    data: AgencyChatbotCreate,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create a new chatbot for the agency."""
+    # Check quota
+    count_result = await db.execute(
+        select(func.count(Chatbot.id))
+        .where(
+            Chatbot.organization_id == org.id,
+            Chatbot.status != ChatbotStatus.ARCHIVED
+        )
+    )
+    current_count = count_result.scalar() or 0
+    
+    if current_count >= org.max_chatbots:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Chatbot quota exceeded. Maximum: {org.max_chatbots}"
+        )
+    
+    # Generate unique slug
+    slug = await generate_unique_slug(db, Chatbot, data.name)
+    
+    # Apply template configuration
+    template_config = TEMPLATE_CONFIGS.get(data.template, TEMPLATE_CONFIGS[ChatbotTemplate.BLANK])
+    
+    # Merge template with user-provided values
+    system_prompt = data.persona.system_prompt or template_config["system_prompt"]
+    welcome_message = data.persona.welcome_message or template_config["welcome_message"]
+    fallback_message = data.persona.fallback_message or template_config["fallback_message"]
+    brand_color = data.persona.brand_color or template_config["brand_color"]
+    
+    # Merge domain keywords
+    keywords = set(template_config.get("domain_keywords", []))
+    if data.domain_keywords:
+        keywords.update(data.domain_keywords)
+    
+    # Create chatbot
+    chatbot = Chatbot(
+        organization_id=org.id,
+        name=data.name,
+        slug=slug,
+        status=ChatbotStatus.DRAFT,
+        system_prompt=system_prompt,
+        welcome_message=welcome_message,
+        fallback_message=fallback_message,
+        brand_color=brand_color,
+        temperature=data.rag_config.temperature,
+        top_k=data.rag_config.top_k,
+        min_confidence=data.rag_config.min_confidence,
+        enable_citations=data.rag_config.enable_citations,
+        enable_grounding=data.rag_config.enable_grounding,
+        strict_domain=data.rag_config.strict_domain,
+        domain_keywords={"keywords": list(keywords)} if keywords else None,
+    )
+    
+    db.add(chatbot)
+    await db.commit()
+    await db.refresh(chatbot)
+    
+    # Build response URLs
+    base_url = f"https://api.hiva.chat"
+    embed_url = f"{base_url}/c/{org.state_code.lower()}/{slug}"
+    widget_code = f'<script src="{base_url}/widget/{org.state_code.lower()}/{slug}.js" async></script>'
+    direct_link = f"{base_url}/c/{org.state_code.lower()}/{slug}"
+    
+    return AgencyChatbotResponse(
+        id=chatbot.id,
+        name=chatbot.name,
+        slug=chatbot.slug,
+        status=chatbot.status.value,
+        embed_url=embed_url,
+        widget_code=widget_code,
+        direct_link=direct_link,
+        created_at=chatbot.created_at,
+    )
+
+
+@router.get("/chatbots", response_model=PaginatedResponse[ChatbotResponse])
+async def list_chatbots(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    status: Optional[ChatbotStatus] = None,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List all chatbots for the agency."""
+    query = select(Chatbot).where(Chatbot.organization_id == org.id)
+    count_query = select(func.count(Chatbot.id)).where(Chatbot.organization_id == org.id)
+    
+    if status:
+        query = query.where(Chatbot.status == status)
+        count_query = count_query.where(Chatbot.status == status)
+    
+    total = (await db.execute(count_query)).scalar()
+    
+    result = await db.execute(
+        query.order_by(Chatbot.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    
+    chatbots = result.scalars().all()
+
+    # Batch-fetch document counts for all returned chatbots
+    doc_counts: dict = {}
+    if chatbots:
+        chatbot_ids = [c.id for c in chatbots]
+        count_rows = await db.execute(
+            select(Document.chatbot_id, func.count(Document.id))
+            .where(Document.chatbot_id.in_(chatbot_ids))
+            .group_by(Document.chatbot_id)
+        )
+        doc_counts = {row[0]: row[1] for row in count_rows.fetchall()}
+
+    items = [
+        ChatbotResponse.model_validate({
+            **{c: getattr(cb, c) for c in cb.__table__.columns.keys()},
+            "document_count": doc_counts.get(cb.id, 0),
+        })
+        for cb in chatbots
+    ]
+
+    return PaginatedResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        pages=(total + page_size - 1) // page_size,
+    )
+
+
+@router.get("/chatbots/{chatbot_id}", response_model=ChatbotResponse)
+async def get_chatbot(
+    chatbot_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get chatbot details."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    chatbot = result.scalar_one_or_none()
+
+    if not chatbot:
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+
+    doc_count_result = await db.execute(
+        select(func.count(Document.id)).where(Document.chatbot_id == chatbot.id)
+    )
+    doc_count = doc_count_result.scalar() or 0
+
+    return ChatbotResponse.model_validate({
+        **{c: getattr(chatbot, c) for c in chatbot.__table__.columns.keys()},
+        "document_count": doc_count,
+    })
+
+
+@router.post("/chatbots/{chatbot_id}/documents/upload", 
+             response_model=DocumentUploadResponse, status_code=202)
+async def upload_document(
+    chatbot_id: uuid.UUID,
+    request: Request,
+    file: UploadFile = File(...),
+    title: Optional[str] = Form(None),
+    category: str = Form("other"),
+    description: Optional[str] = Form(None),
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Upload a document for processing.
+    
+    Returns immediately with a job ID. Use /documents/{id}/status to check progress.
+    """
+    # Verify chatbot ownership
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    chatbot = result.scalar_one_or_none()
+    
+    if not chatbot:
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+    
+    # Read file content
+    content = await file.read()
+    
+    # Validate document
+    validator = DocumentValidator()
+    validation = await validator.validate(content, file.filename)
+    
+    if not validation.valid:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Document validation failed",
+                "errors": validation.errors,
+                "warnings": validation.warnings,
+            }
+        )
+    
+    # Save to temp file
+    temp_dir = Path(settings.UPLOAD_DIR) / str(org.id)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    
+    temp_file = temp_dir / f"{validation.file_hash}_{file.filename}"
+    with open(temp_file, "wb") as f:
+        f.write(content)
+    
+    # Create document record
+    document = Document(
+        chatbot_id=chatbot_id,
+        filename=file.filename,
+        content_type=validation.detected_mime_type or "application/octet-stream",
+        file_size=len(content),
+        file_hash=validation.file_hash,
+        status=DocumentStatus.PROCESSING,
+        chunk_count=0,
+    )
+    db.add(document)
+    await db.commit()
+    await db.refresh(document)
+    
+    # Queue processing task
+    metadata = {
+        "title": title,
+        "category": category,
+        "description": description,
+        "uploaded_from_ip": request.client.host if request.client else None,
+    }
+    
+    job = process_document_task.delay(
+        document_id=str(document.id),
+        file_path=str(temp_file),
+        chatbot_id=str(chatbot_id),
+        org_id=str(org.id),
+        metadata=metadata
+    )
+    
+    # Estimate processing time (rough heuristic: 1 second per 50KB)
+    estimated_seconds = max(10, len(content) // 51200)
+    
+    return DocumentUploadResponse(
+        document_id=document.id,
+        status="processing",
+        job_id=job.id,
+        estimated_time_seconds=min(estimated_seconds, 300),  # Cap at 5 minutes
+        message="Document accepted for processing. Use the status endpoint to track progress."
+    )
+
+
+@router.get("/documents/{document_id}/status", response_model=DocumentStatusResponse)
+async def get_document_status(
+    document_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get document processing status."""
+    result = await db.execute(
+        select(Document).where(Document.id == document_id)
+    )
+    document = result.scalar_one_or_none()
+    
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found")
+    
+    # Verify ownership through chatbot
+    chatbot_result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == document.chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    if not chatbot_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Document not found")
+    
+    # Calculate progress based on status
+    progress_map = {
+        DocumentStatus.PENDING: 0,
+        DocumentStatus.PROCESSING: 50,
+        DocumentStatus.READY: 100,
+        DocumentStatus.FAILED: 0,
+    }
+    
+    return DocumentStatusResponse(
+        document_id=document.id,
+        filename=document.filename,
+        status=document.status.value,
+        progress_percent=progress_map.get(document.status, 0),
+        chunk_count=document.chunk_count,
+        error_message=document.error_message,
+        created_at=document.created_at,
+        updated_at=document.updated_at,
+    )
+
+
+@router.get("/chatbots/{chatbot_id}/documents", response_model=List[DocumentStatusResponse])
+async def list_documents(
+    chatbot_id: uuid.UUID,
+    status: Optional[str] = None,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List documents for a chatbot."""
+    # Verify ownership
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    if not result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+    
+    query = select(Document).where(Document.chatbot_id == chatbot_id)
+    
+    if status:
+        query = query.where(Document.status == status)
+    
+    result = await db.execute(query.order_by(Document.created_at.desc()))
+    documents = result.scalars().all()
+    
+    return [
+        DocumentStatusResponse(
+            document_id=doc.id,
+            filename=doc.filename,
+            status=doc.status.value,
+            progress_percent={"pending": 0, "processing": 50, "ready": 100, "failed": 0}.get(doc.status.value, 0),
+            chunk_count=doc.chunk_count,
+            error_message=doc.error_message,
+            created_at=doc.created_at,
+            updated_at=doc.updated_at,
+        )
+        for doc in documents
+    ]
+
+
+@router.delete("/documents/{document_id}", status_code=204)
+async def delete_document(
+    document_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a document and all its embeddings."""
+    result = await db.execute(
+        select(Document).where(Document.id == document_id)
+    )
+    document = result.scalar_one_or_none()
+    
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found")
+    
+    # Verify ownership
+    chatbot_result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == document.chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    if not chatbot_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Document not found")
+    
+    # Queue deletion task
+    delete_document_task.delay(str(document_id), str(org.id))
+    
+    return None
+
+
+@router.get("/chatbots/{chatbot_id}/embed-code", response_model=EmbedCodeResponse)
+async def get_embed_code(
+    chatbot_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get embed code for a chatbot."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    chatbot = result.scalar_one_or_none()
+    
+    if not chatbot:
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+    
+    base_url = "https://api.hiva.chat"
+    state_code = org.state_code.lower()
+    
+    iframe_url = f"{base_url}/widget/{state_code}/{chatbot.slug}"
+    script_tag = f'<script src="{base_url}/api/v1/widget/{chatbot.slug}/embed.js" async></script>'
+    direct_link = f"{base_url}/c/{state_code}/{chatbot.slug}"
+    
+    return EmbedCodeResponse(
+        chatbot_id=chatbot.id,
+        chatbot_name=chatbot.name,
+        slug=chatbot.slug,
+        iframe_url=iframe_url,
+        script_tag=script_tag,
+        direct_link=direct_link,
+    )
+
+
+@router.post("/chatbots/{chatbot_id}/activate", response_model=ChatbotResponse)
+async def activate_chatbot(
+    chatbot_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Activate a chatbot (transition from draft to active)."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    chatbot = result.scalar_one_or_none()
+    
+    if not chatbot:
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+    
+    if chatbot.status != ChatbotStatus.DRAFT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot activate chatbot in {chatbot.status.value} status"
+        )
+    
+    # Check if at least one document is ready
+    doc_result = await db.execute(
+        select(func.count(Document.id))
+        .where(
+            Document.chatbot_id == chatbot_id,
+            Document.status == DocumentStatus.READY
+        )
+    )
+    ready_docs = doc_result.scalar() or 0
+    
+    if ready_docs == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one document must be processed before activation"
+        )
+    
+    chatbot.status = ChatbotStatus.ACTIVE
+    await db.commit()
+    await db.refresh(chatbot)
+    
+    return chatbot
+
+
+@router.post("/chatbots/{chatbot_id}/pause", response_model=ChatbotResponse)
+async def pause_chatbot(
+    chatbot_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Pause an active chatbot."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id
+        )
+    )
+    chatbot = result.scalar_one_or_none()
+    
+    if not chatbot:
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+    
+    if chatbot.status != ChatbotStatus.ACTIVE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot pause chatbot in {chatbot.status.value} status"
+        )
+    
+    chatbot.status = ChatbotStatus.PAUSED
+    await db.commit()
+    await db.refresh(chatbot)
+    
+    return chatbot
+
+
+@router.get("/templates")
+async def list_templates():
+    """List available chatbot templates."""
+    return {
+        "templates": [
+            {
+                "id": template.value,
+                "name": template.value.replace("_", " ").title(),
+                "description": _get_template_description(template),
+            }
+            for template in ChatbotTemplate
+        ]
+    }
+
+
+def _get_template_description(template: ChatbotTemplate) -> str:
+    """Get description for a template."""
+    descriptions = {
+        ChatbotTemplate.BLANK: "Start from scratch with default settings",
+        ChatbotTemplate.OSUN_LEGACY: "Based on Osun State's 15-year OHIS experience",
+        ChatbotTemplate.ZAMFARA_LEGACY: "Includes BHCPF integration patterns from Zamfara",
+        ChatbotTemplate.IMO_LEGACY: "Imo State ISCHS configuration",
+        ChatbotTemplate.KEBBI_LEGACY: "Kebbi State KEBSCHMA setup",
+    }
+    return descriptions.get(template, "Standard configuration")
+
+
+# ---------------------------------------------------------------------------
+# PATCH /agency/chatbots/{chatbot_id}  — update chatbot config
+# ---------------------------------------------------------------------------
+
+@router.patch("/chatbots/{chatbot_id}", response_model=ChatbotResponse)
+async def update_chatbot(
+    chatbot_id: uuid.UUID,
+    data: ChatbotUpdateRequest,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Partially update a chatbot's persona and RAG settings."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id,
+        )
+    )
+    chatbot = result.scalar_one_or_none()
+    if not chatbot:
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+
+    updates = data.model_dump(exclude_unset=True)
+    for field, value in updates.items():
+        setattr(chatbot, field, value)
+
+    chatbot.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(chatbot)
+
+    doc_count_result = await db.execute(
+        select(func.count(Document.id)).where(Document.chatbot_id == chatbot.id)
+    )
+    doc_count = doc_count_result.scalar() or 0
+
+    return ChatbotResponse.model_validate({
+        **{c: getattr(chatbot, c) for c in chatbot.__table__.columns.keys()},
+        "document_count": doc_count,
+    })
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/chatbots/{chatbot_id}/conversations  — Insights page
+# ---------------------------------------------------------------------------
+
+@router.get("/chatbots/{chatbot_id}/conversations", response_model=PaginatedResponse[ConversationSummary])
+async def list_agency_conversations(
+    chatbot_id: uuid.UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    from_date: Optional[datetime] = Query(None, alias="from"),
+    to_date: Optional[datetime] = Query(None, alias="to"),
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List conversations for a chatbot with optional date-range filter."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id,
+        )
+    )
+    if not result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+
+    base_filter = [Conversation.chatbot_id == chatbot_id]
+    if from_date:
+        base_filter.append(Conversation.created_at >= from_date)
+    if to_date:
+        base_filter.append(Conversation.created_at <= to_date)
+
+    total = (await db.execute(
+        select(func.count(Conversation.id)).where(*base_filter)
+    )).scalar()
+
+    rows = (await db.execute(
+        select(Conversation)
+        .where(*base_filter)
+        .order_by(Conversation.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )).scalars().all()
+
+    return PaginatedResponse(
+        items=[ConversationSummary.model_validate(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        pages=(total + page_size - 1) // page_size,
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /agency/support/tickets  — create a ticket (Support page)
+# ---------------------------------------------------------------------------
+
+@router.post("/support/tickets", response_model=SupportTicketResponse, status_code=201)
+async def create_support_ticket(
+    data: SupportTicketCreate,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Submit a support ticket and persist it to the database."""
+    ticket_number = f"TKT-{str(uuid.uuid4())[:8].upper()}"
+    priority_enum = TicketPriority(data.priority)
+
+    ticket = SupportTicket(
+        ticket_number=ticket_number,
+        organization_id=org.id,
+        subject=data.subject,
+        message=data.message,
+        priority=priority_enum,
+        status=TicketStatus.OPEN,
+    )
+    db.add(ticket)
+    await db.commit()
+    await db.refresh(ticket)
+
+    return SupportTicketResponse(
+        ticket_id=ticket.ticket_number,
+        subject=ticket.subject,
+        priority=ticket.priority.value,
+        status=ticket.status.value,
+        created_at=ticket.created_at,
+        estimated_response_hours=SupportTicket.SLA_HOURS[ticket.priority],
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/support/tickets  — list tickets (Support page history)
+# ---------------------------------------------------------------------------
+
+@router.get("/support/tickets", response_model=PaginatedResponse[SupportTicketDetail])
+async def list_support_tickets(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    status: Optional[str] = Query(None, description="Filter by status: open, in_progress, resolved, closed"),
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List all support tickets submitted by this organisation."""
+    base_filter = [SupportTicket.organization_id == org.id]
+    if status:
+        try:
+            base_filter.append(SupportTicket.status == TicketStatus(status))
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid status value: {status}")
+
+    total = (await db.execute(
+        select(func.count(SupportTicket.id)).where(*base_filter)
+    )).scalar()
+
+    rows = (await db.execute(
+        select(SupportTicket)
+        .where(*base_filter)
+        .order_by(SupportTicket.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )).scalars().all()
+
+    items = [
+        SupportTicketDetail(
+            ticket_id=t.ticket_number,
+            id=t.id,
+            subject=t.subject,
+            message=t.message,
+            priority=t.priority.value,
+            status=t.status.value,
+            created_at=t.created_at,
+            updated_at=t.updated_at,
+            resolved_at=t.resolved_at,
+            estimated_response_hours=SupportTicket.SLA_HOURS[t.priority],
+        )
+        for t in rows
+    ]
+
+    return PaginatedResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        pages=(total + page_size - 1) // page_size,
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/chatbots/{chatbot_id}/quality-metrics  — Insights > Response Quality
+# ---------------------------------------------------------------------------
+
+@router.get("/chatbots/{chatbot_id}/quality-metrics", response_model=QualityMetrics)
+async def get_quality_metrics(
+    chatbot_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return grounding, hallucination, satisfaction, and session-length metrics."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id,
+        )
+    )
+    if not result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+
+    # Grounded / total assistant messages
+    grounded_row = (await db.execute(
+        select(
+            func.count(Message.id).label("total"),
+            func.count(Message.id).filter(Message.is_grounded.is_(True)).label("grounded"),
+        )
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .where(
+            Conversation.chatbot_id == chatbot_id,
+            Message.role == MessageRole.ASSISTANT,
+        )
+    )).one()
+
+    total_msgs = grounded_row.total or 0
+    grounded_msgs = int(grounded_row.grounded or 0)
+
+    grounded_pct = round((grounded_msgs / total_msgs * 100) if total_msgs else 0.0, 1)
+    hallucination_rate = round(100.0 - grounded_pct, 1)
+
+    # Average satisfaction rating
+    avg_sat_row = (await db.execute(
+        select(func.avg(Conversation.satisfaction_rating))
+        .where(
+            Conversation.chatbot_id == chatbot_id,
+            Conversation.satisfaction_rating.isnot(None),
+        )
+    )).scalar()
+
+    # Average session length
+    avg_len_row = (await db.execute(
+        select(func.avg(Conversation.message_count))
+        .where(Conversation.chatbot_id == chatbot_id)
+    )).scalar()
+
+    return QualityMetrics(
+        grounded_pct=grounded_pct,
+        hallucination_rate=hallucination_rate,
+        avg_satisfaction=round(float(avg_sat_row), 2) if avg_sat_row is not None else None,
+        avg_session_length_msgs=round(float(avg_len_row), 1) if avg_len_row is not None else 0.0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/chatbots/{chatbot_id}/anomalies  — Insights > Behaviour Anomalies
+# ---------------------------------------------------------------------------
+
+@router.get("/chatbots/{chatbot_id}/anomalies", response_model=AnomaliesResponse)
+async def get_anomalies(
+    chatbot_id: uuid.UUID,
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return flagged sessions, refusal rate, and unusual patterns."""
+    result = await db.execute(
+        select(Chatbot).where(
+            Chatbot.id == chatbot_id,
+            Chatbot.organization_id == org.id,
+        )
+    )
+    if not result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Chatbot not found")
+
+    # Refusal rate: assistant messages with confidence_level = 'no_answer'
+    refusal_row = (await db.execute(
+        select(
+            func.count(Message.id).label("total"),
+            func.count(Message.id).filter(Message.confidence_level == "no_answer").label("refused"),
+        )
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .where(
+            Conversation.chatbot_id == chatbot_id,
+            Message.role == MessageRole.ASSISTANT,
+        )
+    )).one()
+
+    total_turns = refusal_row.total or 0
+    refused_turns = refusal_row.refused or 0
+    refusal_rate = round((refused_turns / total_turns * 100) if total_turns else 0.0, 1)
+
+    # Flagged sessions: conversations where avg confidence_score < 0.35
+    flagged_rows = (await db.execute(
+        select(
+            Conversation.id,
+            Conversation.created_at,
+            func.avg(Message.confidence_score).label("avg_confidence"),
+        )
+        .join(Message, Message.conversation_id == Conversation.id)
+        .where(
+            Conversation.chatbot_id == chatbot_id,
+            Message.role == MessageRole.ASSISTANT,
+            Message.confidence_score.isnot(None),
+        )
+        .group_by(Conversation.id, Conversation.created_at)
+        .having(func.avg(Message.confidence_score) < 0.35)
+        .order_by(Conversation.created_at.desc())
+        .limit(50)
+    )).all()
+
+    flagged_sessions = [
+        FlaggedSession(
+            conversation_id=row.id,
+            flag_reason=f"Low average confidence ({round(row.avg_confidence, 2)})",
+            created_at=row.created_at,
+        )
+        for row in flagged_rows
+    ]
+
+    # Unusual patterns derived from data
+    unusual_patterns: List[str] = []
+    if refusal_rate > 20:
+        unusual_patterns.append(f"High refusal rate ({refusal_rate}%) — knowledge base may have gaps")
+    if len(flagged_sessions) > 10:
+        unusual_patterns.append(f"{len(flagged_sessions)} low-confidence sessions detected in history")
+    if total_turns == 0:
+        unusual_patterns.append("No conversations recorded yet")
+
+    return AnomaliesResponse(
+        flagged_sessions=flagged_sessions,
+        refusal_rate=refusal_rate,
+        unusual_patterns=unusual_patterns,
+    )
+
+
+# ===========================================================================
+# Agency analytics  —  org-wide, period-based
+# ===========================================================================
+
+def _validate_period(period: str) -> int:
+    """Parse period string to days; raises HTTPException 400 on bad input."""
+    try:
+        return parse_period(period)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid period '{period}'. Must be one of: {VALID_PERIODS}",
+        )
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/analytics/summary
+# ---------------------------------------------------------------------------
+
+@router.get("/analytics/summary", response_model=AnalyticsSummaryResponse)
+async def agency_analytics_summary(
+    period: str = Query("30d", description="7d | 30d | 90d | 1y"),
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Org-wide KPI summary with period-over-period change indicators.
+
+    - `change_response_time_ms` is an absolute delta (negative = got faster).
+    - `change_satisfaction_pct` is in percentage points, not relative %.
+    """
+    days = _validate_period(period)
+    data = await get_org_summary(db, org.id, days)
+    return AnalyticsSummaryResponse(**data)
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/analytics/top-queries
+# ---------------------------------------------------------------------------
+
+@router.get("/analytics/top-queries", response_model=List[TopQueryItem])
+async def agency_top_queries(
+    period: str = Query("7d", description="7d | 30d | 90d | 1y"),
+    limit: int = Query(10, ge=1, le=50),
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Most frequent user queries in the period, each tagged with a category."""
+    days = _validate_period(period)
+    rows = await get_top_queries(db, org.id, days, limit)
+    return [TopQueryItem(**r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/analytics/intent-distribution
+# ---------------------------------------------------------------------------
+
+@router.get("/analytics/intent-distribution", response_model=List[IntentItem])
+async def agency_intent_distribution(
+    period: str = Query("7d", description="7d | 30d | 90d | 1y"),
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Distribution of user intents across all chatbots in the period."""
+    days = _validate_period(period)
+    rows = await get_intent_distribution(db, org.id, days)
+    return [IntentItem(**r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/analytics/hourly-activity
+# ---------------------------------------------------------------------------
+
+@router.get("/analytics/hourly-activity", response_model=List[HourlyActivityItem])
+async def agency_hourly_activity(
+    period: str = Query("7d", description="7d | 30d | 90d | 1y"),
+    org: Organization = Depends(get_current_agency_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Total conversation starts bucketed by UTC hour-of-day over the period.
+    Always returns exactly 24 entries (00:00 … 23:00).
+    """
+    days = _validate_period(period)
+    rows = await get_hourly_activity(db, org.id, days)
+    return [HourlyActivityItem(**r) for r in rows]

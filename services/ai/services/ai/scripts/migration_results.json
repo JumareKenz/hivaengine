@@ -1,0 +1,7 @@
+[
+  {
+    "state": "zamfara",
+    "status": "error",
+    "error": "Server error '500 Internal Server Error' for url 'http://localhost:8400/api/v1/organizations/a2a17626-9083-441e-9776-7eab3010112c/api-keys'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/500"
+  }
+]

@@ -255,11 +255,14 @@ async def admin_query_data(
                             conversation_history=conversation_history
                         )
                         
-                        generated_sql = sql_result["sql"]
-                        sql_explanation = sql_result["explanation"]
-                        confidence = sql_result["confidence"] * 0.9  # Slightly lower confidence after retry
+                        retry_sql = sql_result.get("sql") if sql_result else None
+                        if not retry_sql:
+                            break
+                        generated_sql = retry_sql
+                        sql_explanation = sql_result.get("explanation", sql_explanation) or sql_explanation
+                        confidence = (sql_result.get("confidence") or confidence) * 0.9
                         continue  # Retry execution with new SQL
-                        
+
                     except Exception as retry_error:
                         # If retry generation fails, return original error
                         break
@@ -753,13 +756,25 @@ async def _handle_query_legacy(
                     'sokoto', 'rivers', 'osun', 'lagos', 'state', 'states'
                 ])
                 
-                # Check if SQL is actually correct (has GROUP BY, COUNT, diagnosis name)
+                # Check if SQL has a valid analytical structure (broader than just diagnoses)
                 sql_upper = generated_sql.upper()
                 has_correct_structure = (
-                    'GROUP BY' in sql_upper and
-                    'COUNT' in sql_upper and
-                    ('D.NAME' in sql_upper or 'DIAGNOSES.NAME' in sql_upper) and
-                    ('DIAGNOSES' in sql_upper or 'DISEASE' in sql_upper)
+                    # Standard aggregation (GROUP BY + COUNT/SUM/AVG)
+                    ('GROUP BY' in sql_upper and
+                     ('COUNT' in sql_upper or 'SUM' in sql_upper or 'AVG' in sql_upper)) or
+                    # Financial/time-based averages (no GROUP BY required)
+                    ('AVG(' in sql_upper and 'FROM' in sql_upper and 'WHERE' in sql_upper) or
+                    # Diagnosis-specific aggregation
+                    (('D.NAME' in sql_upper or 'DIAGNOSES.NAME' in sql_upper) and
+                     'DIAGNOSES' in sql_upper) or
+                    # Simple parameterised count
+                    ('COUNT(' in sql_upper and 'FROM' in sql_upper and 'WHERE' in sql_upper) or
+                    # Multi-state comparison / ranking query
+                    ('STATES' in sql_upper and 'GROUP BY' in sql_upper) or
+                    # Demographic breakdown (gender, age, sex)
+                    ('GENDER' in sql_upper or 'SEX' in sql_upper or 'AGE' in sql_upper) or
+                    # Historical / temporal query
+                    ('YEAR(' in sql_upper or 'MONTH(' in sql_upper or 'DATE_FORMAT' in sql_upper)
                 )
                 
                 if is_state_query and has_correct_structure:
@@ -895,11 +910,15 @@ async def _handle_query_legacy(
                         conversation_history=conversation_history
                     )
                     
-                    generated_sql = sql_result["sql"]
-                    sql_explanation = sql_result["explanation"]
-                    confidence = sql_result["confidence"] * 0.9  # Slightly lower confidence after retry
+                    retry_sql = sql_result.get("sql") if sql_result else None
+                    if not retry_sql:
+                        # Retry produced no SQL — stop retrying
+                        break
+                    generated_sql = retry_sql
+                    sql_explanation = sql_result.get("explanation", sql_explanation) or sql_explanation
+                    confidence = (sql_result.get("confidence") or confidence) * 0.9
                     continue  # Retry execution with new SQL
-                    
+
                 except Exception as retry_error:
                     # If retry generation fails, return original error
                     break

@@ -1,0 +1,71 @@
+version: '3.8'
+
+services:
+  chatbot-platform:
+    build: .
+    ports:
+      - "8400:8400"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://hiva:hiva@postgres:5432/chatbot_platform
+      - DATABASE_URL_SYNC=postgresql://hiva:hiva@postgres:5432/chatbot_platform
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - PLATFORM_ADMIN_KEY=${PLATFORM_ADMIN_KEY:-changeme-platform-key}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+    depends_on:
+      - postgres
+      - redis
+    volumes:
+      - uploads:/tmp/chatbot_platform/uploads
+    command: uvicorn main:app --host 0.0.0.0 --port 8400
+
+  celery-worker:
+    build: .
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://hiva:hiva@postgres:5432/chatbot_platform
+      - DATABASE_URL_SYNC=postgresql://hiva:hiva@postgres:5432/chatbot_platform
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - PLATFORM_ADMIN_KEY=${PLATFORM_ADMIN_KEY:-changeme-platform-key}
+    depends_on:
+      - postgres
+      - redis
+    command: celery -A celery_app worker --loglevel=info
+
+  celery-beat:
+    build: .
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://hiva:hiva@postgres:5432/chatbot_platform
+      - DATABASE_URL_SYNC=postgresql://hiva:hiva@postgres:5432/chatbot_platform
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+    depends_on:
+      - postgres
+      - redis
+    command: celery -A celery_app beat --loglevel=info
+
+  postgres:
+    image: ankane/pgvector:latest
+    environment:
+      - POSTGRES_USER=hiva
+      - POSTGRES_PASSWORD=hiva
+      - POSTGRES_DB=chatbot_platform
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+
+volumes:
+  postgres_data:
+  redis_data:
+  uploads:

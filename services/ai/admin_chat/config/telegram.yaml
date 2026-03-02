@@ -1,0 +1,60 @@
+# Telegram alerting configuration
+# Bot token loaded from Vault (path: hiva/telegram) or TELEGRAM_BOT_TOKEN env var
+# Webhook URL must be publicly accessible HTTPS endpoint
+
+telegram:
+  webhook_path: "/webhook/telegram"
+  escalation_timeout_minutes: 15
+  max_message_length: 4000
+
+  escalation_chains:
+    zamfara:
+      primary: 0          # Replace with real Telegram user IDs
+      group: 0             # Replace with real Telegram group chat ID
+      lead: 0
+    kano:
+      primary: 0
+      group: 0
+      lead: 0
+    kaduna:
+      primary: 0
+      group: 0
+      lead: 0
+    sokoto:
+      primary: 0
+      group: 0
+      lead: 0
+    kogi:
+      primary: 0
+      group: 0
+      lead: 0
+    osun:
+      primary: 0
+      group: 0
+      lead: 0
+    adamawa:
+      primary: 0
+      group: 0
+      lead: 0
+    rivers:
+      primary: 0
+      group: 0
+      lead: 0
+    fct:
+      primary: 0
+      group: 0
+      lead: 0
+
+  severity_routing:
+    CRITICAL:
+      targets: ["primary", "group", "lead"]
+      repeat_interval_minutes: 5
+    HIGH:
+      targets: ["primary", "group"]
+      repeat_interval_minutes: 15
+    MEDIUM:
+      targets: ["group"]
+      repeat_interval_minutes: 0
+    LOW:
+      targets: ["group"]
+      repeat_interval_minutes: 0

@@ -1,0 +1,26 @@
+# HIVA Chatbot Platform Environment Configuration
+ENVIRONMENT=development
+LOG_LEVEL=INFO
+DEBUG=true
+HOST=0.0.0.0
+PORT=8400
+
+# Database (PostgreSQL + pgvector) - Using existing container
+DATABASE_URL=postgresql+asyncpg://hiva:hiva_secret@localhost:5432/chatbot_platform
+DATABASE_URL_SYNC=postgresql://hiva:hiva_secret@localhost:5432/chatbot_platform
+
+# Redis - Using existing container
+REDIS_URL=redis://localhost:6379/0
+CELERY_BROKER_URL=redis://localhost:6379/1
+CELERY_RESULT_BACKEND=redis://localhost:6379/2
+
+# Authentication
+PLATFORM_ADMIN_KEY=oshis-platform-admin-key-2025
+
+# LLM Configuration
+GROQ_API_KEY=${GROQ_API_KEY:-}
+GROQ_API_URL=https://api.groq.com/openai/v1
+GROQ_MODEL=llama-3.3-70b-versatile
+
+# CORS - JSON array format
+ALLOWED_ORIGINS=["http://localhost:3000","http://localhost:5173"]

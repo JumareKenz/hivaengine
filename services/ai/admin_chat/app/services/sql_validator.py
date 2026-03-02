@@ -170,17 +170,23 @@ class SQLValidator:
         # HARD FAIL: Validate canonical join paths
         if 'diagnosis' in query_lower or 'disease' in query_lower:
             print(f"🔍 [SQL_VALIDATOR] Checking canonical join paths (diagnosis/disease query detected)")
-            # Check if SQL uses claims.diagnosis directly (forbidden - must join to diagnoses table)
-            # This is the critical check that prevents the "code 80471" issue
-            # NEW CANONICAL PATH: claims.diagnosis (TEXT) → diagnoses.id via CAST
-            # The claims.diagnosis column contains diagnosis IDs as TEXT, must use CAST
-            # Valid join: JOIN diagnoses d ON d.id = CAST(c.diagnosis AS UNSIGNED)
             
             if 'DIAGNOSES' in sql_upper:
-                # Check for correct canonical path with CAST
-                has_cast_join = 'CAST' in sql_upper and 'DIAGNOSIS' in sql_upper
+                # Check for valid diagnosis join patterns:
+                # Pattern 1: Direct CAST join from claims.diagnosis (TEXT) → diagnoses.id
+                #   JOIN diagnoses d ON d.id = CAST(c.diagnosis AS UNSIGNED)
+                # Pattern 2: Join via service_summaries (service_summaries.diagnosis is INT)
+                #   JOIN service_summaries ss ON ... JOIN diagnoses d ON ss.diagnosis = d.id
+                # Pattern 3: Join via service_summary_diagnosis bridge table
+                #   JOIN service_summary_diagnosis ssd ON ... JOIN diagnoses d ON d.id = ssd.diagnosis_id
                 
-                if not has_cast_join:
+                has_cast_join = 'CAST' in sql_upper and 'DIAGNOSIS' in sql_upper
+                has_service_summary_join = 'SERVICE_SUMMARIES' in sql_upper
+                has_ssd_join = 'SERVICE_SUMMARY_DIAGNOSIS' in sql_upper
+                
+                is_valid_path = has_cast_join or has_service_summary_join or has_ssd_join
+                
+                if not is_valid_path:
                     # Check if it's a simple query (e.g., SELECT * FROM diagnoses)
                     if 'FROM DIAGNOSES' in sql_upper and 'CLAIMS' not in sql_upper:
                         # Simple select from diagnoses is OK
@@ -188,14 +194,22 @@ class SQLValidator:
                         pass
                     else:
                         error_msg = (
-                            "Phase 4 Violation: Diagnosis joins must use CAST. "
-                            "Must use: JOIN diagnoses d ON d.id = CAST(c.diagnosis AS UNSIGNED). "
+                            "Phase 4 Violation: Diagnosis joins must use valid canonical path. "
+                            "Use one of: "
+                            "1) JOIN diagnoses d ON d.id = CAST(c.diagnosis AS UNSIGNED) "
+                            "2) JOIN service_summaries ss ON ss.claim_id = c.id JOIN diagnoses d ON ss.diagnosis = d.id "
+                            "3) Via service_summary_diagnosis bridge table. "
                             f"Query: {query}"
                         )
                         print(f"🔴 [SQL_VALIDATOR] REJECTED: {error_msg}")
                         return (False, error_msg)
                 else:
-                    print(f"✅ [SQL_VALIDATOR] Correct canonical join with CAST found")
+                    if has_cast_join:
+                        print(f"✅ [SQL_VALIDATOR] Valid: CAST join from claims.diagnosis")
+                    elif has_service_summary_join:
+                        print(f"✅ [SQL_VALIDATOR] Valid: Join via service_summaries")
+                    elif has_ssd_join:
+                        print(f"✅ [SQL_VALIDATOR] Valid: Join via service_summary_diagnosis")
             else:
                 # If query mentions diagnosis/disease but doesn't use diagnoses table
                 # that might be OK for count-only queries

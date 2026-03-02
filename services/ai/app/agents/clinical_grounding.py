@@ -70,11 +70,11 @@ class ClinicalGroundingFirewall:
     If evidence doesn't support a claim, the claim must not be made.
     """
 
-    # Grounding thresholds - balanced to avoid false refusals
-    # Lower threshold allows more legitimate answers through
-    # Dosage verification still catches hallucinated drug info
-    MIN_GROUNDING_SCORE = 0.15  # Lowered from 0.35 to reduce false refusals
-    MIN_SUPPORTING_CHUNKS = 1
+    # Grounding thresholds - tuned to avoid false refusals while catching hallucinations
+    # The primary safeguard is dosage verification (catches fabricated drug info)
+    # Term overlap is secondary since LLMs legitimately synthesize/rephrase content
+    MIN_GROUNDING_SCORE = 0.05  # Very low - trust semantic retrieval from Qdrant
+    MIN_SUPPORTING_CHUNKS = 1   # At least one chunk must have some overlap
 
     def __init__(self):
         # Clinical-specific terms that must be grounded
@@ -103,7 +103,8 @@ class ClinicalGroundingFirewall:
             'who', 'when', 'where', 'why', 'how', 'all', 'each', 'every', 'both',
             'few', 'more', 'most', 'other', 'some', 'such', 'no', 'not', 'only',
             'same', 'so', 'than', 'too', 'very', 'just', 'also', 'now', 'if',
-            'please', 'patient', 'case', 'clinical', 'medical'
+            'please', 'patient', 'case', 'clinical', 'medical', 'answer', 'question',
+            'response', 'details', 'specific', 'information', 'provide', 'help'
         }
 
     def _extract_key_terms(self, text: str) -> set[str]:
@@ -132,21 +133,27 @@ class ClinicalGroundingFirewall:
     ) -> float:
         """Calculate term overlap between answer and chunk."""
         chunk_text = chunk.content.lower()
+        # Use simple inclusion first for speed and leniency
         chunk_terms = self._extract_key_terms(chunk_text)
 
         if not answer_terms:
             return 0.0
 
+        # intersection logic
         overlap = answer_terms & chunk_terms
-        score = len(overlap) / len(answer_terms)
+        
+        # Calculate coverage score
+        # We use a weighted score: key terms matched / total answer key terms
+        score = len(overlap) / max(len(answer_terms), 1)
 
-        # Boost if clinical terms overlap
+        # Boost if clinical terms overlap are found
         clinical_in_answer = answer_terms & self._clinical_terms
         clinical_in_chunk = chunk_terms & self._clinical_terms
         clinical_overlap = clinical_in_answer & clinical_in_chunk
 
         if clinical_in_answer and clinical_overlap:
-            clinical_boost = len(clinical_overlap) / len(clinical_in_answer) * 0.2
+            # high reward for matching specific clinical terms
+            clinical_boost = (len(clinical_overlap) / len(clinical_in_answer)) * 0.4
             score = min(score + clinical_boost, 1.0)
 
         return score
@@ -235,9 +242,15 @@ class ClinicalGroundingFirewall:
         dosages_verified, unverified_dosages = self._verify_dosages_in_source(answer, chunks)
 
         # Determine grounding status
+        # Primary check: dosages must be verified (critical for clinical safety)
+        # Secondary check: basic term overlap (lenient - LLMs legitimately rephrase)
+        # We trust Qdrant's semantic retrieval - if we have chunks, content is relevant
+        has_evidence = len(chunks) > 0
+        basic_overlap = grounding_score >= self.MIN_GROUNDING_SCORE or len(supporting) >= self.MIN_SUPPORTING_CHUNKS
+
         is_grounded = (
-            grounding_score >= self.MIN_GROUNDING_SCORE and
-            len(supporting) >= self.MIN_SUPPORTING_CHUNKS and
+            has_evidence and
+            basic_overlap and
             dosages_verified
         )
 

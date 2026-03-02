@@ -1,0 +1,78 @@
+[
+  {
+    "state": "zamfara",
+    "status": "exists",
+    "org_id": "ecb78e13-28ba-44c1-aabe-a544304bda69",
+    "chatbot_id": "fd7221e8-a1a1-4d73-8988-f5e0e05f4c90",
+    "chatbot_slug": "zam-health-assistant",
+    "api_key_prefix": "cp_JJWB_ac",
+    "docs_uploaded": 0
+  },
+  {
+    "state": "kano",
+    "status": "exists",
+    "org_id": "708058ca-7907-48bb-b9c5-138264bf759f",
+    "chatbot_id": "b0aaef8f-79a7-40a4-bd9d-09b32a358eb8",
+    "chatbot_slug": "kan-health-assistant",
+    "api_key_prefix": "cp__n8JG_Y",
+    "docs_uploaded": 0
+  },
+  {
+    "state": "adamawa",
+    "status": "exists",
+    "org_id": "80cc3e27-554c-4d08-9265-5389138d5b88",
+    "chatbot_id": "2428dee4-f7d0-423a-a211-944df9d11262",
+    "chatbot_slug": "adm-health-assistant",
+    "api_key_prefix": "cp_y-tko49",
+    "docs_uploaded": 0
+  },
+  {
+    "state": "fct",
+    "status": "migrated",
+    "org_id": "ac03735e-3d55-45d8-8819-9e79fcf8a0e4",
+    "chatbot_id": "589d2caa-3f35-418c-8b06-27c8edbd77db",
+    "chatbot_slug": "fct-health-assistant",
+    "api_key_prefix": "cp_h8XrCXK",
+    "docs_uploaded": 0
+  },
+  {
+    "state": "kogi",
+    "status": "migrated",
+    "org_id": "7d2b508b-fca5-4eda-8f4a-27507b5f20ea",
+    "chatbot_id": "65ae5c9c-da25-439e-b084-e610f901e8e1",
+    "chatbot_slug": "kog-health-assistant",
+    "api_key_prefix": "cp_mZkT5zD",
+    "docs_uploaded": 0
+  },
+  {
+    "state": "osun",
+    "status": "skipped"
+  },
+  {
+    "state": "rivers",
+    "status": "migrated",
+    "org_id": "7ad6a26e-6a49-486a-9b3d-24cca20ddcaa",
+    "chatbot_id": "f1c0c77e-2b26-4ca6-a3ca-3caf1519d001",
+    "chatbot_slug": "riv-health-assistant",
+    "api_key_prefix": "cp_X5oZhI0",
+    "docs_uploaded": 0
+  },
+  {
+    "state": "sokoto",
+    "status": "migrated",
+    "org_id": "b30c0117-481d-4bb3-bbef-2be56e3bf9b5",
+    "chatbot_id": "10b49f46-c78c-4a31-a507-9282eb5160b3",
+    "chatbot_slug": "sok-health-assistant",
+    "api_key_prefix": "cp_nEWaFzQ",
+    "docs_uploaded": 0
+  },
+  {
+    "state": "kaduna",
+    "status": "migrated",
+    "org_id": "f7078523-1cbe-4937-9a79-5e98c2068605",
+    "chatbot_id": "2f036967-97b5-495a-b1d9-9c036bf17c6d",
+    "chatbot_slug": "kad-health-assistant",
+    "api_key_prefix": "cp_4UYcSm-",
+    "docs_uploaded": 0
+  }
+]

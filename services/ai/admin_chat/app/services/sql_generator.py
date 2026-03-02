@@ -167,9 +167,13 @@ class SQLGenerator:
         if 'disease' in query_lower or 'diagnosis' in query_lower:
             mini_schema += "diagnoses(id,name), "
         if 'state' in query_lower or any(s in query_lower for s in ['kogi','zamfara','kano','lagos','kaduna']):
-            mini_schema += "users(id,state), states(id,name), "
+            mini_schema += "users(id,firstname,lastname,state), states(id,name), "
+        if 'provider' in query_lower:
+            mini_schema += "users(id,firstname,lastname,state,provider_id), "
         if 'service' in query_lower:
             mini_schema += "services(id,description), claims_services(claims_id,services_id), "
+        if 'capitation' in query_lower or 'payment' in query_lower:
+            mini_schema += "capitation_payments(id,name,unit_fee,quantity,total_amount,created_at), "
         
         # Extract state name if present
         state_filter = ""
@@ -229,9 +233,13 @@ Output only the SQL query starting with SELECT:"""
         if 'provider' in query_lower:
             required_tables.add('providers')
         
+        # Add capitation/payment tables to KNOWN_TABLES — they exist in the schema
+        KNOWN_TABLES.update({'capitation_payments', 'paymentorders', 'transactions', 'funds'})
+
         # Check for unknown tables (hallucination risk)
-        unknown_keywords = ['customer', 'order', 'product', 'employee', 'supplier', 
-                          'inventory', 'payment', 'refund', 'invoice', 'sales']
+        # Note: 'payment' is intentionally excluded — capitation_payments is a real table
+        unknown_keywords = ['customer', 'order', 'product', 'employee', 'supplier',
+                          'inventory', 'refund', 'invoice', 'sales']
         hallucination_risk = any(k in query_lower for k in unknown_keywords)
         
         if hallucination_risk:
@@ -755,24 +763,32 @@ SQL Query:"""
         
         # Phase 3: Validate canonical join paths
         if 'DIAGNOSIS' in query_upper or 'DISEASE' in query_upper:
-            # Correct canonical path: claims.diagnosis (TEXT) → diagnoses.id via CAST
-            # The claims.diagnosis column contains diagnosis IDs as TEXT
-            has_canonical_path = (
+            # Valid paths to diagnoses:
+            # 1. Direct CAST join: claims.diagnosis (TEXT) → diagnoses.id via CAST
+            # 2. Via service_summaries: service_summaries.diagnosis (INT) → diagnoses.id
+            # 3. Via service_summary_diagnosis bridge table
+            
+            has_cast_join = (
                 'DIAGNOSES' in sql_upper and
                 'CAST' in sql_upper and
                 'DIAGNOSIS' in sql_upper
             )
+            has_service_summary_join = 'SERVICE_SUMMARIES' in sql_upper and 'DIAGNOSES' in sql_upper
+            has_ssd_join = 'SERVICE_SUMMARY_DIAGNOSIS' in sql_upper and 'DIAGNOSES' in sql_upper
             
-            # Check for correct diagnosis join (must use CAST)
+            is_valid_path = has_cast_join or has_service_summary_join or has_ssd_join
+            
+            # Check for invalid diagnosis join (direct without proper path)
             has_bad_join = (
                 'JOIN DIAGNOSES' in sql_upper and
-                'CAST' not in sql_upper
+                not is_valid_path
             )
             
             if has_bad_join:
                 raise ValueError(
-                    "Phase 3 Violation: Diagnosis joins must use CAST. "
-                    "Must use: JOIN diagnoses d ON d.id = CAST(c.diagnosis AS UNSIGNED). Query: " + query
+                    "Phase 3 Violation: Diagnosis joins must use valid canonical path. "
+                    "Use: 1) CAST join from claims.diagnosis, 2) Join via service_summaries, or "
+                    "3) Join via service_summary_diagnosis. Query: " + query
                 )
         
         # Phase 3: Validate service joins
