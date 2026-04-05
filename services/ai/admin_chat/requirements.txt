@@ -26,3 +26,11 @@ asyncpg>=0.29.0
 cryptography>=42.0.0
 alembic>=1.13.0
 pytest-asyncio>=0.23.0
+
+# Integration bridge: Port 8400 ↔ Port 8001
+httpx>=0.26.0
+motor>=3.6.0
+
+# Schema Sage: semantic intelligence layer
+qdrant-client>=1.9.0
+sentence-transformers>=3.0.0

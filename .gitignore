@@ -73,3 +73,26 @@ htmlcov/
 # pytest
 .pytest_cache/
 
+# Qdrant vector store data
+services/ai/qdrant_server/
+
+# Sensitive keys / credentials
+keys/
+
+# Backups
+backups/
+
+# Generated docs site
+docs_site/
+
+# Bad pip install artifacts (=version files)
+services/ai/admin_chat/=*
+services/ai/voice_service/=*
+
+# Scratch scripts and fix notes
+FIX_SUMMARY.md
+scripts/inspect_qdrant.py
+scripts/test_fix.py
+scripts/update_frontend_config.py
+docs/frontend_state_config.json.bak
+

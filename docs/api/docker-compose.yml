@@ -1,0 +1,54 @@
+# HIVA Engine API Documentation - Docker Compose
+#
+# Usage:
+#   docker-compose -f docs/api/docker-compose.yml up -d
+#
+# Access:
+#   - Swagger UI: http://localhost:8001/docs
+#   - ReDoc: http://localhost:8001/redoc
+
+version: "3.9"
+
+services:
+  hiva-api-docs:
+    build:
+      context: ../..
+      dockerfile: docs/api/Dockerfile
+    container_name: hiva-api-docs
+    ports:
+      - "8001:8001"
+    environment:
+      - HIVA_ENV=development
+      - HIVA_LOG_LEVEL=info
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health/live')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+
+  # Optional: Add nginx reverse proxy for SSL termination
+  nginx:
+    image: nginx:alpine
+    container_name: hiva-api-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - hiva-api-docs
+    restart: unless-stopped
+    profiles:
+      - with-nginx
+
+# Optional: Add Redis for caching
+  redis:
+    image: redis:7-alpine
+    container_name: hiva-api-redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    profiles:
+      - with-redis

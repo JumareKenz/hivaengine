@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HIVA Voice Chat Demo</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+        .container {
+            background: white;
+            border-radius: 24px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            width: 100%;
+            max-width: 500px;
+            overflow: hidden;
+        }
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 30px;
+            text-align: center;
+        }
+        .header h1 { font-size: 24px; margin-bottom: 8px; }
+        .header p { opacity: 0.9; font-size: 14px; }
+        .status {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 15px;
+            background: #f8f9fa;
+            border-bottom: 1px solid #e9ecef;
+            font-size: 14px;
+        }
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #dc3545;
+            transition: background 0.3s;
+        }
+        .status-dot.connected { background: #28a745; animation: pulse 2s infinite; }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+        .messages {
+            height: 400px;
+            overflow-y: auto;
+            padding: 20px;
+            background: #f8f9fa;
+        }
+        .message {
+            display: flex;
+            margin-bottom: 15px;
+            animation: fadeIn 0.3s ease;
+        }
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .message.user { flex-direction: row-reverse; }
+        .avatar {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 18px;
+            flex-shrink: 0;
+        }
+        .message.user .avatar { background: #667eea; margin-left: 10px; }
+        .message.assistant .avatar { background: #e9ecef; margin-right: 10px; }
+        .bubble {
+            max-width: 70%;
+            padding: 12px 16px;
+            border-radius: 18px;
+            font-size: 14px;
+            line-height: 1.5;
+            word-wrap: break-word;
+        }
+        .message.user .bubble { background: #667eea; color: white; border-bottom-right-radius: 4px; }
+        .message.assistant .bubble { background: white; color: #333; border-bottom-left-radius: 4px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+        .controls {
+            padding: 30px;
+            background: white;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 15px;
+        }
+        .token-input {
+            width: 100%;
+            padding: 12px;
+            border: 1px solid #e9ecef;
+            border-radius: 8px;
+            font-size: 14px;
+            font-family: monospace;
+        }
+        .token-input:focus { outline: none; border-color: #667eea; }
+        .ptt-button {
+            width: 120px;
+            height: 120px;
+            border-radius: 50%;
+            border: none;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            box-shadow: 0 4px 15px rgba(102, 126, 234, 0.4);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+        }
+        .ptt-button:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(102, 126, 234, 0.5); }
+        .ptt-button:active, .ptt-button.recording {
+            transform: scale(0.95);
+            background: linear-gradient(135deg, #dc3545 0%, #c82333 100%);
+            box-shadow: 0 4px 15px rgba(220, 53, 69, 0.4);
+        }
+        .ptt-button:disabled { opacity: 0.5; cursor: not-allowed; }
+        .ptt-button .icon { font-size: 32px; }
+        .recording-indicator {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            color: #dc3545;
+            font-size: 14px;
+            font-weight: 500;
+        }
+        .recording-indicator::before {
+            content: '';
+            width: 8px;
+            height: 8px;
+            background: #dc3545;
+            border-radius: 50%;
+            animation: blink 1s infinite;
+        }
+        @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+        .instructions { text-align: center; color: #6c757d; font-size: 14px; }
+        .error {
+            color: #dc3545;
+            font-size: 14px;
+            text-align: center;
+            padding: 10px;
+            background: #f8d7da;
+            border-radius: 8px;
+            width: 100%;
+        }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎤 HIVA Voice Chat</h1>
+            <p>Speak naturally with your medical assistant</p>
+        </div>
+        <div class="status">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusText">Disconnected</span>
+        </div>
+        <div class="messages" id="messages">
+            <div class="message assistant">
+                <div class="avatar">🤖</div>
+                <div class="bubble">Hello! I'm your HIVA medical assistant. Hold the button below and speak to ask me questions about patients, claims, or health programs.</div>
+            </div>
+        </div>
+        <div class="controls">
+            <input type="text" class="token-input" id="tokenInput" placeholder="Paste your JWT token here...">
+            <div id="errorMessage" class="error hidden"></div>
+            <button class="ptt-button" id="pttButton" disabled>
+                <span class="icon">🎤</span>
+                <span id="buttonText">Connect</span>
+            </button>
+            <div class="recording-indicator hidden" id="recordingIndicator">Listening...</div>
+            <p class="instructions" id="instructions">Enter your token and click Connect</p>
+        </div>
+    </div>
+
+    <script>
+        class HivaVoiceClient {
+            constructor(options) {
+                this.baseUrl = options.baseUrl || 'wss://api.hiva.chat';
+                this.token = options.token;
+                this.onTranscript = options.onTranscript || (() => {});
+                this.onResponse = options.onResponse || (() => {});
+                this.onError = options.onError || (() => {});
+                this.onConnect = options.onConnect || (() => {});
+                this.onDisconnect = options.onDisconnect || (() => {});
+                this.ws = null;
+                this.audioContext = null;
+                this.mediaRecorder = null;
+                this.isRecording = false;
+            }
+
+            async connect() {
+                return new Promise((resolve, reject) => {
+                    const wsUrl = `${this.baseUrl}/voice/stream?token=${this.token}`;
+                    this.ws = new WebSocket(wsUrl);
+                    this.ws.onopen = () => { this.onConnect(); resolve(); };
+                    this.ws.onmessage = async (event) => {
+                        if (event.data instanceof Blob) {
+                            await this.playAudioChunk(event.data);
+                        } else {
+                            this.handleMessage(JSON.parse(event.data));
+                        }
+                    };
+                    this.ws.onerror = (error) => { this.onError(error); reject(error); };
+                    this.ws.onclose = () => this.onDisconnect();
+                });
+            }
+
+            handleMessage(msg) {
+                switch (msg.type) {
+                    case 'transcript': this.onTranscript(msg.text, msg.is_final); break;
+                    case 'response_text': this.onResponse({ text: msg.text, source: msg.source }); break;
+                    case 'error': this.onError(new Error(msg.message)); break;
+                }
+            }
+
+            async startRecording() {
+                if (!this.audioContext) this.audioContext = new AudioContext({ sampleRate: 16000 });
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true }
+                });
+                const source = this.audioContext.createMediaStreamSource(stream);
+                const processor = this.audioContext.createScriptProcessor(4096, 1, 1);
+                processor.onaudioprocess = (e) => {
+                    if (!this.isRecording) return;
+                    const inputData = e.inputBuffer.getChannelData(0);
+                    const pcmData = new Int16Array(inputData.length);
+                    for (let i = 0; i < inputData.length; i++) pcmData[i] = Math.max(-32768, Math.min(32767, inputData[i] * 32767));
+                    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(pcmData.buffer);
+                };
+                source.connect(processor);
+                processor.connect(this.audioContext.destination);
+                this.mediaRecorder = { stream, processor, source };
+                this.isRecording = true;
+                this.ws.send(JSON.stringify({ type: 'start_listening' }));
+            }
+
+            stopRecording() {
+                this.isRecording = false;
+                if (this.mediaRecorder) {
+                    const { stream, processor, source } = this.mediaRecorder;
+                    source.disconnect();
+                    processor.disconnect();
+                    stream.getTracks().forEach(track => track.stop());
+                    this.mediaRecorder = null;
+                }
+            }
+
+            async playAudioChunk(blob) {
+                if (!this.audioContext) return;
+                const arrayBuffer = await blob.arrayBuffer();
+                const audioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
+                const source = this.audioContext.createBufferSource();
+                source.buffer = audioBuffer;
+                source.connect(this.audioContext.destination);
+                source.start();
+            }
+
+            disconnect() {
+                this.stopRecording();
+                if (this.ws) { this.ws.close(); this.ws = null; }
+                if (this.audioContext) { this.audioContext.close(); this.audioContext = null; }
+            }
+        }
+
+        // UI
+        const ui = {
+            statusDot: document.getElementById('statusDot'),
+            statusText: document.getElementById('statusText'),
+            messages: document.getElementById('messages'),
+            tokenInput: document.getElementById('tokenInput'),
+            pttButton: document.getElementById('pttButton'),
+            buttonText: document.getElementById('buttonText'),
+            recordingIndicator: document.getElementById('recordingIndicator'),
+            instructions: document.getElementById('instructions'),
+            errorMessage: document.getElementById('errorMessage')
+        };
+        let client = null;
+        let isConnected = false;
+
+        function updateStatus(connected) {
+            isConnected = connected;
+            ui.statusDot.classList.toggle('connected', connected);
+            ui.statusText.textContent = connected ? 'Connected' : 'Disconnected';
+            ui.pttButton.disabled = !connected;
+            ui.buttonText.textContent = connected ? 'Hold to Speak' : 'Connect';
+            ui.instructions.textContent = connected ? 'Hold the button and speak' : 'Enter token and click Connect';
+        }
+
+        function addMessage(text, type) {
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `message ${type}`;
+            messageDiv.innerHTML = `<div class="avatar">${type === 'user' ? '👤' : '🤖'}</div><div class="bubble">${text}</div>`;
+            ui.messages.appendChild(messageDiv);
+            ui.messages.scrollTop = ui.messages.scrollHeight;
+        }
+
+        function showError(message) {
+            ui.errorMessage.textContent = message;
+            ui.errorMessage.classList.remove('hidden');
+            setTimeout(() => ui.errorMessage.classList.add('hidden'), 5000);
+        }
+
+        async function handleConnect() {
+            const token = ui.tokenInput.value.trim();
+            if (!token) { showError('Please enter a JWT token'); return; }
+            ui.pttButton.disabled = true;
+            ui.buttonText.textContent = 'Connecting...';
+            try {
+                client = new HivaVoiceClient({
+                    token: token,
+                    onConnect: () => updateStatus(true),
+                    onDisconnect: () => updateStatus(false),
+                    onTranscript: (text) => { addMessage(text, 'user'); },
+                    onResponse: (response) => { addMessage(response.text, 'assistant'); },
+                    onError: (error) => { showError(error.message); updateStatus(false); }
+                });
+                await client.connect();
+            } catch (error) { showError('Failed to connect'); updateStatus(false); }
+        }
+
+        async function handleStartRecording() {
+            if (!isConnected) return;
+            ui.pttButton.classList.add('recording');
+            ui.recordingIndicator.classList.remove('hidden');
+            try { await client.startRecording(); } catch (error) { showError('Microphone denied'); handleStopRecording(); }
+        }
+
+        function handleStopRecording() {
+            if (!isConnected) return;
+            ui.pttButton.classList.remove('recording');
+            ui.recordingIndicator.classList.add('hidden');
+            client.stopRecording();
+        }
+
+        ui.pttButton.addEventListener('click', () => { if (!isConnected) handleConnect(); });
+        ui.pttButton.addEventListener('mousedown', handleStartRecording);
+        ui.pttButton.addEventListener('mouseup', handleStopRecording);
+        ui.pttButton.addEventListener('mouseleave', handleStopRecording);
+        ui.pttButton.addEventListener('touchstart', (e) => { e.preventDefault(); if (!isConnected) handleConnect(); else handleStartRecording(); });
+        ui.pttButton.addEventListener('touchend', (e) => { e.preventDefault(); handleStopRecording(); });
+    </script>
+</body>
+</html>

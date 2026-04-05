@@ -21,9 +21,10 @@ class AdminAuth:
     def _validate_api_key(self, api_key: Optional[str]) -> bool:
         """Validate API key"""
         if not self.admin_api_key:
-            # If no API key is set, allow access (development mode)
-            return True
-        
+            # ADMIN_API_KEY is not configured — deny all access.
+            # Set ADMIN_API_KEY in the service .env to enable admin endpoints.
+            return False
+
         return api_key == self.admin_api_key
     
     def _validate_bearer_token(self, credentials: Optional[HTTPAuthorizationCredentials]) -> bool:
@@ -60,15 +61,6 @@ class AdminAuth:
             return {
                 "user_id": "admin",
                 "auth_method": "bearer",
-                "authenticated": True
-            }
-        
-        # No valid authentication
-        if not self.admin_api_key:
-            # Development mode: allow access if no API key is configured
-            return {
-                "user_id": "admin",
-                "auth_method": "none",
                 "authenticated": True
             }
         

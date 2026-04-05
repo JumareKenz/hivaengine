@@ -1,16 +1,21 @@
 """Agency self-service API endpoints for state health administrators."""
 
 import hashlib
+import logging
 import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
+import bcrypt
+import jwt as pyjwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 from app.api.deps import get_db, get_current_org
 from app.core.config import settings
@@ -109,6 +114,19 @@ Help residents understand their health coverage and access healthcare services."
 }
 
 
+def _load_public_key() -> Optional[str]:
+    """Load the RS256 public key PEM once at module import time."""
+    from app.core.config import settings
+    try:
+        return Path(settings.JWT_PUBLIC_KEY_PATH).read_text()
+    except Exception as exc:
+        logger.warning("Could not load JWT public key from %s: %s", settings.JWT_PUBLIC_KEY_PATH, exc)
+        return None
+
+
+_PUBLIC_KEY_PEM: Optional[str] = _load_public_key()
+
+
 async def get_current_agency_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: AsyncSession = Depends(get_db)
@@ -116,30 +134,66 @@ async def get_current_agency_user(
     """
     Validate bearer token and return organization.
 
-    Accepts two token formats:
-    1. Org UUID (returned by /auth/login)
-    2. Raw API key (issued via /organizations/{id}/api-keys)
+    Auth path priority:
+    1. RS256 JWT (issued by /auth/login after Phase 3 — primary)
+    2. Legacy UUID bearer token (backward-compat until JWT_UUID_COMPAT_UNTIL)
+    3. Raw API key (issued via /organizations/{id}/api-keys — permanent)
     """
+    from app.core.config import settings
     token = credentials.credentials
 
-    # Try org-ID token (issued by /auth/login)
-    try:
-        org_id = uuid.UUID(token)
-        result = await db.execute(
-            select(Organization).where(
-                Organization.id == org_id,
-                Organization.is_active.is_(True),
+    # --- Path 1: RS256 JWT ---
+    if _PUBLIC_KEY_PEM:
+        try:
+            payload = pyjwt.decode(
+                token,
+                _PUBLIC_KEY_PEM,
+                algorithms=["RS256"],
+                options={"require": ["sub", "org_id", "exp"]},
             )
-        )
-        org = result.scalar_one_or_none()
-        if org:
-            return org
-    except (ValueError, AttributeError):
-        pass
+            org_id_str = payload.get("org_id") or payload.get("sub")
+            org_id = uuid.UUID(org_id_str)
+            result = await db.execute(
+                select(Organization).where(
+                    Organization.id == org_id,
+                    Organization.is_active.is_(True),
+                )
+            )
+            org = result.scalar_one_or_none()
+            if org:
+                return org
+            raise HTTPException(status_code=401, detail="Organization not found or inactive")
+        except pyjwt.exceptions.ExpiredSignatureError:
+            raise HTTPException(status_code=401, detail="Token expired")
+        except pyjwt.exceptions.InvalidTokenError:
+            pass  # not a JWT — fall through to legacy paths
 
-    # Try raw API key — hash it and look up in api_keys table
+    # --- Path 2: Legacy UUID bearer (migration window only) ---
+    compat_until = datetime.fromisoformat(settings.JWT_UUID_COMPAT_UNTIL).replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) <= compat_until:
+        try:
+            org_id = uuid.UUID(token)
+            result = await db.execute(
+                select(Organization).where(
+                    Organization.id == org_id,
+                    Organization.is_active.is_(True),
+                )
+            )
+            org = result.scalar_one_or_none()
+            if org:
+                logger.warning(
+                    "DEPRECATED: UUID bearer token used for org %s — "
+                    "client must migrate to RS256 JWT before %s",
+                    org_id, settings.JWT_UUID_COMPAT_UNTIL,
+                )
+                return org
+        except (ValueError, AttributeError):
+            pass
+    else:
+        logger.info("UUID compat window closed (%s) — skipping UUID path", settings.JWT_UUID_COMPAT_UNTIL)
+
+    # --- Path 3: Raw API key ---
     key_hash = hash_api_key(token)
-    now = datetime.now(timezone.utc)
     result = await db.execute(
         select(Organization)
         .join(ApiKey, ApiKey.organization_id == Organization.id)
@@ -150,11 +204,10 @@ async def get_current_agency_user(
         )
     )
     org = result.scalar_one_or_none()
+    if org:
+        return org
 
-    if not org:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-
-    return org
+    raise HTTPException(status_code=401, detail="Invalid or expired token")
 
 
 @router.post("/auth/login", response_model=AgencyUserResponse)
@@ -163,15 +216,15 @@ async def agency_login(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Authenticate agency user and return tokens.
-    
-    Note: This is a simplified implementation. In production:
-    - Use proper password hashing (bcrypt)
-    - Implement rate limiting
-    - Add MFA for sensitive operations
-    - Use RS256 JWT with proper key management
+    Authenticate agency user and return RS256 JWT tokens.
+
+    Password is verified with bcrypt. Token is signed by Vault Transit
+    (private key never in process memory). org_role is embedded in the JWT
+    and read by Port 8001 to gate access to org-specific resources.
     """
-    # Look up org by email (+ optional state_code); take most recent to handle duplicates
+    from app.core.config import settings
+
+    # Look up org by email (+ optional state_code); most recent to handle duplicates
     where_clauses = [Organization.contact_email == data.email]
     if data.state_code:
         where_clauses.append(Organization.state_code == data.state_code.upper())
@@ -183,25 +236,44 @@ async def agency_login(
     )
     org = result.scalars().first()
 
-    if not org:
+    # Use constant-time comparison to prevent timing oracle — fail with same
+    # message whether org is missing or password is wrong.
+    # _DUMMY_HASH must be a real bcrypt hash so checkpw doesn't raise ValueError.
+    _DUMMY_HASH = b"$2b$12$CpUpLUrBnG.ymRyRZicXbO4Xb0ZDRfVH//nAX5ZuuMLFBU3Ravkpm"
+    if org and org.password_hash:
+        try:
+            candidate_hash = org.password_hash.encode()
+            password_valid = bcrypt.checkpw(data.password.encode(), candidate_hash)
+        except Exception:
+            password_valid = False
+    else:
+        bcrypt.checkpw(data.password.encode(), _DUMMY_HASH)  # timing parity
+        password_valid = False
+
+    if not org or not org.is_active or not org.password_hash or not password_valid:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    
-    # In production: verify password hash
-    # For now, accept any password for development
-    
-    # Generate tokens (simplified - use proper JWT in production)
-    # Return org ID as the bearer token; get_current_agency_user accepts it
-    access_token = str(org.id)
-    refresh_token = f"refresh_{uuid.uuid4()}"
-    
+
+    # Issue RS256 JWT via Vault Transit
+    from shared.auth.vault_transit_signer import get_vault_signer
+    signer = get_vault_signer()
+
+    access_token = signer.create_access_token(
+        user_id=str(org.id),
+        org_id=str(org.id),
+        org_role=org.org_role,
+        org_name=org.name,
+        state_code=org.state_code,
+    )
+    refresh_token = signer.create_refresh_token(user_id=str(org.id))
+
     return AgencyUserResponse(
         access_token=access_token,
         refresh_token=refresh_token,
         org_id=org.id,
         org_name=org.name,
         state_code=org.state_code,
-        role="state_admin",  # Could be derived from user record
-        expires_in=3600
+        role=org.org_role,
+        expires_in=3600,
     )
 
 

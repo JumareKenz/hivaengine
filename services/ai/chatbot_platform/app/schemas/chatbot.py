@@ -4,9 +4,12 @@ from datetime import datetime
 from typing import Dict, List, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.chatbot import ChatbotStatus
+
+
+_AGENT_MODE_VALUES = {"auto", "force_agentic", "force_passive"}
 
 
 class ChatbotCreate(BaseModel):
@@ -22,6 +25,14 @@ class ChatbotCreate(BaseModel):
     enable_grounding: bool = True
     strict_domain: bool = True
     domain_keywords: Optional[List[str]] = None
+    agent_mode: str = Field(default="auto")
+
+    @field_validator("agent_mode")
+    @classmethod
+    def validate_agent_mode(cls, v: str) -> str:
+        if v not in _AGENT_MODE_VALUES:
+            raise ValueError(f"agent_mode must be one of {sorted(_AGENT_MODE_VALUES)}")
+        return v
 
 
 class ChatbotUpdate(BaseModel):
@@ -37,6 +48,14 @@ class ChatbotUpdate(BaseModel):
     enable_grounding: Optional[bool] = None
     strict_domain: Optional[bool] = None
     domain_keywords: Optional[List[str]] = None
+    agent_mode: Optional[str] = None
+
+    @field_validator("agent_mode")
+    @classmethod
+    def validate_agent_mode(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in _AGENT_MODE_VALUES:
+            raise ValueError(f"agent_mode must be one of {sorted(_AGENT_MODE_VALUES)}")
+        return v
 
 
 class ChatbotResponse(BaseModel):
@@ -56,6 +75,7 @@ class ChatbotResponse(BaseModel):
     enable_grounding: bool
     strict_domain: bool
     domain_keywords: Optional[Dict]
+    agent_mode: str = "auto"
     document_count: int = 0
     created_at: datetime
     updated_at: datetime

@@ -7,14 +7,12 @@ from typing import Optional
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Load .env file from the admin_chat directory or parent
-app_root = Path(__file__).parent.parent.parent.parent  # Go up to ai/ directory
-env_path = app_root / ".env"
-if env_path.exists():
-    load_dotenv(env_path)
-else:
-    # Fallback: try current directory
-    load_dotenv()
+# Load .env from the admin_chat service directory (absolute path, start-CWD independent)
+# Path(__file__) = .../admin_chat/app/core/config.py → .parent×3 = admin_chat/
+_service_dir = Path(__file__).parent.parent.parent
+_env_path = _service_dir / ".env"
+if _env_path.exists():
+    load_dotenv(_env_path, override=False)  # env vars already in process take priority
 
 
 class AdminSettings(BaseSettings):
@@ -74,6 +72,10 @@ class AdminSettings(BaseSettings):
     # Vanna AI Feature Flags
     USE_VANNA_AI: bool = True  # Set to True to enable Vanna AI for SQL generation
     VANNA_FALLBACK_TO_LEGACY: bool = True  # Fallback to legacy SQL generator if Vanna fails
+
+    # RS256 JWT verification — public key issued by Port 8400 via Vault Transit
+    # Private key never enters this service; verification uses public key only.
+    JWT_PUBLIC_KEY_PATH: str = "/opt/hiva/keys/jwt-public.pem"
 
     # V2 State Isolation Configuration
     JWT_SECRET_KEY: Optional[str] = None  # Env fallback only; prefer Vault at runtime
@@ -152,6 +154,32 @@ class AdminSettings(BaseSettings):
     # ── Intent classification for large schemas ────────────────────────────────
     # Maximum tables to include in the system prompt after intent filtering.
     INTENT_SCHEMA_MAX_TABLES: int = 12
+
+    # ── Integration bridge (Port 8400 ↔ Port 8001) ─────────────────────────────
+    # Must match INTERNAL_BRIDGE_SECRET in chatbot_platform .env.
+    INTERNAL_BRIDGE_SECRET: Optional[str] = None
+
+    # Base URL of Port 8400 (chatbot platform) for internal credential fetch.
+    PLATFORM_8400_INTERNAL_URL: str = "http://localhost:8400"
+
+    # URL where Schema Sage onboarding hook lives (not yet deployed; fails gracefully).
+    SCHEMA_SAGE_ONBOARD_URL: str = "http://localhost:8001/internal/schema-sage/onboard"
+
+    # Re-queue pending/failed schema crawls at startup.
+    SCHEMA_CRAWL_STARTUP_RECOVER: bool = True
+
+    # ── Schema Sage ────────────────────────────────────────────────────────────
+    # Qdrant URL for Schema Sage vector store (defaults to local Qdrant server).
+    SAGE_QDRANT_URL: str = "http://localhost:6333"
+
+    # Interval in seconds for periodic drift checks (default 24h; 0 = disabled).
+    SAGE_DRIFT_CHECK_INTERVAL: int = 86400
+
+    # Minimum retrieval confidence below which Sage falls back to raw schema mode.
+    SAGE_MIN_RETRIEVAL_CONFIDENCE: float = 0.40
+
+    # Whether to auto-trigger Schema Sage onboarding on new connection crawl.
+    SAGE_AUTO_ONBOARD: bool = True
 
     class Config:
         env_file = ".env"

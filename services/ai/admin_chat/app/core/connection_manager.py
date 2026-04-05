@@ -83,6 +83,169 @@ class DynamicConnectionManager:
         self._org_conn_ids: Dict[str, list] = {}  # org_id → [conn_id, ...]
         self._lock: asyncio.Lock = asyncio.Lock()
 
+    # ── Plaintext pool construction (synced connections from Port 8400) ─────────
+
+    async def build_pool_from_plaintext(
+        self,
+        conn_id: str,
+        db_type: str,
+        host: str,
+        port: int,
+        database_name: str,
+        username: str,
+        password: str,
+        org_id: str,
+    ) -> None:
+        """
+        Pre-warm a pool for a synced connection using plaintext credentials
+        fetched from Port 8400's /internal/connections/{id}/credentials endpoint.
+
+        After this call, get_connection(conn_id, ...) will reuse the pool
+        without attempting to decrypt any fields from conn_row.
+
+        Should be called by the schema crawl worker immediately after receiving
+        credentials, before calling schema discovery or pipeline execution.
+        """
+        async with self._lock:
+            if conn_id in self._registry:
+                return  # Pool already exists — idempotent
+
+            await self._ensure_org_pool_limit(org_id, conn_id)
+
+            try:
+                if db_type == "mysql":
+                    pool = await aiomysql.create_pool(
+                        host=host,
+                        port=port,
+                        user=username,
+                        password=password,
+                        db=database_name,
+                        minsize=_POOL_MIN,
+                        maxsize=_POOL_MAX,
+                        autocommit=False,
+                        connect_timeout=10,
+                        init_command="SET SESSION TRANSACTION READ ONLY",
+                    )
+                elif db_type == "postgresql":
+                    pool = await asyncpg.create_pool(
+                        host=host,
+                        port=port,
+                        user=username,
+                        password=password,
+                        database=database_name,
+                        min_size=_POOL_MIN,
+                        max_size=_POOL_MAX,
+                        command_timeout=_STMT_TIMEOUT_MS / 1000,
+                        server_settings={
+                            "statement_timeout": str(_STMT_TIMEOUT_MS),
+                            "default_transaction_read_only": "on",
+                            "application_name": "hiva-org-query",
+                        },
+                    )
+                else:
+                    raise ValueError(f"Unsupported db_type for plaintext pool: {db_type!r}")
+            except Exception as exc:
+                raise ConnectionError(
+                    f"Failed to build pool for synced conn {conn_id} "
+                    f"(db_type={db_type}): {type(exc).__name__}"
+                ) from exc
+
+            self._registry[conn_id] = (pool, db_type)
+            self._last_used[conn_id] = time.monotonic()
+            self._org_conn_ids.setdefault(org_id, []).append(conn_id)
+            logger.info("Plaintext pool created for synced conn_id=%s db_type=%s", conn_id, db_type)
+
+    # ── Synced connection pool (fetches creds from Port 8400 on demand) ──────
+
+    async def _build_pool_synced(
+        self, conn_row: Dict[str, Any], org_id: str
+    ) -> _PoolEntry:
+        """
+        Build a pool for a connection whose credentials are stored on Port 8400.
+        Called by _build_pool when encryption_key_id == 'synced'.
+
+        Fetches plaintext credentials from Port 8400's internal endpoint,
+        builds the pool, and discards the credentials.  Credentials are never
+        assigned to instance variables.
+        """
+        import asyncio as _asyncio
+        import httpx as _httpx
+
+        conn_id = str(conn_row.get("id", ""))
+        db_type = conn_row.get("db_type", "")
+
+        try:
+            from app.core.config import settings as _settings
+            url = f"{_settings.PLATFORM_8400_INTERNAL_URL}/internal/connections/{conn_id}/credentials"
+            headers = {}
+            if _settings.INTERNAL_BRIDGE_SECRET:
+                headers["X-Internal-Secret"] = _settings.INTERNAL_BRIDGE_SECRET
+
+            for attempt in range(3):
+                try:
+                    async with _httpx.AsyncClient(timeout=10.0) as client:
+                        resp = await client.get(url, headers=headers)
+                    if resp.status_code == 200:
+                        break
+                    if resp.status_code == 404:
+                        raise ConnectionError(
+                            f"Synced connection {conn_id} not found on Port 8400"
+                        )
+                    raise ConnectionError(
+                        f"Port 8400 returned {resp.status_code} for conn {conn_id}"
+                    )
+                except (_httpx.HTTPError, _httpx.TimeoutException) as exc:
+                    if attempt == 2:
+                        raise ConnectionError(
+                            f"Could not reach Port 8400 for conn {conn_id} creds: "
+                            f"{type(exc).__name__}"
+                        ) from exc
+                    await _asyncio.sleep(2 ** attempt)
+
+            creds = resp.json()
+        except ConnectionError:
+            raise
+        except Exception as exc:
+            raise ConnectionError(
+                f"Credential fetch failed for synced conn {conn_id}: {type(exc).__name__}"
+            ) from exc
+
+        host = creds["host"]
+        port = int(creds["port"])
+        db = creds["database_name"]
+        user = creds["username"]
+        pwd = creds["password"]
+
+        try:
+            if db_type == "mysql":
+                pool = await aiomysql.create_pool(
+                    host=host, port=port, user=user, password=pwd, db=db,
+                    minsize=_POOL_MIN, maxsize=_POOL_MAX, autocommit=False,
+                    connect_timeout=10,
+                    init_command="SET SESSION TRANSACTION READ ONLY",
+                )
+            elif db_type == "postgresql":
+                pool = await asyncpg.create_pool(
+                    host=host, port=port, user=user, password=pwd, database=db,
+                    min_size=_POOL_MIN, max_size=_POOL_MAX,
+                    command_timeout=_STMT_TIMEOUT_MS / 1000,
+                    server_settings={
+                        "statement_timeout": str(_STMT_TIMEOUT_MS),
+                        "default_transaction_read_only": "on",
+                        "application_name": "hiva-org-query",
+                    },
+                )
+            else:
+                raise ValueError(f"Unsupported db_type for synced pool: {db_type!r}")
+        except Exception as exc:
+            raise ConnectionError(
+                f"Failed to build synced pool for conn {conn_id} "
+                f"(db_type={db_type}): {type(exc).__name__}"
+            ) from exc
+
+        logger.info("Synced pool created: conn_id=%s db_type=%s", conn_id, db_type)
+        return pool, db_type
+
     # ── Pool construction ─────────────────────────────────────────────────────
 
     async def _build_pool(
@@ -91,7 +254,13 @@ class DynamicConnectionManager:
         """
         Decrypt credentials, create the pool, zero the DEK.
         Credentials live in local vars only; not assigned to self.
+
+        For synced connections (encryption_key_id == 'synced'), credentials are
+        fetched from Port 8400's internal endpoint instead of decrypting locally.
         """
+        if conn_row.get("encryption_key_id") == "synced":
+            return await self._build_pool_synced(conn_row, org_id)
+
         dek = self._crypto.unwrap_dek(conn_row["encryption_key_id"], org_id)
         try:
             plain = self._crypto.decrypt_connection(

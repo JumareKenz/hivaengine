@@ -5,23 +5,45 @@ import logging
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, async_session
+from app.core.redis_client import get_agent_redis
 from app.models.chatbot import Chatbot, ChatbotStatus
 from app.models.conversation import MessageRole
 from app.models.document import Document
 from app.schemas.chatbot import ChatbotPublicConfig
-from app.schemas.conversation import ChatRequest, ChatResponse
+from app.schemas.conversation import AgentBlock, ChatRequest, ChatResponse
 from app.services.conversation_manager import get_or_create_conversation, save_message
 from app.services.rag_engine import query_chatbot
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+# ── Translation middleware (lazy init) ────────────────────────────────────────
+
+_translation_mw = None
+
+
+def _get_translation_mw():
+    global _translation_mw
+    if _translation_mw is None:
+        try:
+            from shared.middleware.translation import TranslationMiddleware
+            from app.core.config import settings
+            from app.core.redis_client import get_agent_redis
+            if settings.GROQ_API_KEY:
+                _translation_mw = TranslationMiddleware(
+                    groq_api_key=settings.GROQ_API_KEY,
+                    redis_client=get_agent_redis(),
+                )
+        except Exception as exc:
+            logger.warning("Translation middleware unavailable: %s", exc)
+    return _translation_mw
 
 
 async def _get_active_chatbot(slug: str, db: AsyncSession) -> Chatbot:
@@ -32,6 +54,7 @@ async def _get_active_chatbot(slug: str, db: AsyncSession) -> Chatbot:
     if not chatbot:
         raise HTTPException(status_code=404, detail=f"Chatbot '{slug}' not found or not active")
     return chatbot
+
 
 
 @router.get("/{slug}/config", response_model=ChatbotPublicConfig)
@@ -167,11 +190,15 @@ async def start_conversation(
 async def chat(
     slug: str,
     req: ChatRequest,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     chatbot = await _get_active_chatbot(slug, db)
 
-    # Get or create conversation
+    session_id = request.headers.get("X-Session-ID") or str(uuid.uuid4())
+    response.headers["X-Session-ID"] = session_id
+
     conv = await get_or_create_conversation(
         db, chatbot.id,
         conversation_id=req.conversation_id,
@@ -179,13 +206,69 @@ async def chat(
         channel=req.channel,
     )
 
-    # Save user message
     await save_message(db, conv.id, MessageRole.USER, req.message)
 
-    # Run RAG pipeline
-    rag_result = await query_chatbot(db, chatbot, req.message)
+    redis = get_agent_redis()
 
-    # Save assistant message
+    # ── Translation sandwich ──────────────────────────────────────────────────
+    mw = _get_translation_mw()
+    rag_result_holder: list = [None]
+
+    # Translation session key resolution (priority order):
+    #
+    # 1. X-Session-ID header — used when the frontend holds a stable client-side
+    #    session token (e.g. stored in localStorage) and calls the language-selection
+    #    PUT endpoint with that same token before starting the conversation.
+    # 2. conversation_id (conv.id) — stable within a conversation; used when the
+    #    frontend uses conv.id as the language-selection session key (recommended),
+    #    or when no X-Session-ID is sent at all.
+    #
+    # The two are tried in order: if language is stored under the header token it
+    # takes priority; the middleware then persists it under conv.id for subsequent
+    # turns (which may arrive without the header).
+    _client_session_id = request.headers.get("X-Session-ID")
+    translation_session_id = _client_session_id or str(conv.id)
+
+    # If frontend used X-Session-ID for language selection but won't keep sending
+    # the header, copy the stored language over to conv.id so it survives.
+    if _client_session_id and _client_session_id != str(conv.id):
+        _redis_for_copy = get_agent_redis()
+        mw_tmp = _get_translation_mw()
+        if mw_tmp and _redis_for_copy:
+            try:
+                _stored_lang, _is_locked = await mw_tmp._get_session_language(_client_session_id)
+                if _stored_lang:
+                    await mw_tmp._set_session_language(
+                        str(conv.id), _stored_lang, locked=_is_locked
+                    )
+                    translation_session_id = str(conv.id)
+            except Exception:
+                pass  # non-critical — translation still works via client session
+
+    async def _chatbot_service_fn(translated_msg: str) -> str:
+        rag_result_holder[0] = await query_chatbot(
+            db, chatbot, translated_msg,
+            session_id=session_id, redis=redis,
+            conversation_id=conv.id,
+        )
+        return rag_result_holder[0].answer
+
+    if mw:
+        tr = await mw.process(
+            session_id=translation_session_id,
+            user_message=req.message,
+            service_fn=_chatbot_service_fn,
+        )
+        rag_result = rag_result_holder[0]
+        final_answer = tr.response_translated
+    else:
+        rag_result = await query_chatbot(
+            db, chatbot, req.message,
+            session_id=session_id, redis=redis,
+            conversation_id=conv.id,
+        )
+        final_answer = rag_result.answer
+
     assistant_msg = await save_message(
         db, conv.id, MessageRole.ASSISTANT, rag_result.answer,
         confidence_level=rag_result.confidence_level,
@@ -196,10 +279,36 @@ async def chat(
         generation_time_ms=rag_result.generation_time_ms,
     )
 
+    if rag_result.agent_data:
+        try:
+            ad = rag_result.agent_data
+            await db.execute(
+                text(
+                    "UPDATE messages SET "
+                    "agent_phase = :phase, "
+                    "agent_confidence = :confidence, "
+                    "danger_signs_json = CAST(:danger_signs AS jsonb), "
+                    "protocol_cited = :protocol, "
+                    "is_clinical = :is_clinical, "
+                    "agent_mode = :mode "
+                    "WHERE id = :msg_id"
+                ),
+                {
+                    "phase": ad.get("phase"),
+                    "confidence": ad.get("confidence"),
+                    "danger_signs": json.dumps(ad.get("danger_signs", [])),
+                    "protocol": ad.get("protocol_cited"),
+                    "is_clinical": ad.get("is_clinical"),
+                    "mode": ad.get("mode"),
+                    "msg_id": str(assistant_msg.id),
+                },
+            )
+        except Exception:
+            pass
+
     await db.commit()
 
-    # Resolve document filenames for citations
-    doc_ids = list({c["document_id"] for c in rag_result.citations})
+    doc_ids = list({c["document_id"] for c in rag_result.citations if c.get("source") != "agent"})
     filename_map: dict = {}
     if doc_ids:
         import uuid as _uuid
@@ -210,7 +319,6 @@ async def chat(
         )
         filename_map = {str(r[0]): r[1] for r in doc_rows.fetchall()}
 
-    # Build citation response objects
     citations = []
     for c in rag_result.citations:
         citations.append({
@@ -221,16 +329,50 @@ async def chat(
             "score": c["score"],
         })
 
+    agent_block: Optional[AgentBlock] = None
+    if rag_result.agent_data:
+        ad = rag_result.agent_data
+        agent_block = AgentBlock(
+            mode=ad.get("mode", "passive"),
+            phase=ad.get("phase"),
+            confidence=ad.get("confidence"),
+            danger_signs=ad.get("danger_signs", []),
+            working_diagnosis=ad.get("working_diagnosis"),
+            protocol_cited=ad.get("protocol_cited"),
+            document_section=ad.get("document_section"),
+            handover_note=ad.get("handover_note"),
+            session_id=ad.get("session_id", session_id),
+            turn_count=ad.get("turn_count", 0),
+            is_clinical=bool(ad.get("is_clinical", False)),
+            degraded=bool(ad.get("degraded", False)),
+            degraded_reason=ad.get("degraded_reason"),
+        )
+    else:
+        agent_block = AgentBlock(
+            mode="passive",
+            phase=None,
+            confidence=None,
+            danger_signs=[],
+            working_diagnosis=None,
+            protocol_cited=None,
+            document_section=None,
+            handover_note=None,
+            session_id=session_id,
+            turn_count=0,
+            is_clinical=False,
+        )
+
     return ChatResponse(
         conversation_id=conv.id,
         message_id=assistant_msg.id,
-        answer=rag_result.answer,
+        answer=final_answer,
         confidence_level=rag_result.confidence_level,
         confidence_score=rag_result.confidence_score,
         is_grounded=rag_result.is_grounded,
         citations=citations,
         retrieval_time_ms=rag_result.retrieval_time_ms,
         generation_time_ms=rag_result.generation_time_ms,
+        agent=agent_block,
     )
 
 
@@ -273,7 +415,31 @@ async def chat_ws(websocket: WebSocket, slug: str):
                 # Stream-style: send typing indicator, then full response
                 await websocket.send_json({"type": "typing", "conversation_id": str(conv.id)})
 
-                rag_result = await query_chatbot(db, chatbot, user_message)
+                # ── Translation sandwich (same as REST handler) ───────────────
+                ws_mw = _get_translation_mw()
+                ws_rag_holder: list = [None]
+
+                async def _ws_service_fn(translated_msg: str) -> str:
+                    ws_rag_holder[0] = await query_chatbot(
+                        db, chatbot, translated_msg,
+                        conversation_id=conv.id,
+                    )
+                    return ws_rag_holder[0].answer
+
+                if ws_mw:
+                    ws_tr = await ws_mw.process(
+                        session_id=str(conv.id),
+                        user_message=user_message,
+                        service_fn=_ws_service_fn,
+                    )
+                    rag_result = ws_rag_holder[0]
+                    ws_final_answer = ws_tr.response_translated
+                else:
+                    rag_result = await query_chatbot(
+                        db, chatbot, user_message,
+                        conversation_id=conv.id,
+                    )
+                    ws_final_answer = rag_result.answer
 
                 await save_message(
                     db, conv.id, MessageRole.ASSISTANT, rag_result.answer,
@@ -289,7 +455,7 @@ async def chat_ws(websocket: WebSocket, slug: str):
                 await websocket.send_json({
                     "type": "response",
                     "conversation_id": str(conv.id),
-                    "answer": rag_result.answer,
+                    "answer": ws_final_answer,
                     "confidence_level": rag_result.confidence_level,
                     "confidence_score": rag_result.confidence_score,
                     "is_grounded": rag_result.is_grounded,

@@ -1,0 +1,1894 @@
+openapi: 3.0.3
+info:
+  title: HIVA Engine API
+  description: |
+    # HIVA Engine - Healthcare Intelligence & Analytics Platform API
+
+    Welcome to the HIVA Engine API documentation. This API provides comprehensive endpoints for:
+    
+    ## Core Services
+    - **Admin Chat with DB**: Natural language to SQL analytics for internal staff
+    - **Chatbot Management**: Multi-tenant chatbot lifecycle management across Nigerian states
+    - **Agency Self-Service**: State health administrators can manage their own databases and chatbots
+    - **Insights Generation**: Pre-built analytics and reporting capabilities
+    
+    ## Key Features
+    - 🔐 **Enterprise Security**: AES-256-GCM encryption, PII redaction, JWT authentication
+    - 🏥 **Healthcare Focus**: Built for Nigerian state health insurance schemes
+    - 🤖 **AI-Powered**: Natural language to SQL, RAG-powered Q&A, document processing
+    - 📊 **Analytics**: Real-time metrics, Prometheus-compatible monitoring
+    - 🏛️ **Multi-State**: Isolated data environments for different Nigerian states
+    
+    ## Authentication
+    All API endpoints require authentication via Bearer JWT tokens. Include the token in the Authorization header:
+    ```
+    Authorization: Bearer <your-jwt-token>
+    ```
+    
+    ## Rate Limiting
+    API requests are rate-limited per organization. Rate limit headers are included in responses:
+    - `X-RateLimit-Limit`: Maximum requests allowed
+    - `X-RateLimit-Remaining`: Remaining requests in current window
+    - `X-RateLimit-Reset`: Seconds until rate limit resets
+    
+    ## Base URLs
+    - **Development**: `http://localhost:8001`
+    - **Production**: `https://api.hiva.chat`
+    
+  version: 2.1.0
+  contact:
+    name: HIVA Support
+    email: support@hiva.chat
+  license:
+    name: Proprietary
+    
+servers:
+  - url: http://localhost:8001
+    description: Local development server
+  - url: https://api.hiva.chat
+    description: Production server
+  - url: https://staging-api.hiva.chat
+    description: Staging server
+
+tags:
+  - name: Authentication
+    description: User authentication and token management
+  - name: Admin Chat
+    description: Natural language queries for admin analytics
+  - name: Agency Connections
+    description: Organization database connection management
+  - name: Agency Chat
+    description: Natural language queries against org databases
+  - name: Agency Insights
+    description: Pre-built analytics for organization data
+  - name: Chatbots
+    description: Chatbot lifecycle management
+  - name: Organizations
+    description: Organization and agency management
+  - name: Documents
+    description: Document upload and RAG processing
+  - name: Analytics
+    description: Usage analytics and reporting
+  - name: Health
+    description: Health checks and monitoring
+
+paths:
+  # ============================================================================
+  # ROOT & STATUS
+  # ============================================================================
+  /:
+    get:
+      tags:
+        - Health
+      summary: Root endpoint
+      description: Returns basic service information and status
+      operationId: getRoot
+      responses:
+        '200':
+          description: Service information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceInfo'
+              example:
+                service: "Hiva Admin Chat API"
+                version: "2.1.0"
+                status: "running"
+                database_available: true
+                vanna_ai_enabled: true
+                state_isolation_enabled: true
+                vault: "connected"
+                telegram_enabled: true
+                briefing_enabled: false
+
+  /status:
+    get:
+      tags:
+        - Health
+      summary: Simple status check
+      description: Lightweight endpoint for frontend polling
+      operationId: getStatus
+      responses:
+        '200':
+          description: Current service status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "running"
+                  database_available:
+                    type: boolean
+                    example: true
+
+  /health:
+    get:
+      tags:
+        - Health
+      summary: Health check endpoint
+      description: Comprehensive health status including dependencies
+      operationId: getHealth
+      responses:
+        '200':
+          description: Health status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "healthy"
+                  database_available:
+                    type: boolean
+                    example: true
+                  vault:
+                    type: object
+                    properties:
+                      connected:
+                        type: boolean
+                  redis:
+                    type: object
+                    properties:
+                      available:
+                        type: boolean
+
+  /health/live:
+    get:
+      tags:
+        - Health
+      summary: Liveness probe
+      description: Kubernetes liveness probe - returns 200 if process is running
+      operationId: getLiveness
+      responses:
+        '200':
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "alive"
+
+  /health/ready:
+    get:
+      tags:
+        - Health
+      summary: Readiness probe
+      description: Kubernetes readiness probe - returns 200 if service is ready for traffic
+      operationId: getReadiness
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "ready"
+                  checks:
+                    type: object
+                    properties:
+                      database:
+                        type: boolean
+                      state_config:
+                        type: boolean
+                      groq_configured:
+                        type: boolean
+                      groq_circuit:
+                        type: boolean
+        '503':
+          description: Service is not ready
+
+  /health/startup:
+    get:
+      tags:
+        - Health
+      summary: Startup probe
+      description: Kubernetes startup probe - returns 200 if initialization is complete
+      operationId: getStartup
+      responses:
+        '200':
+          description: Service has started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "started"
+                  checks:
+                    type: object
+
+  /metrics:
+    get:
+      tags:
+        - Health
+      summary: Prometheus metrics
+      description: Prometheus-compatible metrics endpoint
+      operationId: getMetrics
+      responses:
+        '200':
+          description: Prometheus metrics in text format
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP hiva_chat_query_latency_seconds Query latency
+                # TYPE hiva_chat_query_latency_seconds histogram
+                hiva_chat_query_latency_seconds_bucket{org_id="...",le="0.1"} 5
+
+  # ============================================================================
+  # AUTHENTICATION
+  # ============================================================================
+  /api/v1/admin/login:
+    post:
+      tags:
+        - Authentication
+      summary: Admin login
+      description: Authenticate as admin user and receive JWT token
+      operationId: adminLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminLoginRequest'
+            example:
+              username: "admin"
+              password: "secure_password"
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token:
+                    type: string
+                  token_type:
+                    type: string
+                    example: "bearer"
+                  expires_in:
+                    type: integer
+                    example: 3600
+        '401':
+          description: Invalid credentials
+
+  /api/v1/agency/auth/login:
+    post:
+      tags:
+        - Authentication
+      summary: Agency user login
+      description: Authenticate as agency/state user and receive JWT token
+      operationId: agencyLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  format: password
+              required:
+                - email
+                - password
+            example:
+              email: "admin@zamfara.gov.ng"
+              password: "secure_password"
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token:
+                    type: string
+                  token_type:
+                    type: string
+                    example: "bearer"
+                  expires_in:
+                    type: integer
+                    example: 3600
+                  organization:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      name:
+                        type: string
+                      state_code:
+                        type: string
+        '401':
+          description: Invalid credentials
+
+  # ============================================================================
+  # ADMIN CHAT
+  # ============================================================================
+  /api/v1/admin/query:
+    post:
+      tags:
+        - Admin Chat
+      summary: Natural language query (HIP database)
+      description: |
+        Execute a natural language query against the analytics database.
+        The AI translates natural language to SQL and returns results.
+      operationId: adminQuery
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminQueryRequest'
+            example:
+              query: "How many claims were submitted last month?"
+              session_id: "sess-123"
+              refine_query: false
+      responses:
+        '200':
+          description: Query executed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminQueryResponse'
+              example:
+                success: true
+                data:
+                  - month: "2024-01"
+                    claim_count: 1543
+                    total_amount: 45678000.50
+                sql: "SELECT DATE_FORMAT(created_at, '%Y-%m') as month..."
+                sql_explanation: "This query counts claims grouped by month"
+                visualization:
+                  type: "bar_chart"
+                  row_count: 1
+                summary: "In January 2024, 1,543 claims were submitted..."
+                session_id: "sess-123"
+                confidence: 0.95
+                row_count: 1
+                source: "vanna"
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          description: Database not available
+
+  /api/v1/admin/schema:
+    get:
+      tags:
+        - Admin Chat
+      summary: Get database schema
+      description: Retrieve schema information for the analytics database
+      operationId: getAdminSchema
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: table_name
+          in: query
+          description: Optional table name to filter schema
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Schema information
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  schema:
+                    type: object
+
+  /api/v1/admin/health:
+    get:
+      tags:
+        - Admin Chat
+      summary: Admin health check
+      description: Health check specifically for admin features
+      operationId: getAdminHealth
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Admin health status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  database_available:
+                    type: boolean
+                  admin_features_enabled:
+                    type: boolean
+                  mcp_mode_enabled:
+                    type: boolean
+
+  # ============================================================================
+  # AGENCY CONNECTIONS
+  # ============================================================================
+  /api/v1/agency/connections:
+    get:
+      tags:
+        - Agency Connections
+      summary: List all DB connections
+      description: Returns all non-revoked connections for the caller's organization
+      operationId: listConnections
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: List of connections
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/OrgConnectionOut'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          description: Platform database not configured
+
+    post:
+      tags:
+        - Agency Connections
+      summary: Create new DB connection
+      description: |
+        Create a new database connection with encrypted credentials.
+        Automatically tests the connection and sets status to 'active' or 'error'.
+      operationId: createConnection
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrgConnectionIn'
+            example:
+              display_name: "Production DB"
+              db_type: "mysql"
+              host: "db.zamfara.gov.ng"
+              port: 3306
+              database_name: "health_analytics"
+              username: "readonly_user"
+              password: "secure_password"
+              ssl_mode: "require"
+              is_primary: true
+      responses:
+        '201':
+          description: Connection created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateConnectionResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '409':
+          description: Connection limit reached
+
+  /api/v1/agency/connections/test:
+    post:
+      tags:
+        - Agency Connections
+      summary: Test connection before saving
+      description: Validate connectivity without persisting credentials
+      operationId: testConnectionBeforeCreate
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrgConnectionTestIn'
+      responses:
+        '200':
+          description: Test result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestResult'
+
+  /api/v1/agency/connections/{conn_id}:
+    get:
+      tags:
+        - Agency Connections
+      summary: Get single connection
+      description: Retrieve details of a specific connection
+      operationId: getConnection
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: conn_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Connection details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrgConnectionOut'
+        '404':
+          description: Connection not found
+
+    patch:
+      tags:
+        - Agency Connections
+      summary: Update connection
+      description: Partial update of connection fields
+      operationId: updateConnection
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: conn_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrgConnectionPatch'
+      responses:
+        '200':
+          description: Updated connection
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrgConnectionOut'
+
+    delete:
+      tags:
+        - Agency Connections
+      summary: Delete connection
+      description: Soft-delete a connection (sets status to revoked)
+      operationId: deleteConnection
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: conn_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Connection deleted
+
+  /api/v1/agency/connections/{conn_id}/test:
+    post:
+      tags:
+        - Agency Connections
+      summary: Test existing connection
+      description: Test connectivity for an existing stored connection
+      operationId: testConnectionById
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: conn_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Test result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestResult'
+
+  /api/v1/agency/connections/{conn_id}/refresh-schema:
+    post:
+      tags:
+        - Agency Connections
+      summary: Refresh schema cache
+      description: Re-discover and cache database schema
+      operationId: refreshSchema
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: conn_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Fresh schema snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchemaResponse'
+
+  /api/v1/agency/connections/{conn_id}/schema:
+    get:
+      tags:
+        - Agency Connections
+      summary: Get cached schema
+      description: Retrieve cached database schema
+      operationId: getSchema
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: conn_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Cached schema
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchemaResponse'
+
+  # ============================================================================
+  # AGENCY CHAT
+  # ============================================================================
+  /api/v1/agency/chat/query:
+    post:
+      tags:
+        - Agency Chat
+      summary: Natural language query (org database)
+      description: |
+        Run a natural-language query against the organization's registered database.
+        Rate limited per organization.
+      operationId: agencyChatQuery
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatQueryIn'
+            example:
+              query: "How many claims were approved this month?"
+              connection_id: "conn-uuid"
+              session_id: "sess-uuid"
+              narrate: true
+      responses:
+        '200':
+          description: Query result
+          headers:
+            X-RateLimit-Limit:
+              schema:
+                type: integer
+            X-RateLimit-Remaining:
+              schema:
+                type: integer
+            X-RateLimit-Reset:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatQueryOut'
+              example:
+                success: true
+                answer: "This month, 1,243 claims were approved..."
+                data:
+                  - status: "approved"
+                    count: 1243
+                    amount: 45678000.50
+                sql_query: "SELECT status, COUNT(*) as count..."
+                visualization_type: "bar_chart"
+                execution_ms: 1250
+                confidence: 0.92
+                session_id: "sess-uuid"
+                query_id: "query-uuid"
+                row_count: 1
+        '429':
+          description: Rate limit exceeded
+        '503':
+          description: Platform database not configured
+
+  # ============================================================================
+  # AGENCY INSIGHTS
+  # ============================================================================
+  /api/v1/agency/insights/generate:
+    post:
+      tags:
+        - Agency Insights
+      summary: Generate pre-built insight
+      description: |
+        Run a deterministic aggregation query against the org's database
+        and narrate the results with an LLM summary.
+      operationId: generateInsight
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InsightGenerateIn'
+            example:
+              connection_id: "conn-uuid"
+              insight_type: "monthly_summary"
+              period:
+                start: "2024-01-01"
+                end: "2024-01-31"
+              format: "narrative"
+      responses:
+        '200':
+          description: Generated insight
+          headers:
+            X-RateLimit-Limit:
+              schema:
+                type: integer
+            X-RateLimit-Remaining:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InsightResponse'
+              example:
+                insight_id: "insight-uuid"
+                insight_type: "monthly_summary"
+                narrative: "In January 2024, your organization processed..."
+                key_metrics:
+                  total_claims: 1543
+                  approved_claims: 1243
+                  approval_rate: 80.5
+                generated_at: "2024-01-15T10:30:00Z"
+                execution_ms: 2340
+        '429':
+          description: Rate limit exceeded
+        '422':
+          description: Insight generation failed
+
+  # ============================================================================
+  # CHATBOTS
+  # ============================================================================
+  /api/v1/chatbots:
+    get:
+      tags:
+        - Chatbots
+      summary: List chatbots
+      description: List all chatbots for the current organization
+      operationId: listChatbots
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: page_size
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [draft, active, paused, archived]
+      responses:
+        '200':
+          description: Paginated list of chatbots
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedChatbots'
+
+    post:
+      tags:
+        - Chatbots
+      summary: Create chatbot
+      description: Create a new chatbot for the organization
+      operationId: createChatbot
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatbotCreate'
+            example:
+              name: "Zamfara Health Assistant"
+              system_prompt: "You are the Zamfara Health Assistant..."
+              welcome_message: "Sannu! Welcome to Zamfara Health Scheme."
+              fallback_message: "I apologize, I don't have that information."
+              brand_color: "#059669"
+              temperature: 0.7
+              min_confidence: 0.8
+              enable_citations: true
+              domain_keywords: ["zamfara", "bhcpf", "health scheme"]
+      responses:
+        '201':
+          description: Chatbot created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotResponse'
+        '429':
+          description: Chatbot quota reached
+
+  /api/v1/chatbots/{chatbot_id}:
+    get:
+      tags:
+        - Chatbots
+      summary: Get chatbot
+      description: Retrieve a specific chatbot
+      operationId: getChatbot
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: chatbot_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Chatbot details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotResponse'
+        '404':
+          description: Chatbot not found
+
+    patch:
+      tags:
+        - Chatbots
+      summary: Update chatbot
+      description: Update chatbot configuration
+      operationId: updateChatbot
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: chatbot_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatbotUpdate'
+      responses:
+        '200':
+          description: Updated chatbot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotResponse'
+
+    delete:
+      tags:
+        - Chatbots
+      summary: Archive chatbot
+      description: Soft-delete (archive) a chatbot
+      operationId: archiveChatbot
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: chatbot_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Chatbot archived
+
+  /api/v1/chatbots/{chatbot_id}/activate:
+    post:
+      tags:
+        - Chatbots
+      summary: Activate chatbot
+      description: Transition chatbot to active status
+      operationId: activateChatbot
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: chatbot_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Chatbot activated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotResponse'
+        '409':
+          description: Invalid state transition
+
+  /api/v1/chatbots/{chatbot_id}/pause:
+    post:
+      tags:
+        - Chatbots
+      summary: Pause chatbot
+      description: Transition chatbot to paused status
+      operationId: pauseChatbot
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: chatbot_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Chatbot paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotResponse'
+
+  /api/v1/chatbots/{chatbot_id}/archive:
+    post:
+      tags:
+        - Chatbots
+      summary: Archive chatbot
+      description: Transition chatbot to archived status
+      operationId: archiveChatbotTransition
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: chatbot_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Chatbot archived
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotResponse'
+
+  # ============================================================================
+  # ORGANIZATIONS
+  # ============================================================================
+  /api/v1/organizations:
+    get:
+      tags:
+        - Organizations
+      summary: List organizations
+      description: List all organizations (platform admin only)
+      operationId: listOrganizations
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: List of organizations
+
+    post:
+      tags:
+        - Organizations
+      summary: Create organization
+      description: Create a new organization
+      operationId: createOrganization
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                state_code:
+                  type: string
+                contact_email:
+                  type: string
+                  format: email
+      responses:
+        '201':
+          description: Organization created
+
+  /api/v1/organizations/{org_id}:
+    get:
+      tags:
+        - Organizations
+      summary: Get organization
+      description: Retrieve organization details
+      operationId: getOrganization
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: org_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Organization details
+
+  /api/v1/organizations/{org_id}/api-keys:
+    post:
+      tags:
+        - Organizations
+      summary: Create API key
+      description: Generate a new API key for the organization
+      operationId: createApiKey
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: org_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '201':
+          description: API key created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key:
+                    type: string
+                  key_id:
+                    type: string
+
+  # ============================================================================
+  # DOCUMENTS
+  # ============================================================================
+  /api/v1/agency/documents:
+    get:
+      tags:
+        - Documents
+      summary: List documents
+      description: List all documents for the organization
+      operationId: listDocuments
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: chatbot_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, processing, ready, error]
+      responses:
+        '200':
+          description: List of documents
+
+    post:
+      tags:
+        - Documents
+      summary: Upload document
+      description: Upload a document for RAG processing
+      operationId: uploadDocument
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                chatbot_id:
+                  type: string
+                  format: uuid
+      responses:
+        '201':
+          description: Document uploaded
+
+  /api/v1/agency/documents/{doc_id}:
+    get:
+      tags:
+        - Documents
+      summary: Get document
+      description: Retrieve document details
+      operationId: getDocument
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Document details
+
+    delete:
+      tags:
+        - Documents
+      summary: Delete document
+      description: Remove a document and its chunks
+      operationId: deleteDocument
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Document deleted
+
+  # ============================================================================
+  # ANALYTICS
+  # ============================================================================
+  /api/v1/agency/analytics/summary:
+    get:
+      tags:
+        - Analytics
+      summary: Get analytics summary
+      description: Retrieve usage summary for the organization
+      operationId: getAnalyticsSummary
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: period
+          in: query
+          schema:
+            type: string
+            enum: [24h, 7d, 30d, 90d]
+            default: 30d
+      responses:
+        '200':
+          description: Analytics summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_conversations:
+                    type: integer
+                  total_messages:
+                    type: integer
+                  unique_users:
+                    type: integer
+                  avg_response_time_ms:
+                    type: number
+
+  /api/v1/agency/analytics/top-queries:
+    get:
+      tags:
+        - Analytics
+      summary: Get top queries
+      description: Most common user queries
+      operationId: getTopQueries
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: period
+          in: query
+          schema:
+            type: string
+            enum: [24h, 7d, 30d, 90d]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 10
+      responses:
+        '200':
+          description: Top queries
+
+  /api/v1/agency/analytics/hourly-activity:
+    get:
+      tags:
+        - Analytics
+      summary: Get hourly activity
+      description: Conversation volume by hour
+      operationId: getHourlyActivity
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Hourly activity data
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT token obtained from `/api/v1/admin/login` or `/api/v1/agency/auth/login`.
+        The token must include the following claims:
+        - `sub`: User ID
+        - `org_id`: Organization ID
+        - `exp`: Expiration timestamp
+        - `iat`: Issued at timestamp
+
+  responses:
+    UnauthorizedError:
+      description: Authentication required or invalid token
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              detail:
+                type: string
+                example: "Not authenticated"
+
+    NotFoundError:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              detail:
+                type: string
+                example: "Resource not found"
+
+    ValidationError:
+      description: Validation error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              detail:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    loc:
+                      type: array
+                    msg:
+                      type: string
+                    type:
+                      type: string
+
+  schemas:
+    # ============================================================================
+    # COMMON SCHEMAS
+    # ============================================================================
+    ServiceInfo:
+      type: object
+      properties:
+        service:
+          type: string
+        version:
+          type: string
+        status:
+          type: string
+        database_available:
+          type: boolean
+        vanna_ai_enabled:
+          type: boolean
+        state_isolation_enabled:
+          type: boolean
+        vault:
+          type: string
+        telegram_enabled:
+          type: boolean
+        briefing_enabled:
+          type: boolean
+
+    # ============================================================================
+    # AUTHENTICATION SCHEMAS
+    # ============================================================================
+    AdminLoginRequest:
+      type: object
+      required:
+        - username
+        - password
+      properties:
+        username:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          format: password
+          minLength: 1
+
+    # ============================================================================
+    # ADMIN CHAT SCHEMAS
+    # ============================================================================
+    AdminQueryRequest:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: Natural language question
+        session_id:
+          type: string
+          description: Optional session ID for conversation context
+        refine_query:
+          type: boolean
+          default: false
+          description: Use conversation history for context
+
+    AdminQueryResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        data:
+          type: array
+          items:
+            type: object
+        sql:
+          type: string
+          nullable: true
+        sql_explanation:
+          type: string
+          nullable: true
+        visualization:
+          type: object
+          nullable: true
+          properties:
+            type:
+              type: string
+            table:
+              type: object
+            row_count:
+              type: integer
+        summary:
+          type: string
+          nullable: true
+        session_id:
+          type: string
+        error:
+          type: string
+          nullable: true
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        row_count:
+          type: integer
+        source:
+          type: string
+          enum: [vanna, legacy]
+
+    # ============================================================================
+    # AGENCY CONNECTION SCHEMAS
+    # ============================================================================
+    OrgConnectionIn:
+      type: object
+      required:
+        - display_name
+        - host
+        - port
+        - database_name
+        - username
+        - password
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        db_type:
+          type: string
+          enum: [mysql, postgresql, mssql]
+          default: mysql
+        host:
+          type: string
+          minLength: 1
+          maxLength: 512
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        database_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        username:
+          type: string
+          minLength: 1
+          maxLength: 255
+        password:
+          type: string
+          minLength: 1
+        ssl_mode:
+          type: string
+          enum: [disable, require, verify-full]
+          default: require
+        ssl_ca_cert:
+          type: string
+          nullable: true
+        extra_options:
+          type: object
+          nullable: true
+        is_primary:
+          type: boolean
+          default: false
+
+    OrgConnectionPatch:
+      type: object
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        password:
+          type: string
+          minLength: 1
+        ssl_mode:
+          type: string
+          enum: [disable, require, verify-full]
+        ssl_ca_cert:
+          type: string
+        extra_options:
+          type: object
+        is_primary:
+          type: boolean
+
+    OrgConnectionTestIn:
+      type: object
+      required:
+        - host
+        - port
+        - database_name
+        - username
+        - password
+      properties:
+        db_type:
+          type: string
+          enum: [mysql, postgresql, mssql]
+          default: mysql
+        host:
+          type: string
+          minLength: 1
+          maxLength: 512
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        database_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        username:
+          type: string
+          minLength: 1
+          maxLength: 255
+        password:
+          type: string
+          minLength: 1
+        ssl_mode:
+          type: string
+          enum: [disable, require, verify-full]
+          default: require
+
+    OrgConnectionOut:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+        db_type:
+          type: string
+        host_masked:
+          type: string
+          description: Masked hostname (first 3 chars + ***) 
+        port:
+          type: integer
+        database_name_masked:
+          type: string
+        username_masked:
+          type: string
+        password_set:
+          type: boolean
+        ssl_mode:
+          type: string
+        is_primary:
+          type: boolean
+        status:
+          type: string
+          enum: [active, testing, error, revoked]
+        last_tested_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_test_error:
+          type: string
+          nullable: true
+        schema_snapshot_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateConnectionResponse:
+      type: object
+      properties:
+        connection:
+          $ref: '#/components/schemas/OrgConnectionOut'
+
+    TestResult:
+      type: object
+      properties:
+        success:
+          type: boolean
+        latency_ms:
+          type: integer
+          nullable: true
+        message:
+          type: string
+        server_version:
+          type: string
+          nullable: true
+        tables_count:
+          type: integer
+          nullable: true
+
+    SchemaResponse:
+      type: object
+      properties:
+        connection_id:
+          type: string
+        schema_data:
+          type: object
+          nullable: true
+        cached:
+          type: boolean
+        captured_at:
+          type: string
+          format: date-time
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    # ============================================================================
+    # AGENCY CHAT SCHEMAS
+    # ============================================================================
+    ChatQueryIn:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: Natural language question
+        connection_id:
+          type: string
+          format: uuid
+          description: Org DB connection UUID (required)
+        session_id:
+          type: string
+          description: Conversation session key for multi-turn context
+        narrate:
+          type: boolean
+          default: true
+          description: Include LLM narrative summary
+
+    ChatQueryOut:
+      type: object
+      properties:
+        success:
+          type: boolean
+        answer:
+          type: string
+          nullable: true
+          description: LLM narrative summary
+        data:
+          type: array
+          items:
+            type: object
+          nullable: true
+        sql_query:
+          type: string
+          nullable: true
+        visualization_type:
+          type: string
+          enum: [bar_chart, line_chart, stat_card, table, pie_chart]
+          nullable: true
+        execution_ms:
+          type: integer
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        session_id:
+          type: string
+          nullable: true
+        query_id:
+          type: string
+          format: uuid
+          nullable: true
+        error:
+          type: string
+          nullable: true
+        row_count:
+          type: integer
+
+    # ============================================================================
+    # INSIGHTS SCHEMAS
+    # ============================================================================
+    InsightGenerateIn:
+      type: object
+      properties:
+        connection_id:
+          type: string
+          format: uuid
+          description: Defaults to org primary connection
+        insight_type:
+          type: string
+          enum:
+            - monthly_summary
+            - top_diagnoses
+            - claims_trend
+            - facility_performance
+            - anomaly_detection
+            - custom_aggregation
+          default: monthly_summary
+        period:
+          type: object
+          properties:
+            start:
+              type: string
+              format: date
+            end:
+              type: string
+              format: date
+        dimensions:
+          type: array
+          items:
+            type: string
+        format:
+          type: string
+          enum: [narrative, table, chart_data]
+          default: narrative
+
+    InsightResponse:
+      type: object
+      properties:
+        insight_id:
+          type: string
+          format: uuid
+        insight_type:
+          type: string
+        narrative:
+          type: string
+          nullable: true
+        key_metrics:
+          type: object
+          nullable: true
+        generated_at:
+          type: string
+          format: date-time
+        execution_ms:
+          type: integer
+
+    # ============================================================================
+    # CHATBOT SCHEMAS
+    # ============================================================================
+    ChatbotCreate:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        system_prompt:
+          type: string
+        welcome_message:
+          type: string
+        fallback_message:
+          type: string
+        brand_color:
+          type: string
+          pattern: '^#[0-9A-Fa-f]{6}$'
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 0.7
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 5
+        min_confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.7
+        enable_citations:
+          type: boolean
+          default: true
+        enable_grounding:
+          type: boolean
+          default: true
+        strict_domain:
+          type: boolean
+          default: false
+        domain_keywords:
+          type: array
+          items:
+            type: string
+
+    ChatbotUpdate:
+      type: object
+      properties:
+        name:
+          type: string
+        system_prompt:
+          type: string
+        welcome_message:
+          type: string
+        fallback_message:
+          type: string
+        brand_color:
+          type: string
+        temperature:
+          type: number
+        top_k:
+          type: integer
+        min_confidence:
+          type: number
+        enable_citations:
+          type: boolean
+        enable_grounding:
+          type: boolean
+        strict_domain:
+          type: boolean
+        domain_keywords:
+          type: array
+          items:
+            type: string
+
+    ChatbotResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        status:
+          type: string
+          enum: [draft, active, paused, archived]
+        system_prompt:
+          type: string
+        welcome_message:
+          type: string
+        fallback_message:
+          type: string
+        brand_color:
+          type: string
+        temperature:
+          type: number
+        top_k:
+          type: integer
+        min_confidence:
+          type: number
+        enable_citations:
+          type: boolean
+        enable_grounding:
+          type: boolean
+        strict_domain:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PaginatedChatbots:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatbotResponse'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+        pages:
+          type: integer

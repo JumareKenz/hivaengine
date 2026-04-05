@@ -2,7 +2,22 @@
 
 **Base URL:** `http://localhost:8400` (dev) · `https://api.hiva.chat` (prod)
 **Interactive docs:** `{BASE_URL}/docs`
-**Last updated:** 2026-02-24
+**Last updated:** 2026-03-04
+
+---
+
+## Routing quick-reference
+
+| Feature | Frontend prefix | Handled by |
+|---------|----------------|------------|
+| Auth (login, refresh) | `/api/v1/agency/auth/` | Port 8400 |
+| Chatbot management (CRUD, docs, embed) | `/api/v1/agency/` | Port 8400 |
+| **Org DB connections, insights, query chat** | **`/api/v1/db-chat/`** | Port 8001 (via nginx rewrite) |
+| Public chat / widget | `/api/v1/chat`, `/api/v1/widget` | Port 8400 |
+
+The **same JWT** issued by `POST /api/v1/agency/auth/login` is accepted by both
+`/api/v1/agency/*` (Port 8400) and `/api/v1/db-chat/*` (Port 8001). There is no
+second login and no token exchange step.
 
 ---
 
@@ -11,10 +26,11 @@
 1. [Authentication](#1-authentication)
 2. [Login Credentials — All 9 States](#2-login-credentials--all-9-states)
 3. [Agency Dashboard Endpoints](#3-agency-dashboard-endpoints)
-4. [Public Chat / Widget Endpoints](#4-public-chat--widget-endpoints)
-5. [Error Reference](#5-error-reference)
-6. [TypeScript Types](#6-typescript-types)
-7. [Known Dev Quirks](#7-known-dev-quirks)
+4. [Org DB Chat Endpoints](#4-org-db-chat-endpoints)
+5. [Public Chat / Widget Endpoints](#5-public-chat--widget-endpoints)
+6. [Error Reference](#6-error-reference)
+7. [TypeScript Types](#7-typescript-types)
+8. [Known Dev Quirks](#8-known-dev-quirks)
 
 ---
 
@@ -416,6 +432,61 @@ Use `confidence_level` to decide whether to show a "I'm not sure" disclaimer in 
 
 ---
 
+### 4.4 Language Selection
+
+#### List supported languages
+```
+GET /api/v1/languages/supported
+```
+Returns the 8 supported languages. No auth required. Use this to populate the language dropdown.
+
+```json
+{
+  "languages": [
+    { "code": "ha",  "name": "Hausa",           "native_name": "Harshen Hausa" },
+    { "code": "yo",  "name": "Yoruba",           "native_name": "Èdè Yorùbá" },
+    { "code": "ig",  "name": "Igbo",             "native_name": "Asụsụ Igbo" },
+    { "code": "pcm", "name": "Nigerian Pidgin",  "native_name": "Naijá" },
+    { "code": "fr",  "name": "French",           "native_name": "Français" },
+    { "code": "ar",  "name": "Arabic",           "native_name": "العربية" },
+    { "code": "ff",  "name": "Fulfulde",         "native_name": "Fulfulde" },
+    { "code": "en",  "name": "English",          "native_name": "English" }
+  ]
+}
+```
+
+#### Set session language (locks translation for the conversation)
+```
+PUT /api/v1/languages/session/{session_id}
+Content-Type: application/json
+```
+
+**`session_id` — use the `conversation_id` from Step 4.2.**
+
+```json
+{ "language_code": "ha" }
+```
+
+Once set, ALL responses in this conversation are returned in the selected language regardless of what language the user types in. Setting `"en"` disables translation (English passthrough).
+
+**Recommended flow:**
+```
+1. POST /api/v1/chat/{slug}/conversations   → get conversation_id
+2. PUT  /api/v1/languages/session/{conversation_id}   → set language
+3. POST /api/v1/chat/{slug}  (with conversation_id in body)  → chat
+```
+
+If your widget selects language BEFORE step 1 (e.g. on a splash screen), store the selection locally and call the PUT immediately after receiving the `conversation_id` in step 1, before the first message is sent.
+
+**Alternative — stable client session token:**
+If your frontend maintains a stable session token in `localStorage`, you may also:
+1. Call `PUT /api/v1/languages/session/{your_token}` when the user selects a language.
+2. Send `X-Session-ID: {your_token}` header on every chat request.
+
+The backend will honour the token and automatically migrate the stored language to the `conversation_id` for that request.
+
+---
+
 ### 4.4 Widget Config (JSON)
 
 ```
@@ -628,6 +699,58 @@ The login query matches on both `state_code` AND `email` simultaneously. Sending
 ### Document processing is async
 
 After uploading a document, its `status` will be `pending` then `processing`. The chatbot cannot answer from it until status reaches `"ready"`. Poll `GET /api/v1/agency/documents/{document_id}/status` every 3–5 seconds.
+
+---
+
+## 4. Org DB Chat Endpoints
+
+> **Base prefix:** `/api/v1/db-chat/`
+> All endpoints require `Authorization: Bearer <access_token>` (the same JWT from login).
+> Nginx rewrites `/api/v1/db-chat/<rest>` → Port 8001 `/api/v1/agency/<rest>`.
+
+### DB Connections
+
+```
+GET    /api/v1/db-chat/connections          # list org connections
+POST   /api/v1/db-chat/connections          # create connection
+GET    /api/v1/db-chat/connections/{id}     # get connection detail
+PUT    /api/v1/db-chat/connections/{id}     # update connection
+DELETE /api/v1/db-chat/connections/{id}     # delete connection
+POST   /api/v1/db-chat/connections/{id}/test    # test connectivity
+GET    /api/v1/db-chat/connections/{id}/schema  # discover schema
+```
+
+### Insights
+
+```
+GET  /api/v1/db-chat/insights/{connection_id}?type=monthly_summary
+GET  /api/v1/db-chat/insights/{connection_id}?type=top_diagnoses
+GET  /api/v1/db-chat/insights/{connection_id}?type=claims_trend
+GET  /api/v1/db-chat/insights/{connection_id}?type=facility_performance
+GET  /api/v1/db-chat/insights/{connection_id}?type=anomaly_detection
+```
+
+### Natural-language query chat
+
+```
+POST /api/v1/db-chat/chat/query
+Content-Type: application/json
+
+{
+  "message": "How many claims were submitted in January?",
+  "connection_id": "<uuid>"
+}
+```
+
+Response includes `visualization_type` hint (`table | bar_chart | line_chart | none`).
+
+### Token usage note
+
+The JWT issued at login contains `org_id` and `org_role`. Port 8001 uses these
+claims to scope all DB Chat queries to the caller's org only. Never pass a
+connection that belongs to a different org — the server will reject it with 403.
+
+---
 
 ### Chatbot must be `active` to accept chat messages
 

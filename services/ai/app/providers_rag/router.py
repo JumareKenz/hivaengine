@@ -29,6 +29,26 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["providers-rag"])
 
+# ── Translation middleware (lazy init) ────────────────────────────────────────
+
+_translation_mw = None
+
+
+def _get_translation_mw():
+    global _translation_mw
+    if _translation_mw is None:
+        try:
+            from shared.middleware.translation import TranslationMiddleware
+            from app.core.config import settings
+            if settings.GROQ_API_KEY:
+                _translation_mw = TranslationMiddleware(
+                    groq_api_key=settings.GROQ_API_KEY,
+                    redis_client=None,  # app/ service has no session Redis
+                )
+        except Exception as exc:
+            logger.warning("Translation middleware unavailable: %s", exc)
+    return _translation_mw
+
 
 # ============================================
 # REQUEST/RESPONSE MODELS
@@ -124,31 +144,52 @@ class IngestResponse(BaseModel):
 async def ask(request: QueryRequest):
     """
     Query the Provider Knowledge Base.
-    
+
     Returns a grounded response based on the provider documentation.
     If information is not available, returns a clear refusal.
     """
     try:
         service = get_provider_rag_service()
-        
+
         # Generate session ID if not provided
         session_id = request.session_id or str(uuid.uuid4())
-        
+
         logger.info(
             f"Query received: session={session_id}, "
             f"query_length={len(request.query)}"
         )
-        
-        # Process query
-        result = await service.query(
-            query=request.query,
-            session_id=session_id,
-            top_k=request.top_k,
-        )
+
+        # ── Translation sandwich ──────────────────────────────────────────────
+        mw = _get_translation_mw()
+        inner_result_holder: list = [None]
+
+        async def _rag_service_fn(translated_query: str) -> str:
+            inner_result_holder[0] = await service.query(
+                query=translated_query,
+                session_id=session_id,
+                top_k=request.top_k,
+            )
+            return inner_result_holder[0].answer
+
+        if mw:
+            tr = await mw.process(
+                session_id=session_id,
+                user_message=request.query,
+                service_fn=_rag_service_fn,
+            )
+            result = inner_result_holder[0]
+            answer_text = tr.response_translated
+        else:
+            result = await service.query(
+                query=request.query,
+                session_id=session_id,
+                top_k=request.top_k,
+            )
+            answer_text = result.answer
         
         # Build response
         response = QueryResponse(
-            answer=result.answer,
+            answer=answer_text,
             confidence=result.confidence.value,
             confidence_score=result.confidence_score,
             is_grounded=result.is_grounded,

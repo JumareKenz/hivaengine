@@ -54,6 +54,7 @@ async def create_chatbot(
         enable_grounding=data.enable_grounding,
         strict_domain=data.strict_domain,
         domain_keywords={"keywords": data.domain_keywords} if data.domain_keywords else None,
+        agent_mode=data.agent_mode,
     )
     db.add(chatbot)
     await db.commit()

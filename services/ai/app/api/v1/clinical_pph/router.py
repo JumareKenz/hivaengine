@@ -25,6 +25,26 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/clinical-pph", tags=["clinical-pph"])
 
+# ── Translation middleware (lazy init) ────────────────────────────────────────
+
+_translation_mw = None
+
+
+def _get_translation_mw():
+    global _translation_mw
+    if _translation_mw is None:
+        try:
+            from shared.middleware.translation import TranslationMiddleware
+            from app.core.config import settings
+            if settings.GROQ_API_KEY:
+                _translation_mw = TranslationMiddleware(
+                    groq_api_key=settings.GROQ_API_KEY,
+                    redis_client=None,
+                )
+        except Exception as exc:
+            logger.warning("Translation middleware unavailable: %s", exc)
+    return _translation_mw
+
 KB_ID = "clinical_pph"
 KB_DISPLAY_NAME = "Clinical PPH (Postpartum Hemorrhage)"
 
@@ -79,11 +99,33 @@ async def ask_clinical_pph(
         from app.agents.clinical_pph_agent import get_pph_clinical_agent
 
         agent = get_pph_clinical_agent()
-        response = await agent.process(
-            query=user_query,
-            session_id=session_id,
-            top_k=top_k,
-        )
+
+        # ── Translation sandwich ──────────────────────────────────────────────
+        mw = _get_translation_mw()
+        inner_response_holder: list = [None]
+
+        async def _pph_service_fn(translated_query: str) -> str:
+            inner_response_holder[0] = await agent.process(
+                query=translated_query,
+                session_id=session_id,
+                top_k=top_k,
+            )
+            return inner_response_holder[0].answer
+
+        if mw:
+            tr = await mw.process(
+                session_id=session_id,
+                user_message=user_query,
+                service_fn=_pph_service_fn,
+            )
+            response = inner_response_holder[0]
+            response.answer = tr.response_translated
+        else:
+            response = await agent.process(
+                query=user_query,
+                session_id=session_id,
+                top_k=top_k,
+            )
 
         # Return appropriate format based on flag
         if include_citations:

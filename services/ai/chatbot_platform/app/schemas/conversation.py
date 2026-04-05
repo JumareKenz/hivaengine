@@ -24,6 +24,22 @@ class Citation(BaseModel):
     score: float
 
 
+class AgentBlock(BaseModel):
+    mode: str
+    phase: Optional[str] = None
+    confidence: Optional[int] = None
+    danger_signs: List[str] = []
+    working_diagnosis: Optional[str] = None
+    protocol_cited: Optional[str] = None
+    document_section: Optional[str] = None
+    handover_note: Optional[str] = None
+    session_id: str
+    turn_count: int
+    is_clinical: bool
+    degraded: bool = False
+    degraded_reason: Optional[str] = None
+
+
 class ChatResponse(BaseModel):
     conversation_id: UUID
     message_id: UUID
@@ -34,6 +50,7 @@ class ChatResponse(BaseModel):
     citations: List[Citation]
     retrieval_time_ms: int
     generation_time_ms: int
+    agent: Optional[AgentBlock] = None
 
 
 class ConversationResponse(BaseModel):

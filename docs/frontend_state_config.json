@@ -7,7 +7,9 @@
     "status": "Active",
     "hasData": false,
     "documents": 0,
-    "chunks": 0
+    "chunks": 0,
+    "dataSource": "none",
+    "lastUpdated": "2026-03-02"
   },
   "fct": {
     "name": "FCT Health Insurance Agency",
@@ -17,7 +19,9 @@
     "status": "Active",
     "hasData": false,
     "documents": 0,
-    "chunks": 0
+    "chunks": 0,
+    "dataSource": "none",
+    "lastUpdated": "2026-03-02"
   },
   "kaduna": {
     "name": "Kaduna State Health Insurance Agency",
@@ -27,7 +31,9 @@
     "status": "Active",
     "hasData": false,
     "documents": 0,
-    "chunks": 0
+    "chunks": 0,
+    "dataSource": "none",
+    "lastUpdated": "2026-03-02"
   },
   "kano": {
     "name": "Kano State Health Insurance Agency",
@@ -37,7 +43,9 @@
     "status": "Active",
     "hasData": false,
     "documents": 0,
-    "chunks": 0
+    "chunks": 0,
+    "dataSource": "none",
+    "lastUpdated": "2026-03-02"
   },
   "kogi": {
     "name": "Kogi State Health Insurance Agency",
@@ -47,7 +55,9 @@
     "status": "Active",
     "hasData": false,
     "documents": 0,
-    "chunks": 0
+    "chunks": 0,
+    "dataSource": "none",
+    "lastUpdated": "2026-03-02"
   },
   "osun": {
     "name": "Osun State Health Insurance Scheme (OSHIS)",
@@ -57,7 +67,9 @@
     "status": "Active",
     "hasData": true,
     "documents": 4,
-    "chunks": 87
+    "chunks": 87,
+    "dataSource": "postgresql",
+    "lastUpdated": "2026-02-17"
   },
   "rivers": {
     "name": "Rivers State Health Insurance Agency",
@@ -67,7 +79,9 @@
     "status": "Active",
     "hasData": false,
     "documents": 0,
-    "chunks": 0
+    "chunks": 0,
+    "dataSource": "none",
+    "lastUpdated": "2026-03-02"
   },
   "sokoto": {
     "name": "Sokoto State Health Insurance Agency",
@@ -77,7 +91,9 @@
     "status": "Active",
     "hasData": false,
     "documents": 0,
-    "chunks": 0
+    "chunks": 0,
+    "dataSource": "none",
+    "lastUpdated": "2026-03-02"
   },
   "zamfara": {
     "name": "Zamfara State Health Insurance (ZAMCHEMA)",
@@ -87,6 +103,41 @@
     "status": "Active",
     "hasData": true,
     "documents": 2,
-    "chunks": 282
+    "chunks": 282,
+    "dataSource": "qdrant+legacy",
+    "lastUpdated": "2026-02-17"
+  },
+  "_qdrant_other": {
+    "name": "Other Qdrant Collections (Non-State)",
+    "collections": [
+      {
+        "name": "state_6106f2dc-474f-4512-b73e-3f632a4a7c45",
+        "vectors": 361,
+        "chatbot_id": "5c6ca4dd-7652-4d0d-82c3-d28c66e2986d",
+        "type": "drug_pricing"
+      },
+      {
+        "name": "state_e786d767-7e7b-48d5-bc4a-723a0a7df580",
+        "vectors": 36,
+        "chatbot_id": "1b3f702f-0f6c-48a7-9aa1-e6a71e1a0a68",
+        "type": "encounter_management"
+      },
+      {
+        "name": "state_043b100f-0581-444e-b8e1-cb94193e4669",
+        "vectors": 513,
+        "chatbot_id": "c585cd00-0a60-4275-b686-261db9c1542e",
+        "type": "clinical_guidelines"
+      },
+      {
+        "name": "providers",
+        "vectors": 288,
+        "type": "provider_faqs"
+      },
+      {
+        "name": "clinical_pph",
+        "vectors": 244,
+        "type": "clinical_pph"
+      }
+    ]
   }
 }

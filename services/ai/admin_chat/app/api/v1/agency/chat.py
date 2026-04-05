@@ -55,6 +55,27 @@ from .auth import OrgUser, require_org_member
 
 logger = logging.getLogger("hiva.agency.chat")
 
+# ── Translation middleware (lazy init) ────────────────────────────────────────
+
+_translation_mw = None
+
+
+def _get_translation_mw():
+    global _translation_mw
+    if _translation_mw is None:
+        try:
+            from shared.middleware.translation import TranslationMiddleware
+            if settings.GROQ_API_KEY:
+                redis_client = _get_redis()
+                _translation_mw = TranslationMiddleware(
+                    groq_api_key=settings.GROQ_API_KEY,
+                    redis_client=redis_client,
+                    session_ttl=settings.REDIS_CACHE_DEFAULT_TTL,
+                )
+        except Exception as exc:
+            logger.warning("Translation middleware unavailable: %s", exc)
+    return _translation_mw
+
 router = APIRouter()
 
 
@@ -138,15 +159,58 @@ async def chat_query(
             detail="Platform database is not configured. Contact your administrator.",
         )
 
-    # ── connection_id is mandatory for this endpoint ──────────────────────────
-    if not body.connection_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "connection_id is required. "
-                "Use GET /api/v1/agency/connections to list your registered databases."
-            ),
-        )
+    # ── Resolve connection_id: explicit > primary > error ─────────────────────
+    connection_id = body.connection_id
+    if not connection_id:
+        # Try to find the org's primary synced connection automatically
+        if is_platform_db_available():
+            try:
+                from app.repositories.synced_connection_repo import SyncedConnectionRepository
+                sync_repo = SyncedConnectionRepository(get_platform_db())
+                primary = await sync_repo.get_primary(user.org_id)
+                if primary:
+                    connection_id = primary["connection_id"]
+                    logger.info(
+                        "Auto-selected primary connection %s for org %s",
+                        connection_id, user.org_id,
+                    )
+                else:
+                    # Return list of available connections for the frontend to surface
+                    available = await sync_repo.list_active(user.org_id)
+                    conn_list = [
+                        {"connection_id": c["connection_id"], "display_name": c["display_name"],
+                         "db_type": c["db_type"]}
+                        for c in available
+                    ]
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "message": (
+                                "connection_id is required. "
+                                "No primary database is configured for your organisation."
+                            ),
+                            "available_connections": conn_list,
+                        },
+                    )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.warning("Primary connection lookup failed: %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "connection_id is required. "
+                        "Use GET /api/v1/agency/connections to list your registered databases."
+                    ),
+                )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "connection_id is required. "
+                    "Use GET /api/v1/agency/connections to list your registered databases."
+                ),
+            )
 
     # ── Per-org rate limiting ─────────────────────────────────────────────────
     redis_client = _get_redis()
@@ -196,15 +260,46 @@ async def chat_query(
             connection_manager=get_connection_manager(),
             crypto=get_crypto(),
         )
-        result = await pipeline.run(
-            query=body.query,
-            org_id=user.org_id,
-            connection_id=body.connection_id,
-            session_id=session_id,
-            user_id=user.user_id,
-            max_rows=settings.ORG_QUERY_MAX_ROWS,
-            narrate=body.narrate,
-        )
+
+        # ── Translation sandwich (narrative only — raw data/SQL untouched) ────
+        mw = _get_translation_mw()
+        inner_result_holder: list = [None]
+
+        async def _sql_service_fn(translated_query: str) -> str:
+            inner_result_holder[0] = await pipeline.run(
+                query=translated_query,
+                org_id=user.org_id,
+                connection_id=connection_id,
+                session_id=session_id,
+                user_id=user.user_id,
+                max_rows=settings.ORG_QUERY_MAX_ROWS,
+                narrate=body.narrate,
+            )
+            return inner_result_holder[0].answer or ""
+
+        if mw:
+            tr = await mw.process(
+                session_id=session_id,
+                user_message=body.query,
+                service_fn=_sql_service_fn,
+                translate_narrative_only=True,
+                narrative_extractor=lambda r: r,
+                narrative_injector=lambda _full, translated: translated,
+            )
+            result = inner_result_holder[0]
+            translated_answer = tr.response_translated if result.answer else result.answer
+        else:
+            result = await pipeline.run(
+                query=body.query,
+                org_id=user.org_id,
+                connection_id=connection_id,
+                session_id=session_id,
+                user_id=user.user_id,
+                max_rows=settings.ORG_QUERY_MAX_ROWS,
+                narrate=body.narrate,
+            )
+            translated_answer = result.answer
+
     except Exception as exc:
         logger.error("Pipeline exception for org %s: %s", user.org_id, exc, exc_info=True)
         raise HTTPException(
@@ -216,7 +311,7 @@ async def chat_query(
 
     return ChatQueryOut(
         success=result.success,
-        answer=result.answer,
+        answer=translated_answer,
         data=result.data,
         sql_query=result.sql_query,
         visualization_type=viz_type,

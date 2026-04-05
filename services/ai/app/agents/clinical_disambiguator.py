@@ -70,8 +70,17 @@ class ClinicalDisambiguator:
         "cardiac arrest", "shock", "emergency now"
     ]
     
-    # Ambiguity patterns
-    PRONOUNS = ["it", "that", "this", "the condition", "the situation"]
+    # Ambiguity patterns (English + major Nigerian language pronouns/referents)
+    PRONOUNS = [
+        # English
+        "it", "that", "this", "the condition", "the situation",
+        # Hausa — 3rd person singular and demonstratives
+        "shi", "ita", "wannan", "wancan",
+        # Yoruba — pronouns and demonstratives
+        "rẹ", "re", "oun",
+        # Igbo — pronouns
+        "ya", "ọ",
+    ]
     VAGUE_QUANTIFIERS = ["some", "a lot", "many", "few", "several", "more", "less"]
     MISSING_CONTEXT_INDICATORS = ["the patient", "they", "he", "she", "this person"]
     

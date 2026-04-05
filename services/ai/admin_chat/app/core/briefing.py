@@ -312,6 +312,41 @@ class BriefingScheduler:
             len(self._config.get("states", [])),
         )
 
+        # Clinical intelligence reports — wired into the same scheduler
+        self.schedule_clinical_reports()
+
+    def schedule_clinical_reports(self):
+        """
+        Add clinical intelligence report jobs to the existing scheduler.
+
+        - Daily clinical flash   : 07:00 WAT every day
+        - Weekly clinical summary: 08:00 WAT every Monday
+
+        Both jobs are idempotent (skip if already sent today/this week).
+        """
+        tz_name = self._config.get("timezone", settings.BRIEFING_TIMEZONE)
+        tz = pytz.timezone(tz_name)
+
+        self.scheduler.add_job(
+            self._run_clinical_daily_flash,
+            CronTrigger(hour=7, minute=0, timezone=tz),
+            id="clinical_daily_flash",
+            replace_existing=True,
+            name="Clinical Daily Flash at 07:00 WAT",
+        )
+        self.scheduler.add_job(
+            self._run_clinical_weekly_summary,
+            CronTrigger(day_of_week="mon", hour=8, minute=0, timezone=tz),
+            id="clinical_weekly_summary",
+            replace_existing=True,
+            name="Clinical Weekly Summary at 08:00 WAT (Monday)",
+        )
+        logger.info(
+            "Clinical report jobs scheduled: daily flash 07:00 WAT, "
+            "weekly summary 08:00 WAT Monday (%s)",
+            tz_name,
+        )
+
     def start(self):
         """Start the scheduler."""
         if not self.scheduler.running:
@@ -368,6 +403,90 @@ class BriefingScheduler:
         except Exception as e:
             briefing.delivery_status = f"error: {e}"
             logger.error("Briefing delivery failed for '%s': %s", state_code, e)
+
+    async def _run_clinical_daily_flash(self):
+        """
+        Generate the daily clinical flash and deliver via Telegram.
+        Idempotent — skips if a report for yesterday was already sent today.
+        """
+        from datetime import date, timedelta
+        report_date = (date.today() - timedelta(days=1)).isoformat()
+
+        try:
+            from app.services.clinical_reporting import (
+                check_already_sent,
+                generate_daily_flash,
+                mark_sent,
+            )
+
+            if await check_already_sent("daily_flash", report_date):
+                logger.info("Clinical daily flash already sent for %s — skipping", report_date)
+                return
+
+            content = await generate_daily_flash(report_date)
+            delivery_status = "generated"
+
+            try:
+                from app.core.telegram_alerts import get_telegram_manager
+                manager = get_telegram_manager()
+                if manager:
+                    msg_id = await manager.send_briefing("clinical", content)
+                    delivery_status = "delivered" if msg_id else "delivery_failed"
+                    logger.info("Clinical daily flash delivered: date=%s msg_id=%s", report_date, msg_id)
+                else:
+                    delivery_status = "telegram_unavailable"
+                    logger.warning("Clinical daily flash generated but Telegram not available")
+            except Exception as exc:
+                delivery_status = f"error: {exc}"
+                logger.error("Clinical daily flash delivery failed: %s", exc)
+
+            await mark_sent("daily_flash", report_date, content, delivery_status)
+
+        except Exception as exc:
+            logger.error("Clinical daily flash job failed: %s", exc)
+
+    async def _run_clinical_weekly_summary(self):
+        """
+        Generate the weekly clinical summary and deliver via Telegram.
+        Idempotent — keyed on the Monday date of the current week.
+        """
+        from datetime import date, timedelta
+        today = date.today()
+        # Key on Monday of current week so re-runs on the same Monday are skipped
+        week_start = (today - timedelta(days=today.weekday())).isoformat()
+
+        try:
+            from app.services.clinical_reporting import (
+                check_already_sent,
+                generate_weekly_summary,
+                mark_sent,
+            )
+
+            if await check_already_sent("weekly_summary", week_start):
+                logger.info("Clinical weekly summary already sent for week %s — skipping", week_start)
+                return
+
+            content = await generate_weekly_summary()
+            delivery_status = "generated"
+
+            try:
+                from app.core.telegram_alerts import get_telegram_manager
+                manager = get_telegram_manager()
+                if manager:
+                    msg_id = await manager.send_briefing("clinical_weekly", content)
+                    delivery_status = "delivered" if msg_id else "delivery_failed"
+                    logger.info("Clinical weekly summary delivered: week=%s msg_id=%s", week_start, msg_id)
+                else:
+                    delivery_status = "telegram_unavailable"
+                    logger.warning("Clinical weekly summary generated but Telegram not available")
+            except Exception as exc:
+                delivery_status = f"error: {exc}"
+                logger.error("Clinical weekly summary delivery failed: %s", exc)
+
+            await mark_sent("weekly_summary", week_start, content, delivery_status)
+
+        except Exception as exc:
+            logger.error("Clinical weekly summary job failed: %s", exc)
 
     async def trigger_now(self, state_code: str) -> Briefing:
         """Manually trigger a briefing for a single state (for testing/API)."""

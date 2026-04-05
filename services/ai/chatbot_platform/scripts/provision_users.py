@@ -11,6 +11,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
+import bcrypt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -22,18 +23,12 @@ DATABASE_URL = "postgresql+asyncpg://hiva:hiva_secret@localhost:5432/chatbot_pla
 
 USERS = [
     {
-        "name": "Claimify Providers",
-        "slug": "claimify-providers",
-        "state_code": "CLAIMIFY",
-        "contact_email": "providers@claimify.org",
+        "name": "EnRich DLP",
+        "slug": "enrich-dlp",
+        "state_code": "ENRICH",
+        "contact_email": "admin@care.org",
         "max_chatbots": 10,
-    },
-    {
-        "name": "Hiva Medichat",
-        "slug": "hiva-medichat",
-        "state_code": "MEDICHAT",
-        "contact_email": "medichat@hiva.org",
-        "max_chatbots": 10,
+        "password": "anypassword",
     },
 ]
 
@@ -81,14 +76,19 @@ async def provision():
 
             from sqlalchemy import text
 
+            # Hash password if provided
+            password_hash = None
+            if spec.get("password"):
+                password_hash = bcrypt.hashpw(spec["password"].encode(), bcrypt.gensalt()).decode()
+
             # Insert organization
             await db.execute(
                 text("""
                     INSERT INTO organizations
-                        (id, name, slug, state_code, contact_email,
+                        (id, name, slug, state_code, contact_email, password_hash,
                          is_active, plan_id, max_chatbots, created_at, updated_at)
                     VALUES
-                        (:id, :name, :slug, :state_code, :contact_email,
+                        (:id, :name, :slug, :state_code, :contact_email, :password_hash,
                          true, NULL, :max_chatbots, :now, :now)
                 """),
                 {
@@ -97,6 +97,7 @@ async def provision():
                     "slug": spec["slug"],
                     "state_code": spec["state_code"],
                     "contact_email": spec["contact_email"],
+                    "password_hash": password_hash,
                     "max_chatbots": spec["max_chatbots"],
                     "now": now,
                 },
@@ -130,6 +131,7 @@ async def provision():
                 "contact_email": spec["contact_email"],
                 "api_key": raw_key,
                 "api_key_prefix": prefix,
+                "password": spec.get("password"),
             })
             print(f"[OK]   '{spec['name']}' provisioned.")
 
@@ -159,10 +161,12 @@ def print_credentials(results: list[dict]):
         print(f"  Org ID       : {r['org_id']}")
         print(f"  API Key      : {r['api_key']}")
         print(f"  Key Prefix   : {r['api_key_prefix']}")
+        if r.get("password"):
+            print(f"  Password     : {r['password']}")
         print()
         print(f"  Login (Bearer token auth):")
         print(f"    POST /api/v1/agency/auth/login")
-        print(f"    {{\"state_code\": \"{r['state_code']}\", \"email\": \"{r['contact_email']}\", \"password\": \"<any>\"}}")
+        print(f"    {{\"state_code\": \"{r['state_code']}\", \"email\": \"{r['contact_email']}\", \"password\": \"{r.get('password', '<any>')}\"}}")
         print()
         print(f"  Programmatic access (API key auth):")
         print(f"    X-API-Key: {r['api_key']}")

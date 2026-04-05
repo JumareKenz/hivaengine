@@ -2,10 +2,14 @@
 Admin Chat Service - Main FastAPI Application
 Natural language to SQL analytics for internal staff
 """
+import asyncio
 import logging
+import sys
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from contextlib import asynccontextmanager
+import httpx
 import uvicorn
 
 from app.core.config import settings
@@ -22,6 +26,10 @@ from app.core.platform_db import (
 )
 from app.core.credential_crypto import init_crypto
 from app.core.connection_manager import init_connection_manager, get_connection_manager
+
+# Shared feature flags — importable by all five services
+sys.path.insert(0, "/opt/hiva/services/ai")
+from shared.feature_flags import flags as feature_flags
 
 logger = logging.getLogger("hiva.main")
 
@@ -214,6 +222,17 @@ async def lifespan(app: FastAPI):
     else:
         print("   Redis not configured — caching disabled")
 
+    # --- Feature flags ---
+    print(
+        "Feature flags: "
+        f"VOICE={str(feature_flags.voice_enabled).lower()} "
+        f"TRIAGE={str(feature_flags.triage_agent_enabled).lower()} "
+        f"MULTILINGUAL={str(feature_flags.multilingual_enabled).lower()} "
+        f"REPORTING={str(feature_flags.reporting_enabled).lower()} "
+        f"WHATSAPP={str(feature_flags.whatsapp_enabled).lower()} "
+        f"VOICE_TEST_UI={str(feature_flags.voice_test_ui_enabled).lower()}"
+    )
+
     # --- Per-state Groq manager ---
     if settings.ENABLE_STATE_ISOLATION:
         print("Initializing per-state Groq manager...")
@@ -255,7 +274,7 @@ async def lifespan(app: FastAPI):
     else:
         print("   Telegram alerts disabled (TELEGRAM_ENABLED=False or no token)")
 
-    # --- Morning briefing scheduler ---
+    # --- Morning briefing scheduler + clinical reports ---
     if settings.BRIEFING_ENABLED:
         print("Initializing morning briefing scheduler...")
         try:
@@ -264,8 +283,55 @@ async def lifespan(app: FastAPI):
             print(f"   Briefing scheduler running: {scheduler.is_running}")
         except Exception as e:
             print(f"   Briefing scheduler failed: {e}")
+
+        # Ensure idempotency table for clinical reports exists in platform PostgreSQL
+        try:
+            from app.services.clinical_reporting import ensure_log_table
+            await ensure_log_table()
+            print("   Clinical report log table ensured")
+        except Exception as e:
+            print(f"   Clinical report log table setup failed (non-fatal): {e}")
     else:
         print("   Morning briefings disabled (BRIEFING_ENABLED=False)")
+
+    # --- Schema Sage periodic drift check (24h asyncio loop) -------------------
+    if settings.PLATFORM_DB_URL:
+        try:
+            from app.core.platform_db import get_platform_db as _get_pdb
+            from app.core.config import settings as _settings
+            sage_drift_interval = getattr(_settings, "SAGE_DRIFT_CHECK_INTERVAL", 86400)
+
+            async def _sage_drift_loop():
+                import asyncio as _aio
+                while True:
+                    await _aio.sleep(sage_drift_interval)
+                    try:
+                        from app.services.schema_sage_tasks import run_drift_checks
+                        await run_drift_checks(_get_pdb())
+                    except Exception as _e:
+                        print(f"   Schema Sage drift check error (non-fatal): {_e}")
+
+            asyncio.create_task(_sage_drift_loop())
+            print(f"   Schema Sage drift check loop started ({sage_drift_interval}s interval)")
+        except Exception as e:
+            print(f"   Schema Sage drift scheduler failed to start: {e}")
+
+    # --- Startup recovery: re-queue pending schema crawls ----------------------
+    if settings.SCHEMA_CRAWL_STARTUP_RECOVER and settings.PLATFORM_DB_URL:
+        try:
+            from app.services.connection_sync import startup_recovery
+            from app.core.platform_db import get_platform_db
+            asyncio.create_task(startup_recovery(get_platform_db()))
+            print("   Schema crawl startup recovery task queued")
+        except Exception as e:
+            print(f"   Schema crawl recovery failed to queue (non-fatal): {e}")
+
+    if not settings.INTERNAL_BRIDGE_SECRET:
+        print(
+            "   WARNING: INTERNAL_BRIDGE_SECRET is not set — "
+            "POST /internal/connections/sync will return 503. "
+            "Set this to the same value as chatbot_platform INTERNAL_BRIDGE_SECRET."
+        )
 
     yield
 
@@ -315,6 +381,79 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# ---------------------------------------------------------------------------
+# Chatbot Platform Proxy Middleware
+# ---------------------------------------------------------------------------
+# The Cloudflare tunnel routes api.hiva.chat → port 8001 (this service).
+# Paths that belong to the chatbot platform (port 8400) are forwarded here.
+# Paths owned by this service (agency connections, insights, admin chat, v2)
+# are passed through normally.
+_PLATFORM_PREFIXES = (
+    "/api/v1/chatbots",
+    "/api/v1/chat",
+    "/api/v1/widget",
+    "/api/v1/organizations",
+    "/api/v1/analytics",
+    "/api/v1/agency/auth",
+    "/api/v1/agency/chatbots",
+    "/api/v1/agency/documents",
+    "/api/v1/agent",
+    "/api/v1/health",
+)
+_PLATFORM_URL = "http://127.0.0.1:8400"
+_proxy_client = httpx.AsyncClient(base_url=_PLATFORM_URL, timeout=90.0)
+
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+
+
+class PlatformProxyMiddleware(BaseHTTPMiddleware):
+    """Forward chatbot-platform paths to port 8400."""
+
+    async def dispatch(self, request: StarletteRequest, call_next):
+        path = request.url.path
+        if any(path == p or path.startswith(p + "/") or path.startswith(p + "?")
+               for p in _PLATFORM_PREFIXES):
+            qs = f"?{request.url.query}" if request.url.query else ""
+            target = f"{path}{qs}"
+            body = await request.body()
+            # Strip hop-by-hop headers that must not be forwarded
+            fwd_headers = {
+                k: v for k, v in request.headers.items()
+                if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")
+            }
+            try:
+                resp = await _proxy_client.request(
+                    method=request.method,
+                    url=target,
+                    headers=fwd_headers,
+                    content=body,
+                )
+                # Strip hop-by-hop response headers
+                resp_headers = {
+                    k: v for k, v in resp.headers.items()
+                    if k.lower() not in ("transfer-encoding", "connection", "keep-alive")
+                }
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    headers=resp_headers,
+                    media_type=resp.headers.get("content-type"),
+                )
+            except Exception as exc:
+                logger.error("Platform proxy error: %s", exc)
+                return Response(
+                    content=b'{"detail":"Platform service unavailable"}',
+                    status_code=503,
+                    media_type="application/json",
+                )
+        return await call_next(request)
+
+
+# Add proxy middleware BEFORE CORS so CORS headers are applied to proxied responses too
+app.add_middleware(PlatformProxyMiddleware)
+
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
@@ -332,20 +471,15 @@ if settings.ENABLE_STATE_ISOLATION:
 # Include routers
 app.include_router(admin.router, prefix="/api/v1", tags=["admin"])
 
-# Agency org-DB endpoints  (Phase 0 + 1 + 2 + 3)
+# Agency org-DB endpoints  (Phase 0–4)
+# Auth is RS256 JWT issued by Port 8400 — no token-exchange endpoint.
 from app.api.v1.agency.connections import router as connections_router
 from app.api.v1.agency.insights import router as insights_router
 from app.api.v1.agency.chat import router as agency_chat_router
-from app.api.v1.agency.auth_token_exchange import router as token_exchange_router
 app.include_router(
     connections_router,
     prefix="/api/v1/agency/connections",
     tags=["agency-connections"],
-)
-app.include_router(
-    token_exchange_router,
-    prefix="/api/v1/agency/auth",
-    tags=["agency-auth"],
 )
 app.include_router(
     insights_router,
@@ -358,10 +492,26 @@ app.include_router(
     tags=["agency-chat"],
 )
 
+# Internal service-to-service router — NOT under /api/v1/, NOT nginx-exposed
+from app.api.internal.connections import router as internal_connections_router
+app.include_router(internal_connections_router)
+
+# Schema Sage internal endpoints
+from app.api.internal.schema_sage import router as internal_sage_router
+app.include_router(internal_sage_router)
+
+# Schema Sage admin + wizard endpoints
+from app.api.v1.schema_sage import router as schema_sage_router
+app.include_router(schema_sage_router)
+
 # Include v2 state-isolated routes
 if settings.ENABLE_STATE_ISOLATION:
     from app.api.v2.routes import router as v2_router
     app.include_router(v2_router, prefix="/api/v2", tags=["admin-v2"])
+
+# Clinical intelligence reports (REPORTING_ENABLED flag gates the endpoint)
+from app.api.v1.reports import router as reports_router
+app.include_router(reports_router, prefix="/api/v1/reports", tags=["clinical-reports"])
 
 # Include enhanced health checks and metrics
 from app.api.health import router as health_router

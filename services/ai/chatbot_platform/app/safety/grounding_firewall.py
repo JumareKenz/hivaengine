@@ -27,7 +27,7 @@ def _extract_terms(text: str) -> Set[str]:
 def check_grounding(
     answer: str,
     chunk_texts: List[str],
-    min_grounding_score: float = 0.05,
+    min_grounding_score: float = 0.15,
     min_supporting_chunks: int = 1,
 ) -> Tuple[bool, float, str]:
     """

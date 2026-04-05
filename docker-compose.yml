@@ -251,7 +251,15 @@ services:
       # Legacy Migration (backward compat)
       ADMIN_API_KEY: ${ADMIN_API_KEY}
       MIGRATION_PHASE: grace
-      
+
+      # Feature flags (all default false; set true to enable)
+      REPORTING_ENABLED: ${REPORTING_ENABLED:-false}
+      VOICE_ENABLED: ${VOICE_ENABLED:-false}
+      TRIAGE_AGENT_ENABLED: ${TRIAGE_AGENT_ENABLED:-false}
+      MULTILINGUAL_ENABLED: ${MULTILINGUAL_ENABLED:-false}
+      WHATSAPP_ENABLED: ${WHATSAPP_ENABLED:-false}
+      VOICE_TEST_UI_ENABLED: ${VOICE_TEST_UI_ENABLED:-false}
+
       # Logging
       LOG_LEVEL: INFO
       LOG_FORMAT: json
@@ -398,6 +406,76 @@ services:
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app
 
   # ============================================
+  # VOICE SERVICE (Port 8500)
+  # ============================================
+
+  voice_service:
+    build:
+      context: ./services/ai/voice_service
+      dockerfile: Dockerfile
+    container_name: hiva_voice_service
+    environment:
+      # Service Configuration
+      SERVICE_NAME: voice-service
+      HOST: 0.0.0.0
+      PORT: 8500
+      
+      # JWT Configuration (shared auth)
+      VOICE_JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
+      VOICE_JWT_ISSUER: hiva-auth
+      
+      # Redis (dedicated DB 5 for voice)
+      VOICE_REDIS_URL: redis://redis:6379/5
+      
+      # NLP Bridge - hiva-medichat via admin_chat proxy
+      VOICE_NLP_SERVICE_URL: http://admin_chat:8001
+      
+      # Model paths (inside container — legacy whisper.cpp/piper; not used in cloud-STT mode)
+      VOICE_WHISPER_MODEL_PATH: /app/models/ggml-medium-q5_0.bin
+      VOICE_PIPER_MODEL_PATH: /app/models/en_US-lessac-medium.onnx
+      VOICE_PIPER_CONFIG_PATH: /app/models/en_US-lessac-medium.onnx.json
+
+      # Cloud STT — Groq Whisper API (primary, fast)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      VOICE_GROQ_API_KEY: ${VOICE_GROQ_API_KEY:-}
+
+      # Cloud STT — OpenAI Whisper API (secondary fallback)
+      VOICE_OPENAI_API_KEY: ${VOICE_OPENAI_API_KEY:-}
+
+      # Nigerian TTS — YarnGPT (Intron Technology)
+      VOICE_YARNGPT_API_KEY: ${VOICE_YARNGPT_API_KEY:-}
+      VOICE_YARNGPT_BASE_URL: ${VOICE_YARNGPT_BASE_URL:-https://api.yarngpt.co}
+
+      # Feature flags
+      VOICE_ENABLED: ${VOICE_ENABLED:-false}
+      VOICE_TEST_UI_ENABLED: ${VOICE_TEST_UI_ENABLED:-false}
+
+      # Logging
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    volumes:
+      - ./services/ai/voice_service/models:/app/models:ro
+      - ./keys:/run/secrets:ro
+    ports:
+      - "8500:8500"
+    depends_on:
+      redis:
+        condition: service_healthy
+      admin_chat:
+        condition: service_healthy
+      chatbot_platform:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8500/voice/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
+  # ============================================
   # GATEWAY & FRONTEND
   # ============================================
 
@@ -420,6 +498,8 @@ services:
       admin_chat:
         condition: service_healthy
       chatbot_platform:
+        condition: service_healthy
+      voice_service:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost/health"]

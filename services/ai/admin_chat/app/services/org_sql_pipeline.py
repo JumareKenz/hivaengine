@@ -394,14 +394,46 @@ class OrgSQLGenerationPipeline:
         except Exception as exc:
             logger.warning("Schema fetch failed for conn %s: %s", connection_id, exc)
 
-        # ── Step 4: Build system prompt with filtered schema ───────────────────
+        # ── Step 3b: Schema Sage context retrieval ────────────────────────────
+        import asyncio as _asyncio
+        sage_context: Optional[Dict[str, Any]] = None
+        sage_available = False
+        try:
+            from app.services.schema_sage import get_sage_context, build_sage_prompt
+            sage_context = await _asyncio.wait_for(
+                get_sage_context(
+                    connection_id=connection_id,
+                    org_id=org_id,
+                    query=query,
+                    platform_pool=self._platform_pool,
+                    raw_schema=schema,
+                ),
+                timeout=2.0,
+            )
+            sage_available = not sage_context.get("fallback_mode", True)
+        except Exception as _sage_exc:
+            logger.info(
+                "Schema Sage context unavailable (%s) — using raw schema",
+                type(_sage_exc).__name__,
+            )
+
+        # ── Step 4: Build system prompt ────────────────────────────────────────
         if schema:
             from app.core.config import settings as _settings
             max_tables = getattr(_settings, "INTENT_SCHEMA_MAX_TABLES", 12)
             ddl = _compact_ddl_filtered(schema, intent, max_tables)
         else:
             ddl = "(Schema not available)"
-        system_prompt = _build_system_prompt(ddl)
+
+        if sage_available and sage_context:
+            try:
+                sage_prompt = build_sage_prompt(sage_context, ddl, intent)
+                system_prompt = sage_prompt if sage_prompt else _build_system_prompt(ddl)
+            except Exception:
+                system_prompt = _build_system_prompt(ddl)
+                sage_available = False
+        else:
+            system_prompt = _build_system_prompt(ddl)
 
         # ── Steps 5-8: LLM → sanitize → execute (with retry) ─────────────────
         sql_query: Optional[str] = None
@@ -471,6 +503,31 @@ class OrgSQLGenerationPipeline:
                     "SQL execution error (attempt %d/%d): %s", attempt + 1, MAX_RETRIES, exc
                 )
 
+        # ── Step 8b: Schema Sage rewrite (if all retries failed + Sage active) ──
+        if error and sage_available and sage_context:
+            try:
+                from app.services.schema_sage import rewrite_sql as _sage_rewrite
+                rw = await _asyncio.wait_for(
+                    _sage_rewrite(
+                        failed_sql=sql_query or "",
+                        error_message=error,
+                        original_query=query,
+                        connection_id=connection_id,
+                        org_id=org_id,
+                        mapping_ids_used=sage_context.get("used_mapping_ids", []),
+                        platform_pool=self._platform_pool,
+                    ),
+                    timeout=5.0,
+                )
+                if rw.get("success") and rw.get("rewritten_sql"):
+                    rw_data, rw_err = await self._execute_sql(rw["rewritten_sql"], conn_row, org_id)
+                    if not rw_err:
+                        data, error, sql_query = rw_data, None, rw["rewritten_sql"]
+                        explanation = rw.get("explanation", explanation)
+                        logger.info("Schema Sage rewrite succeeded for conn=%s", connection_id)
+            except Exception as _rw_exc:
+                logger.info("Schema Sage rewrite unavailable: %s", type(_rw_exc).__name__)
+
         t_exec_ms = int((time.monotonic() - t_start) * 1000)
 
         # ── Step 9: Optional narrative ─────────────────────────────────────────
@@ -507,6 +564,24 @@ class OrgSQLGenerationPipeline:
             )
         except Exception as exc:
             logger.warning("Audit log failed: %s", exc)
+
+        # ── Step 11b: Schema Sage feedback (non-blocking) ────────────────────
+        if sage_available and sage_context:
+            try:
+                from app.services.schema_sage import record_feedback as _sage_feedback
+                from app.services.schema_sage.refiner import classify_failure_type
+                _asyncio.create_task(_sage_feedback(
+                    connection_id=connection_id,
+                    org_id=org_id,
+                    was_successful=data is not None,
+                    query_id=query_id,
+                    mapping_ids=sage_context.get("used_mapping_ids", []),
+                    failure_type=classify_failure_type(error) if error else None,
+                    failure_detail=error,
+                    platform_pool=self._platform_pool,
+                ))
+            except Exception:
+                pass
 
         return OrgSQLPipelineResult(
             success=data is not None,

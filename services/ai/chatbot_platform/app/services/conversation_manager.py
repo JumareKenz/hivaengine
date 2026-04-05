@@ -5,7 +5,7 @@ Creates/retrieves conversations and persists messages.
 
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -82,3 +82,22 @@ async def save_message(
 
     await db.flush()
     return msg
+
+
+async def get_recent_messages(
+    db: AsyncSession,
+    conversation_id: uuid.UUID,
+    limit: int = 6,
+) -> List[dict]:
+    """
+    Return the last `limit` messages from a conversation in chronological order.
+    Used to inject conversation history into the RAG pipeline for context continuity.
+    """
+    result = await db.execute(
+        select(Message)
+        .where(Message.conversation_id == conversation_id)
+        .order_by(Message.created_at.desc())
+        .limit(limit)
+    )
+    msgs = list(reversed(result.scalars().all()))
+    return [{"role": m.role.value, "content": m.content} for m in msgs]
