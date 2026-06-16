@@ -36,8 +36,15 @@ from typing import Any, AsyncGenerator, Dict, Optional, Tuple
 
 import aiomysql
 import asyncpg
+from urllib.parse import quote_plus as _quote_plus
 
 from .credential_crypto import CredentialCrypto, _zero_bytes
+
+# SQLite support (for fast integration tests and lightweight deployments)
+try:
+    import aiosqlite
+except ImportError:
+    aiosqlite = None  # type: ignore
 
 logger = logging.getLogger("hiva.conn_manager")
 
@@ -54,6 +61,133 @@ _STMT_TIMEOUT_MS = 30_000
 
 # Registry entry: (pool_object, db_type_string)
 _PoolEntry = Tuple[Any, str]
+
+
+class _SQLitePool:
+    """Minimal pool-like wrapper around a single aiosqlite connection."""
+
+    def __init__(self, database_name: str):
+        self.database_name = database_name
+        self._conn: Optional[Any] = None
+
+    async def _ensure_conn(self) -> Any:
+        if self._conn is None:
+            if aiosqlite is None:
+                raise RuntimeError("aiosqlite is not installed")
+            self._conn = await aiosqlite.connect(self.database_name)
+            await self._conn.execute("PRAGMA journal_mode=WAL")
+            await self._conn.execute("PRAGMA foreign_keys=ON")
+        return self._conn
+
+    def acquire(self) -> Any:
+        # Return an async context manager; caller must await __aenter__
+        return _SQLiteAcquireCtx(self)
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    def close_nowait(self) -> None:
+        # Best-effort synchronous close for eviction paths
+        if self._conn is not None:
+            try:
+                asyncio.create_task(self._conn.close())
+            except Exception:
+                pass
+            self._conn = None
+
+
+class _SQLiteAcquireCtx:
+    """Async-context-manager that lazily connects on first enter."""
+
+    def __init__(self, pool: _SQLitePool):
+        self._pool = pool
+
+    async def __aenter__(self) -> Any:
+        return await self._pool._ensure_conn()
+
+    async def __aexit__(self, *args: Any) -> None:
+        pass  # Connection stays open for reuse
+
+
+class _SQLiteConnCtx:
+    """Async-context-manager wrapper that yields the same connection."""
+
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    async def __aenter__(self) -> Any:
+        return self._conn
+
+    async def __aexit__(self, *args: Any) -> None:
+        pass  # Connection stays open for reuse
+
+
+class _MongoPool:
+    """Minimal pool-like wrapper around a Motor AsyncIOMotorClient."""
+
+    def __init__(self, uri: str, db_name: str):
+        self._uri = uri
+        self._db_name = db_name
+        self._client: Optional[Any] = None
+
+    async def _ensure_client(self) -> Any:
+        if self._client is None:
+            try:
+                from motor.motor_asyncio import AsyncIOMotorClient
+            except ImportError:
+                raise RuntimeError(
+                    "motor is required for MongoDB connections. "
+                    "Install it: pip install motor"
+                )
+            self._client = AsyncIOMotorClient(
+                self._uri,
+                serverSelectionTimeoutMS=10_000,
+                connectTimeoutMS=10_000,
+                socketTimeoutMS=_STMT_TIMEOUT_MS,
+            )
+        return self._client
+
+    def acquire(self) -> Any:
+        return _MongoAcquireCtx(self)
+
+    async def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
+
+    def close_nowait(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
+
+class _MongoAcquireCtx:
+    """Async context-manager that yields an AsyncIOMotorDatabase on enter."""
+
+    def __init__(self, pool: _MongoPool):
+        self._pool = pool
+
+    async def __aenter__(self) -> Any:
+        client = await self._pool._ensure_client()
+        return client[self._pool._db_name]
+
+    async def __aexit__(self, *args: Any) -> None:
+        pass  # Client stays open for reuse
+
+
+def _mongo_uri(host: str, port: int, db_name: str, username: str, password: str) -> str:
+    """Build a percent-encoded MongoDB URI."""
+    if username:
+        return (
+            f"mongodb://{_quote_plus(username)}:{_quote_plus(password)}"
+            f"@{host}:{port}/{_quote_plus(db_name)}"
+        )
+    return f"mongodb://{host}:{port}/{_quote_plus(db_name)}"
 
 
 class DynamicConnectionManager:
@@ -142,6 +276,15 @@ class DynamicConnectionManager:
                             "application_name": "hiva-org-query",
                         },
                     )
+                elif db_type == "sqlite":
+                    if aiosqlite is None:
+                        raise RuntimeError("aiosqlite is not installed")
+                    pool = _SQLitePool(database_name=database_name)
+                elif db_type == "mongodb":
+                    pool = _MongoPool(
+                        uri=_mongo_uri(host, port, database_name, username, password),
+                        db_name=database_name,
+                    )
                 else:
                     raise ValueError(f"Unsupported db_type for plaintext pool: {db_type!r}")
             except Exception as exc:
@@ -154,6 +297,22 @@ class DynamicConnectionManager:
             self._last_used[conn_id] = time.monotonic()
             self._org_conn_ids.setdefault(org_id, []).append(conn_id)
             logger.info("Plaintext pool created for synced conn_id=%s db_type=%s", conn_id, db_type)
+
+    # ── Registry lookup (no credentials needed) ──────────────────────────────
+
+    async def get_pool(self, conn_id: str) -> Optional[_PoolEntry]:
+        """
+        Return (pool, db_type) for conn_id if it is already cached in the
+        registry, else None.  Caller can fall back to get_connection() to
+        trigger lazy pool creation when None is returned.
+        Thread-safe: acquires _lock briefly to read the registry.
+        Updates last-used timestamp on a cache hit.
+        """
+        async with self._lock:
+            entry = self._registry.get(conn_id)
+            if entry is not None:
+                self._last_used[conn_id] = time.monotonic()
+            return entry
 
     # ── Synced connection pool (fetches creds from Port 8400 on demand) ──────
 
@@ -235,6 +394,15 @@ class DynamicConnectionManager:
                         "application_name": "hiva-org-query",
                     },
                 )
+            elif db_type == "sqlite":
+                if aiosqlite is None:
+                    raise RuntimeError("aiosqlite is not installed")
+                pool = _SQLitePool(database_name=db)
+            elif db_type == "mongodb":
+                pool = _MongoPool(
+                    uri=_mongo_uri(host, int(port), db, user, pwd),
+                    db_name=db,
+                )
             else:
                 raise ValueError(f"Unsupported db_type for synced pool: {db_type!r}")
         except Exception as exc:
@@ -312,6 +480,17 @@ class DynamicConnectionManager:
                         "default_transaction_read_only": "on",
                         "application_name": "hiva-org-query",
                     },
+                )
+            elif db_type == "sqlite":
+                if aiosqlite is None:
+                    raise RuntimeError(
+                        "aiosqlite is required for SQLite connections; install it: pip install aiosqlite"
+                    )
+                pool = _SQLitePool(database_name=db)
+            elif db_type == "mongodb":
+                pool = _MongoPool(
+                    uri=_mongo_uri(host, port, db, user, pwd),
+                    db_name=db,
                 )
             elif db_type in ("qdrant", "pgvector"):
                 # Vector DB connections are handled via get_vector_client(), not pool
@@ -457,6 +636,52 @@ class DynamicConnectionManager:
                 finally:
                     await conn.close()
 
+            elif db_type == "sqlite":
+                if aiosqlite is None:
+                    result["message"] = "aiosqlite is not installed"
+                    return result
+                conn = await aiosqlite.connect(database_name)
+                try:
+                    await conn.execute("SELECT 1")
+                    result["server_version"] = "SQLite 3"
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                    )
+                    row = await cursor.fetchone()
+                    result["tables_count"] = row[0] if row else 0
+                    await cursor.close()
+                finally:
+                    await conn.close()
+
+            elif db_type == "mongodb":
+                try:
+                    from motor.motor_asyncio import AsyncIOMotorClient
+                except ImportError:
+                    result["message"] = "motor is not installed (pip install motor)"
+                    return result
+                uri = _mongo_uri(host, port, database_name, username, password)
+                client = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=10_000)
+                try:
+                    await asyncio.wait_for(
+                        client.admin.command("ping"),
+                        timeout=15,
+                    )
+                    server_info = await asyncio.wait_for(
+                        client.server_info(),
+                        timeout=15,
+                    )
+                    result["server_version"] = (
+                        f"MongoDB {server_info.get('version', 'unknown')}"
+                    )
+                    db_obj = client[database_name]
+                    collection_names = await asyncio.wait_for(
+                        db_obj.list_collection_names(),
+                        timeout=15,
+                    )
+                    result["tables_count"] = len(collection_names)
+                finally:
+                    client.close()
+
             else:
                 result["message"] = f"Unsupported db_type: {db_type!r}"
                 return result
@@ -486,7 +711,37 @@ class DynamicConnectionManager:
     ) -> Dict[str, Any]:
         """
         Decrypt a stored connection row and run a test.  Zeros DEK after use.
+        For synced connections (encryption_key_id=='synced'), credentials are
+        fetched from Port 8400 instead of decrypted locally.
         """
+        if conn_row.get("encryption_key_id") == "synced":
+            # Fetch plaintext credentials from Port 8400
+            import httpx as _httpx
+            from app.core.config import settings as _settings
+            conn_id = str(conn_row.get("id", ""))
+            url = f"{_settings.PLATFORM_8400_INTERNAL_URL}/internal/connections/{conn_id}/credentials"
+            headers = {}
+            if _settings.INTERNAL_BRIDGE_SECRET:
+                headers["X-Internal-Secret"] = _settings.INTERNAL_BRIDGE_SECRET
+            async with _httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                return {
+                    "success": False,
+                    "message": f"Port 8400 credential endpoint returned {resp.status_code}",
+                    "latency_ms": 0,
+                }
+            creds = resp.json()
+            return await self.test_connection(
+                host=creds["host"],
+                port=int(creds["port"]),
+                db_type=conn_row["db_type"],
+                database_name=creds["database_name"],
+                username=creds["username"],
+                password=creds["password"],
+                ssl_mode=conn_row.get("ssl_mode", "require"),
+            )
+
         dek = self._crypto.unwrap_dek(conn_row["encryption_key_id"], org_id)
         try:
             plain = self._crypto.decrypt_connection(

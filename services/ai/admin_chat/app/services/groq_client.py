@@ -1,6 +1,6 @@
 """
-Groq-first LLM client for v2 state-isolated queries.
-Separate from the existing RunPod-first llm_client.py.
+Groq LLM client for v2 state-isolated queries.
+Same interface, Groq backend.
 Supports system prompts for state-aware SQL generation.
 Includes circuit breaker for resilience.
 """
@@ -10,20 +10,19 @@ from typing import Optional, List, Dict, Any
 from app.core.config import settings
 from app.core.circuit_breaker import CircuitBreaker, CircuitBreakerOpen
 
-logger = logging.getLogger("hiva.groq")
+logger = logging.getLogger("hiva.llm")
 
 
-class GroqClient:
-    """Groq API client with model fallback chain and circuit breaker"""
+class OpenRouterClient:
+    """Groq LLM client with model fallback chain and circuit breaker."""
 
     MODELS = [
-        "openai/gpt-oss-20b",
         "openai/gpt-oss-120b",
     ]
 
     def __init__(self):
-        self.api_key = settings.GROQ_API_KEY
-        self.base_url = settings.GROQ_BASE_URL
+        self.api_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
+        self.base_url = settings.OPENROUTER_BASE_URL
         self.timeout = settings.LLM_TIMEOUT
         self._current_model_idx = 0
         self.circuit = CircuitBreaker(
@@ -47,9 +46,9 @@ class GroqClient:
         temperature: float = 0.1,
         max_tokens: int = 2000,
     ) -> str:
-        """Generate a completion using Groq API with circuit breaker protection"""
+        """Generate a completion using Groq API with circuit breaker protection."""
         if not self.api_key:
-            raise RuntimeError("GROQ_API_KEY not configured")
+            raise RuntimeError("OPENROUTER_API_KEY not configured")
 
         messages: List[Dict[str, str]] = []
         if system_prompt:
@@ -69,7 +68,7 @@ class GroqClient:
         temperature: float,
         max_tokens: int,
     ) -> str:
-        """Try models in order with fallback"""
+        """Try models in order with fallback."""
         last_error = None
         for attempt in range(len(self.MODELS)):
             model = self.MODELS[(self._current_model_idx + attempt) % len(self.MODELS)]
@@ -77,7 +76,6 @@ class GroqClient:
                 result = await self._call_api(messages, model, temperature, max_tokens)
                 self._current_model_idx = (self._current_model_idx + attempt) % len(self.MODELS)
 
-                # Record success metric
                 try:
                     from app.core.metrics import metrics
                     metrics.groq_calls.labels(model=model, status="success").inc()
@@ -106,7 +104,7 @@ class GroqClient:
         temperature: float,
         max_tokens: int,
     ) -> str:
-        """Make a single API call to Groq"""
+        """Make a single API call to Groq."""
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -135,5 +133,8 @@ class GroqClient:
                 return data["choices"][0]["message"]["content"]
 
 
+# Backward-compatible alias
+GroqClient = OpenRouterClient
+
 # Global instance
-groq_client = GroqClient()
+groq_client = OpenRouterClient()

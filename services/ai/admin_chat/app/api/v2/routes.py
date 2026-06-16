@@ -3,10 +3,11 @@ V2 State-Isolated API Routes.
 New endpoints that coexist with v1 routes.
 Integrated with metrics, tracing, security audit, and degradation.
 """
+import re
 import time
 import uuid
 import logging
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.dependencies import authenticate, validate_state_code
@@ -23,6 +24,27 @@ from app.core.degradation import degradation_strategy
 from app.core.circuit_breaker import CircuitBreakerOpen
 from app.models.query_models import StateQueryRequest, StateQueryResponse
 from app.services.result_sanitizer import result_sanitizer
+
+# ── Universal engine (replaces v1 OrgSQLGenerationPipeline) ──────────────────
+from app.core.universal_nl2sql import get_universal_engine
+from app.core.platform_db import get_platform_db, is_platform_db_available
+from app.core.connection_manager import get_connection_manager
+from app.core.credential_crypto import get_crypto, _zero_bytes
+from app.repositories.org_api_key_repo import OrgApiKeyRepository, hash_key, generate_key
+from app.repositories.org_connection_repo import OrgConnectionRepository
+
+# ── Platform API models ──────────────────────────────────────────────────────
+from app.models.universal_models import (
+    UniversalQueryRequest,
+    UniversalQueryResponse,
+    RegisterOrgRequest,
+    RegisterOrgResponse,
+    OrgOut,
+    PlatformConnectionOut,
+    AddConnectionRequest,
+    AddConnectionResponse,
+)
+from app.core.config import settings
 
 logger = logging.getLogger("hiva.v2.routes")
 
@@ -93,7 +115,26 @@ async def state_query(
     """
     start_time = time.time()
     query_id = getattr(http_request.state, "query_id", str(uuid.uuid4()))
-    code = validate_state_code(state_code)
+    code = state_code.lower().strip()
+
+    # ── Org-code branch: not a Nigerian state (e.g. "claimify") ─────────────────
+    if not state_config_manager.validate_state_code(code):
+        org_id = auth.get("org_id")
+        if not org_id:
+            valid_codes = ", ".join(state_config_manager.list_codes())
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unknown state code '{state_code}'. Valid codes: {valid_codes}",
+            )
+        return await _handle_org_query(
+            org_code=code,
+            org_name=auth.get("org_name") or code,
+            org_id=org_id,
+            request=request,
+            query_id=query_id,
+            start_time=start_time,
+        )
+
     state = state_config_manager.get_state(code)
 
     # Handle conversational inputs (hello, bye, thanks, help) before SQL pipeline
@@ -312,6 +353,59 @@ async def state_query(
     return response
 
 
+async def _handle_org_query(
+    org_code: str,
+    org_name: str,
+    org_id: str,
+    request: StateQueryRequest,
+    query_id: str,
+    start_time: float,
+) -> StateQueryResponse:
+    """
+    Route a /states/{code}/query call to the Universal NL2SQL engine when the code
+    is not a recognised Nigerian state (e.g. 'claimify').
+    Backward-compatible: returns the same StateQueryResponse shape.
+    """
+    response = StateQueryResponse(
+        success=False,
+        state_code=org_code,
+        state_name=org_name,
+        query_id=query_id,
+    )
+
+    engine = get_universal_engine()
+    if not engine:
+        response.error = "Universal NL2SQL engine is not initialised."
+        response.execution_time_ms = round((time.time() - start_time) * 1000, 2)
+        return response
+
+    try:
+        result = await engine.run(
+            query=request.query,
+            org_id=org_id,
+            connection_id=None,  # auto-resolve primary
+            user_id=org_id,
+            narrate=True,
+            org_name=org_name,
+        )
+    except Exception as exc:
+        logger.error("Universal engine failed for org %s: %s", org_id, exc, exc_info=True)
+        response.error = f"Query execution failed: {exc}"
+        response.execution_time_ms = round((time.time() - start_time) * 1000, 2)
+        return response
+
+    response.success = result.success
+    response.sql = result.sql_query
+    response.data = result.data
+    response.row_count = result.row_count
+    response.summary = result.answer
+    response.confidence = result.confidence
+    response.error = result.error
+    response.source = result.source
+    response.execution_time_ms = round((time.time() - start_time) * 1000, 2)
+    return response
+
+
 @router.get("/endpoints")
 async def list_state_endpoints(auth: Dict[str, Any] = Depends(authenticate)):
     """List all state-specific shorthand query endpoints."""
@@ -462,3 +556,403 @@ async def cache_stats(
         return {"available": False}
     stats = await cache.get_stats()
     return {"available": True, **stats}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PLATFORM API — org-scoped, API-key auth
+# ═══════════════════════════════════════════════════════════════════════════════
+
+from fastapi import Header
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PlatformUser:
+    """Authenticated platform API caller."""
+    org_id: str
+    org_role: str  # org_admin | org_viewer
+    user_id: str
+    key_id: Optional[str] = None
+
+
+# ── Auth dependencies ─────────────────────────────────────────────────────────
+
+async def require_platform_api_key(
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+) -> PlatformUser:
+    """
+    Validate an org API key against the org_api_keys table.
+    Returns a PlatformUser on success; raises 401/403 on failure.
+    """
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="Missing X-API-Key header")
+
+    if not is_platform_db_available():
+        raise HTTPException(status_code=503, detail="Platform database unavailable")
+
+    pool = get_platform_db()
+    repo = OrgApiKeyRepository(pool)
+    row = await repo.get_by_hash(hash_key(x_api_key))
+    if not row:
+        raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+
+    # Fire-and-forget last_used_at update
+    import asyncio as _asyncio
+    _asyncio.create_task(repo.touch_last_used(row["id"]))
+
+    return PlatformUser(
+        org_id=row["org_id"],
+        org_role=row["org_role"],
+        user_id=row.get("created_by") or row["id"],
+        key_id=row["id"],
+    )
+
+
+async def require_platform_master_key(
+    x_master_key: Optional[str] = Header(None, alias="X-Master-Key"),
+) -> None:
+    """
+    Verify the PLATFORM_MASTER_KEY header.
+    Used ONLY for org registration — never for query endpoints.
+    """
+    master = settings.PLATFORM_MASTER_KEY
+    if not master:
+        raise HTTPException(status_code=503, detail="Platform master key not configured")
+    if not x_master_key:
+        raise HTTPException(status_code=401, detail="Missing X-Master-Key header")
+    if hash_key(x_master_key) != hash_key(master):
+        raise HTTPException(status_code=403, detail="Invalid master key")
+
+
+# ── Query endpoint ────────────────────────────────────────────────────────────
+
+@router.post("/platform/query", response_model=UniversalQueryResponse)
+async def platform_query(
+    request: UniversalQueryRequest,
+    user: PlatformUser = Depends(require_platform_api_key),
+):
+    """
+    Execute a natural-language query against an org-owned database.
+
+    Auth: X-API-Key header (org-specific API key from org_api_keys table).
+    The primary connection is auto-resolved if connection_id is omitted.
+    """
+    engine = get_universal_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Universal NL2SQL engine not initialised")
+
+    result = await engine.run(
+        query=request.query,
+        org_id=user.org_id,
+        connection_id=request.connection_id,
+        user_id=user.user_id,
+        session_id=request.session_id,
+        max_rows=request.max_rows,
+        narrate=request.narrate,
+    )
+
+    col_names: Optional[List[str]] = None
+    if result.data:
+        col_names = list(result.data[0].keys()) if result.data else None
+
+    return UniversalQueryResponse(
+        success=result.success,
+        query_id=result.query_id,
+        sql_query=result.sql_query,
+        data=result.data,
+        data_column_names=col_names,
+        row_count=result.row_count,
+        answer=result.answer,
+        explanation=result.explanation,
+        confidence=result.confidence,
+        execution_ms=result.execution_ms,
+        error=result.error,
+        source=result.source,
+        intent=result.intent,
+    )
+
+
+# ── Org management endpoints ────────────────────────────────────────────────────
+
+@router.post("/platform/orgs", response_model=RegisterOrgResponse)
+async def platform_register_org(
+    body: RegisterOrgRequest,
+    _=Depends(require_platform_master_key),
+):
+    """
+    Register a new organisation on the platform.
+
+    Auth: X-Master-Key header (PLATFORM_MASTER_KEY).
+    Returns a one-time org API key that must be stored securely by the caller.
+    """
+    if not is_platform_db_available():
+        raise HTTPException(status_code=503, detail="Platform database unavailable")
+
+    pool = get_platform_db()
+    org_id = str(uuid.uuid4())
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    # Generate a URL-safe slug from org name
+    slug = re.sub(r"[^a-z0-9]+", "-", body.org_name.lower()).strip("-")[:64]
+
+    async with pool.acquire() as db:
+        await db.execute(
+            """
+            INSERT INTO orgs (id, slug, name, tier, db_conn_limit)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (slug) DO NOTHING
+            """,
+            org_id, slug, body.org_name, body.tier, 3,
+        )
+
+    # Generate a one-time API key for the new org
+    raw_key, key_hash, key_prefix = generate_key()
+    key_repo = OrgApiKeyRepository(pool)
+    await key_repo.create(
+        org_id=org_id,
+        name="default",
+        key_hash=key_hash,
+        key_prefix=key_prefix,
+        org_role="org_admin",
+    )
+
+    return RegisterOrgResponse(
+        org_id=org_id,
+        org_name=body.org_name,
+        tier=body.tier,
+        api_key_raw=raw_key,
+        api_key_prefix=key_prefix,
+        created_at=now.isoformat(),
+    )
+
+
+@router.get("/platform/orgs/{org_id}", response_model=OrgOut)
+async def platform_get_org(
+    org_id: str,
+    user: PlatformUser = Depends(require_platform_api_key),
+):
+    """
+    Get organisation metadata.
+
+    Auth: X-API-Key header. Callers may only query their own org.
+    """
+    if user.org_id != org_id:
+        raise HTTPException(status_code=403, detail="You may only query your own organisation")
+
+    if not is_platform_db_available():
+        raise HTTPException(status_code=503, detail="Platform database unavailable")
+
+    pool = get_platform_db()
+    async with pool.acquire() as db:
+        row = await db.fetchrow("SELECT * FROM orgs WHERE id = $1", org_id)
+
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Organisation {org_id} not found")
+
+    return OrgOut(
+        org_id=row["id"],
+        org_name=row["name"],
+        tier=row["tier"],
+        db_conn_limit=row.get("db_conn_limit", 3),
+        created_at=row["created_at"].isoformat() if row.get("created_at") else None,
+    )
+
+
+# ── Connection endpoints ──────────────────────────────────────────────────────
+
+@router.get("/platform/connections", response_model=List[PlatformConnectionOut])
+async def platform_list_connections(
+    user: PlatformUser = Depends(require_platform_api_key),
+):
+    """
+    List database connections for the authenticated org.
+
+    Auth: X-API-Key header.
+    """
+    if not is_platform_db_available():
+        raise HTTPException(status_code=503, detail="Platform database unavailable")
+
+    pool = get_platform_db()
+    repo = OrgConnectionRepository(pool)
+    rows = await repo.list_by_org(user.org_id)
+
+    return [
+        PlatformConnectionOut(
+            connection_id=r["id"],
+            display_name=r["display_name"],
+            db_type=r["db_type"],
+            status=r["status"],
+            is_primary=r["is_primary"],
+            last_tested_at=r["last_tested_at"].isoformat() if r.get("last_tested_at") else None,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/platform/connections", response_model=AddConnectionResponse, status_code=201)
+async def platform_add_connection(
+    body: AddConnectionRequest,
+    user: PlatformUser = Depends(require_platform_api_key),
+):
+    """
+    Register a new database connection for the authenticated org.
+
+    Auth: X-API-Key (org_admin role required).
+    Credentials are envelope-encrypted at rest. The connection is auto-tested
+    after creation; schema discovery runs as a background task.
+
+    If ``extra_options.dhis2_api_url`` is set, a DHIS2 metadata seeder will
+    enrich Schema Sage with UID→displayName mappings after schema discovery.
+    """
+    if user.org_role != "org_admin":
+        raise HTTPException(status_code=403, detail="org_admin role required")
+
+    if not is_platform_db_available():
+        raise HTTPException(status_code=503, detail="Platform database unavailable")
+
+    pool = get_platform_db()
+    repo = OrgConnectionRepository(pool)
+    crypto = get_crypto()
+    manager = get_connection_manager()
+
+    # Enforce per-org connection limit
+    existing = await repo.list_by_org(user.org_id)
+    active_count = sum(1 for r in existing if r.get("status") in ("active", "testing"))
+    if active_count >= settings.MAX_POOLS_PER_ORG:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Connection limit ({settings.MAX_POOLS_PER_ORG}) reached. Delete an existing connection first.",
+        )
+
+    # Encrypt credentials
+    dek = crypto.generate_dek()
+    try:
+        encrypted = crypto.encrypt_connection(
+            {
+                "host": body.host,
+                "database_name": body.database_name,
+                "username": body.username,
+                "password": body.password,
+            },
+            dek,
+        )
+        key_id = crypto.wrap_dek(dek, user.org_id)
+    finally:
+        _zero_bytes(dek)
+
+    row = await repo.create(
+        org_id=user.org_id,
+        display_name=body.display_name,
+        db_type=body.db_type,
+        host_encrypted=encrypted["host"],
+        port=body.port,
+        database_name_encrypted=encrypted["database_name"],
+        username_encrypted=encrypted["username"],
+        encrypted_password=encrypted["password"],
+        encryption_key_id=key_id,
+        ssl_mode=body.ssl_mode,
+        ssl_ca_cert_encrypted=None,
+        extra_options=body.extra_options,
+        is_primary=body.is_primary,
+        created_by=user.user_id,
+    )
+    conn_id = row["id"]
+
+    # Auto-test using plaintext credentials (no decryption needed)
+    test_result = await manager.test_connection(
+        host=body.host,
+        port=body.port,
+        db_type=body.db_type,
+        database_name=body.database_name,
+        username=body.username,
+        password=body.password,
+        ssl_mode=body.ssl_mode,
+    )
+    test_passed = test_result.get("success", False)
+    await repo.update_test_result(
+        conn_id, user.org_id,
+        success=test_passed,
+        error=test_result.get("message") if not test_passed else None,
+    )
+
+    # Background: schema discovery + Schema Sage onboarding
+    import asyncio as _asyncio
+
+    async def _bg_onboard():
+        try:
+            from app.services.schema_discovery import discover_schema
+            from app.services.schema_sage.onboard_handler import handle_onboard_event
+            from app.services.schema_sage.models import OnboardPayload, RawSchema, RawTable, RawColumn
+
+            # Build pool from plaintext so discovery doesn't need DB decryption
+            await manager.build_pool_from_plaintext(
+                conn_id=conn_id,
+                db_type=body.db_type,
+                host=body.host,
+                port=body.port,
+                database_name=body.database_name,
+                username=body.username,
+                password=body.password,
+                org_id=user.org_id,
+            )
+
+            # Get the stored row for discovery (has id, db_type, etc.)
+            stored_row = await repo.get_by_id(conn_id, user.org_id)
+            if not stored_row:
+                return
+
+            schema = await discover_schema(stored_row, user.org_id, manager)
+
+            raw_tables = [
+                RawTable(
+                    name=t["name"],
+                    estimated_rows=t.get("estimated_rows", 0),
+                    columns=[
+                        RawColumn(
+                            name=c["name"],
+                            type=c.get("type", "text"),
+                            nullable=c.get("nullable", True),
+                            is_primary_key=(c.get("key", "") == "PRI"),
+                            key=c.get("key", ""),
+                        )
+                        for c in t.get("columns", [])
+                    ],
+                )
+                for t in schema.get("tables", [])
+            ]
+            payload = OnboardPayload(
+                connection_id=conn_id,
+                org_id=user.org_id,
+                org_name=user.org_id,
+                db_type=body.db_type,
+                schema=RawSchema(tables=raw_tables),
+            )
+            await handle_onboard_event(payload, pool)
+
+            # DHIS2 metadata enrichment if requested
+            dhis2_url = (body.extra_options or {}).get("dhis2_api_url")
+            if dhis2_url:
+                from app.services.dhis2_metadata import seed_dhis2_metadata
+                await seed_dhis2_metadata(
+                    connection_id=conn_id,
+                    org_id=user.org_id,
+                    dhis2_api_url=dhis2_url,
+                    username=body.username,
+                    password=body.password,
+                    platform_pool=pool,
+                )
+        except Exception as exc:
+            logger.warning("Background onboarding failed for conn %s: %s", conn_id, exc)
+
+    _asyncio.create_task(_bg_onboard())
+
+    return AddConnectionResponse(
+        connection_id=conn_id,
+        display_name=body.display_name,
+        db_type=body.db_type,
+        status="active" if test_passed else "error",
+        test_passed=test_passed,
+        server_version=test_result.get("server_version"),
+        tables_count=test_result.get("tables_count"),
+        message=test_result.get("message"),
+    )

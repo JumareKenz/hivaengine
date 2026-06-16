@@ -1,0 +1,54 @@
+# Test JWT Token for DHIS2 API Testing
+
+**Connection ID**: 52d9332c-b656-4c64-bc9b-c730ffa7c244
+**Connection Name**: indicatorStats
+**Org ID**: 4c778994-2d6e-487f-8677-43e6eb702cdc
+
+**JWT Token** (valid for 1 hour):
+```
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXItaWQiLCJvcmdfaWQiOiI0Yzc3ODk5NC0yZDZlLTQ4N2YtODY3Ny00M2U2ZWI3MDJjZGMiLCJvcmdfcm9sZSI6Im9yZ19hZG1pbiIsImlzcyI6ImhpdmEtcG9ydGFsIiwidHlwZSI6InBvcnRhbF91c2VyIiwiZXhwIjoxNzgxMjc2OTkxfQ.6sPGeYqo5QCnCTjYZReMApHAYRJs7QA6HCbgOsJzofY
+```
+
+## Test Endpoints
+
+### 1. Sample Org Units
+```bash
+curl "https://api.hiva.chat/api/v1/portal/connection/dhis2/52d9332c-b656-4c64-bc9b-c730ffa7c244/metadata/cache/sample?type=org_units&limit=10" \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXItaWQiLCJvcmdfaWQiOiI0Yzc3ODk5NC0yZDZlLTQ4N2YtODY3Ny00M2U2ZWI3MDJjZGMiLCJvcmdfcm9sZSI6Im9yZ19hZG1pbiIsImlzcyI6ImhpdmEtcG9ydGFsIiwidHlwZSI6InBvcnRhbF91c2VyIiwiZXhwIjoxNzgxMjc2OTkxfQ.6sPGeYqo5QCnCTjYZReMApHAYRJs7QA6HCbgOsJzofY"
+```
+
+### 2. Search Indicators
+```bash
+curl "https://api.hiva.chat/api/v1/portal/connection/dhis2/52d9332c-b656-4c64-bc9b-c730ffa7c244/metadata/indicators?search=percentage+deliveries+skilled&page=1&page_size=10" \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXItaWQiLCJvcmdfaWQiOiI0Yzc3ODk5NC0yZDZlLTQ4N2YtODY3Ny00M2U2ZWI3MDJjZGMiLCJvcmdfcm9sZSI6Im9yZ19hZG1pbiIsImlzcyI6ImhpdmEtcG9ydGFsIiwidHlwZSI6InBvcnRhbF91c2VyIiwiZXhwIjoxNzgxMjc2OTkxfQ.6sPGeYqo5QCnCTjYZReMApHAYRJs7QA6HCbgOsJzofY"
+```
+
+### 3. Search Org Units
+```bash
+curl "https://api.hiva.chat/api/v1/portal/connection/dhis2/52d9332c-b656-4c64-bc9b-c730ffa7c244/metadata/org-units?search=Gombe&page=1&page_size=10" \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXItaWQiLCJvcmdfaWQiOiI0Yzc3ODk5NC0yZDZlLTQ4N2YtODY3Ny00M2U2ZWI3MDJjZGMiLCJvcmdfcm9sZSI6Im9yZ19hZG1pbiIsImlzcyI6ImhpdmEtcG9ydGFsIiwidHlwZSI6InBvcnRhbF91c2VyIiwiZXhwIjoxNzgxMjc2OTkxfQ.6sPGeYqo5QCnCTjYZReMApHAYRJs7QA6HCbgOsJzofY"
+```
+
+## How to Generate New Token
+
+If the token expires, generate a new one:
+
+```python
+import jwt
+import time
+
+payload = {
+    "sub": "test-user-id",
+    "org_id": "4c778994-2d6e-487f-8677-43e6eb702cdc",
+    "org_role": "org_admin",
+    "iss": "hiva-portal",
+    "type": "portal_user",
+    "exp": int(time.time()) + 3600  # 1 hour
+}
+
+secret = "357bc801874e4136dfaa7415073bb8b74293af4b6fdce23353775ff481f1fdac"
+token = jwt.encode(payload, secret, algorithm="HS256")
+print(token)
+```
+
+**Note**: This is a test token for development. In production, users get tokens from the authentication flow.

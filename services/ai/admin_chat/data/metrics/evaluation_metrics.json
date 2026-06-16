@@ -3800,5 +3800,320 @@
     "metadata": {
       "error": "Query contains Cartesian join (missing ON clause). All joins must have explicit join conditions."
     }
+  },
+  {
+    "timestamp": "2026-04-09T17:56:52.500252",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-09T17:56:52.533841",
+    "metric_type": "response_time",
+    "value": 28.727293014526367,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-09T17:56:54.773286",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 1,
+      "execution_time_ms": 33.98871421813965
+    }
+  },
+  {
+    "timestamp": "2026-04-09T17:57:16.749691",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-09T17:58:15.054223",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-09T17:58:15.085290",
+    "metric_type": "query_failure",
+    "value": true,
+    "metadata": {
+      "error": "Port 8400 returned 500 for conn conn-org1-dba"
+    }
+  },
+  {
+    "timestamp": "2026-04-09T17:58:28.263401",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-09T17:58:28.312159",
+    "metric_type": "query_failure",
+    "value": true,
+    "metadata": {
+      "error": "Port 8400 returned 500 for conn conn-org1-dba"
+    }
+  },
+  {
+    "timestamp": "2026-04-11T03:23:43.564914",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T03:23:43.637148",
+    "metric_type": "response_time",
+    "value": 66.50996208190918,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T03:23:44.308434",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 100,
+      "execution_time_ms": 153.9316177368164
+    }
+  },
+  {
+    "timestamp": "2026-04-11T23:19:53.923786",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:19:53.983608",
+    "metric_type": "response_time",
+    "value": 53.84206771850586,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:19:56.326335",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 1,
+      "execution_time_ms": 58.01129341125488
+    }
+  },
+  {
+    "timestamp": "2026-04-11T23:19:57.437305",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:19:57.498381",
+    "metric_type": "response_time",
+    "value": 56.697845458984375,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:19:59.358985",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 1,
+      "execution_time_ms": 60.840606689453125
+    }
+  },
+  {
+    "timestamp": "2026-04-11T23:20:05.415637",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:20:05.479405",
+    "metric_type": "response_time",
+    "value": 58.61377716064453,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:20:05.483510",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 0,
+      "execution_time_ms": 62.64925003051758
+    }
+  },
+  {
+    "timestamp": "2026-04-11T23:20:10.985134",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:20:11.003904",
+    "metric_type": "query_failure",
+    "value": true,
+    "metadata": {
+      "error": "Query execution failed: (1146, \"Table 'hip.facilities' doesn't exist\")"
+    }
+  },
+  {
+    "timestamp": "2026-04-11T23:20:15.110933",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-11T23:20:15.130461",
+    "metric_type": "query_failure",
+    "value": true,
+    "metadata": {
+      "error": "Query execution failed: (1146, \"Table 'hip.facilities' doesn't exist\")"
+    }
+  },
+  {
+    "timestamp": "2026-04-12T04:15:42.169514",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:15:42.223174",
+    "metric_type": "response_time",
+    "value": 48.94375801086426,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:15:44.509317",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 1,
+      "execution_time_ms": 53.73883247375488
+    }
+  },
+  {
+    "timestamp": "2026-04-12T04:16:09.846963",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:16:10.343997",
+    "metric_type": "response_time",
+    "value": 491.89019203186035,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:16:12.864405",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 1,
+      "execution_time_ms": 495.8760738372803
+    }
+  },
+  {
+    "timestamp": "2026-04-12T04:16:24.971208",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:16:25.604418",
+    "metric_type": "response_time",
+    "value": 628.7579536437988,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:17:59.355837",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:17:59.961476",
+    "metric_type": "response_time",
+    "value": 600.0792980194092,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T04:19:35.939226",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "UNKNOWN",
+      "row_count": 12536,
+      "execution_time_ms": 650.5300998687744
+    }
+  },
+  {
+    "timestamp": "2026-04-12T04:19:38.255158",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "UNKNOWN",
+      "row_count": 12536,
+      "execution_time_ms": 618.7827587127686
+    }
+  },
+  {
+    "timestamp": "2026-04-12T12:01:04.096752",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T12:01:04.241967",
+    "metric_type": "response_time",
+    "value": 133.98027420043945,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T12:01:06.640840",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "FREQUENCY_VOLUME",
+      "row_count": 1,
+      "execution_time_ms": 141.5853500366211
+    }
+  },
+  {
+    "timestamp": "2026-04-12T12:48:09.298107",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T12:48:09.527022",
+    "metric_type": "response_time",
+    "value": 224.351167678833,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-04-12T12:48:11.647840",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {
+      "domain": "clinical_claims_diagnosis",
+      "intent": "UNKNOWN",
+      "row_count": 1,
+      "execution_time_ms": 228.24573516845703
+    }
   }
 ]

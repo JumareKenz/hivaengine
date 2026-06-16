@@ -78,6 +78,7 @@ _PII_PATTERNS = [
 _BLOCKED_COLUMNS = frozenset({
     "password", "passw", "hash", "secret", "token", "api_key",
     "salt", "private_key", "otp", "pin", "crypt", "credential",
+    "ciphertext", "encrypted", "key_id",
 })
 
 # Conversational / meta-schema detection (ported from v1)
@@ -93,18 +94,69 @@ _CONVERSATIONAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Follow-up / reflective patterns — require previous-answer context, not SQL
+_FOLLOWUP_RE = re.compile(
+    r"^\s*("
+    r"what\s+does\s+that\s+(mean|imply|suggest|indicate)(\s+exactly)?|"
+    r"what\s+do\s+(you|those)\s+mean|"
+    r"can\s+you\s+explain(\s+(that|more|further))?|"
+    r"explain\s+(that|this|it)(\s+to\s+me)?|"
+    r"why\s+(is|do you think)\s+that|"
+    r"is\s+that\s+(a\s+lot|normal|unusual|good|bad|expected|high|low|ok|okay|concerning)|"
+    r"tell\s+me\s+more(\s+about\s+(that|this|it))?|"
+    r"what\s+should\s+i\s+(do|know|think)\s+about\s+(that|this)|"
+    r"so\s+what(\s+does\s+that\s+mean)?|"
+    r"and\s+why(\s+is\s+that)?|"
+    r"how\s+come|"
+    r"why\s+is\s+that|"
+    r"what\s+do\s+you\s+think(\s+about\s+that)?|"
+    r"should\s+i\s+be\s+(worried|concerned|happy)"
+    r")[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+# Open-ended analytical / anomaly-detection prompts
+_ANOMALY_RE = re.compile(
+    r"^\s*("
+    r"(is\s+there\s+)?anything\s+(unusual|weird|strange|off|wrong|anomalous|interesting|notable)(\s+(in|about|with)\s+(this|the|my)\s*(data(base)?|system|platform))?|"
+    r"what\s+(stands?\s+out|looks?\s+(off|unusual|weird|strange|wrong|different))|"
+    r"what\s+should\s+i\s+(be\s+)?(paying\s+attention\s+to|watching|looking\s+at|worried\s+about|know\s+about)|"
+    r"give\s+me\s+a\s+(health\s+check|overview|summary|status|diagnostic|report)(\s+(on|of)\s+(the\s+)?(data|platform|system))?|"
+    r"any\s+(issues?|problems?|concerns?|red\s+flags?|anomalies)|"
+    r"how\s+(is|are)\s+(things?|the\s+(data|platform|system))\s+(looking|doing|going)|"
+    r"(data|platform|system)\s+(health|status|overview)|"
+    r"what('?s|\s+is)\s+(going\s+on|happening)(\s+(with|in)\s+(the\s+)?(data|platform|system))?|"
+    r"what\s+needs\s+attention(\s+(on|in)\s+(this|the)\s*(platform|system|data(base)?))?|"
+    r"what\s+(areas?|things?)\s+(need|require)\s+(attention|follow[- ]?up|action)"
+    r")[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+# Acknowledgements with commentary — conversational but not a greeting
+_ACKNOWLEDGE_RE = re.compile(
+    r"^\s*("
+    r"interesting|fascinating|wow|huh|hmm+|"
+    r"that('?s| is)\s+(helpful|useful|good|great|surprising|weird|strange|a lot|concerning)|"
+    r"good\s+to\s+know|makes\s+sense|i\s+see"
+    r")[\s,!?.—–-]*("
+    r"(thanks?|thank\s+you|cheers)"
+    r")?[\s!?.]*$",
+    re.IGNORECASE,
+)
+
 _SCHEMA_META_RE = re.compile(
     r"\b("
-    r"what\s+(is\s+this\s+(db|database)|tables?\s+(do\s+you\s+have|are\s+(there|available))|"
+    r"what\s+(is\s+this\s+(db|database)|tables?\s+(do\s+you\s+have|are\s+(there|available|in\s+(this|the)\s+(db|database)))|"
     r"data\s+(is\s+)?available|can\s+(i|you)\s+(ask|query|do))|"
     r"tell\s+me\s+about\s+(the\s+)?(db|database|schema)|"
     r"describe\s+(the\s+)?(db|database|schema|tables?)|"
-    r"show\s+(me\s+)?(the\s+)?tables?|"
-    r"list\s+(all\s+)?(the\s+)?tables?|"
+    r"show\s+(me\s+)?(the\s+|all\s+)?tables\b|"
+    r"list\s+(all\s+)?(the\s+)?tables?\b|"
     r"what('?s|\s+is)\s+(in\s+(this|the)\s+)?(db|database)|"
     r"database\s+overview|overview\s+of\s+(the\s+)?(db|database)|"
     r"what\s+kind\s+of\s+data|"
-    r"what\s+is\s+this\s+about"
+    r"what\s+is\s+this\s+about|"
+    r"what\s+collections?\s+(are|do)\s+"
     r")\b",
     re.IGNORECASE,
 )
@@ -150,10 +202,71 @@ class UniversalQueryResult:
     block_reason: Optional[str] = None
 
 
-# ── Helper functions ─────────────────────────────────────────────────────────
+# ── Session context store (for conversational follow-ups) ────────────────────
+
+_session_context_store: Dict[str, str] = {}
+
+
+async def _get_session_context(session_id: Optional[str]) -> Optional[str]:
+    """Retrieve the last answer from this session for follow-up context."""
+    if not session_id:
+        return None
+    # In-memory first (always works within the same process)
+    if session_id in _session_context_store:
+        return _session_context_store[session_id]
+    # Fallback to Redis for cross-restart persistence
+    try:
+        from app.core.redis_cache import get_query_cache
+        cache = get_query_cache()
+        if cache is None or not cache.is_available:
+            return None
+        raw = await cache._client.get(f"hiva:session_ctx:{session_id}")
+        return raw.decode("utf-8") if raw else None
+    except Exception:
+        return None
+
+
+async def _set_session_context(session_id: Optional[str], answer: str) -> None:
+    """Store the latest answer for this session (TTL 30 min)."""
+    if not session_id or not answer:
+        return
+    # In-memory store (immediate availability for follow-ups)
+    _session_context_store[session_id] = answer[:1000]
+    # Cap in-memory store size (evict oldest if > 500 sessions)
+    if len(_session_context_store) > 500:
+        oldest = next(iter(_session_context_store))
+        del _session_context_store[oldest]
+    # Also persist to Redis for durability
+    try:
+        from app.core.redis_cache import get_query_cache
+        cache = get_query_cache()
+        if cache is None or not cache.is_available:
+            return
+        await cache._client.set(
+            f"hiva:session_ctx:{session_id}",
+            answer[:1000],
+            ex=1800,
+        )
+    except Exception:
+        pass
+
+
+# ── Pre-routing classifier ───────────────────────────────────────────────────
+
+def _is_anomaly_query(query: str) -> bool:
+    return bool(_ANOMALY_RE.match(query))
+
 
 def _is_conversational(query: str) -> bool:
     return bool(_CONVERSATIONAL_RE.match(query))
+
+
+def _is_followup(query: str) -> bool:
+    return bool(_FOLLOWUP_RE.match(query))
+
+
+def _is_acknowledgement(query: str) -> bool:
+    return bool(_ACKNOWLEDGE_RE.match(query))
 
 
 def _conversational_response(query: str) -> str:
@@ -161,7 +274,7 @@ def _conversational_response(query: str) -> str:
     if any(w in q for w in ("bye", "goodbye", "see you", "farewell", "take care", "ciao")):
         return "Goodbye! Feel free to return whenever you need data insights."
     if any(w in q for w in ("thank", "thanks", "cheers", "appreciated")):
-        return "You're welcome! Let me know if you have more questions."
+        return "You're welcome! Let me know if you have more questions about the data."
     return (
         "Hello! I can help you query and analyse your database in plain English.\n"
         "I automatically understand your database structure — just ask naturally:\n"
@@ -170,6 +283,278 @@ def _conversational_response(query: str) -> str:
         '• "What are the top 10 entries by value?"\n'
         '• "What is this database about?" — for a full schema overview.'
     )
+
+
+def _acknowledgement_response(query: str) -> str:
+    """Respond warmly to acknowledgements without running a query."""
+    q = query.strip().lower()
+    if "surprising" in q or "weird" in q or "strange" in q or "concerning" in q:
+        return "It is noteworthy! Would you like me to dig deeper into that, or look at a different angle?"
+    if "helpful" in q or "useful" in q:
+        return "Glad that's useful! What else would you like to explore?"
+    return "Glad that's helpful! Feel free to ask a follow-up or explore something else."
+
+
+async def _followup_response(query: str, previous_answer: str) -> str:
+    """Generate a conversational response to a follow-up question using the previous answer."""
+    system_prompt = (
+        "You are a friendly, knowledgeable data analyst assistant. The user is asking "
+        "a follow-up question about your previous answer. Respond conversationally and "
+        "helpfully — explain, interpret, or provide context. Do NOT generate SQL or "
+        "reference database tables. Just explain in plain English based on the previous answer.\n\n"
+        "Keep your response under 150 words. Be direct and insightful."
+    )
+
+    prompt = (
+        f"Your previous answer to the user was:\n"
+        f'"{previous_answer}"\n\n'
+        f"The user now asks: \"{query}\"\n\n"
+        f"Respond helpfully and conversationally."
+    )
+
+    try:
+        from app.services.groq_client import groq_client
+        response = await groq_client.generate(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=0.4,
+            max_tokens=300,
+        )
+        return response.strip()
+    except Exception as exc:
+        logger.warning("Follow-up response generation failed: %s", exc)
+        return "I'd be happy to explain further — could you rephrase what you'd like to know more about?"
+
+
+# ── Anomaly detection sweep ───────────────────────────────────────────────────
+
+# Diagnostic queries for PostgreSQL databases. Each returns structured data
+# that the synthesiser uses to identify anomalies.
+_ANOMALY_QUERIES_PG = [
+    (
+        "lga_distribution",
+        """
+        SELECT l.name AS lga_name,
+               COUNT(r.id) AS report_count
+        FROM lgas l
+        LEFT JOIN wards w ON w.lga_id = l.id
+        LEFT JOIN reports r ON r.ward_id = w.id
+        GROUP BY l.id, l.name
+        ORDER BY report_count DESC
+        """,
+    ),
+    (
+        "inactive_wards",
+        """
+        SELECT COUNT(*) AS total_wards,
+               COUNT(*) FILTER (WHERE report_count = 0) AS inactive_wards
+        FROM (
+            SELECT w.id, COUNT(r.id) AS report_count
+            FROM wards w LEFT JOIN reports r ON r.ward_id = w.id
+            GROUP BY w.id
+        ) sub
+        """,
+    ),
+    (
+        "report_states",
+        """
+        SELECT state, COUNT(*) AS count
+        FROM reports GROUP BY state ORDER BY count DESC
+        """,
+    ),
+    (
+        "user_submission_rates",
+        """
+        SELECT COUNT(*) AS total_users,
+               COUNT(*) FILTER (WHERE report_count > 0) AS active_submitters,
+               MAX(report_count) AS max_by_one_user
+        FROM (
+            SELECT u.id, COUNT(r.id) AS report_count
+            FROM users u LEFT JOIN reports r ON r.submitted_by = u.id
+            GROUP BY u.id
+        ) sub
+        """,
+    ),
+    (
+        "recent_activity",
+        """
+        SELECT date_trunc('week', submitted_at)::date AS week,
+               COUNT(*) AS submissions
+        FROM reports WHERE submitted_at IS NOT NULL
+        GROUP BY week ORDER BY week DESC LIMIT 8
+        """,
+    ),
+]
+
+# MySQL equivalents
+_ANOMALY_QUERIES_MYSQL = [
+    (
+        "lga_distribution",
+        """
+        SELECT l.name AS lga_name,
+               COUNT(r.id) AS report_count
+        FROM lgas l
+        LEFT JOIN wards w ON w.lga_id = l.id
+        LEFT JOIN reports r ON r.ward_id = w.id
+        GROUP BY l.id, l.name
+        ORDER BY report_count DESC
+        """,
+    ),
+    (
+        "inactive_wards",
+        """
+        SELECT COUNT(*) AS total_wards,
+               SUM(CASE WHEN report_count = 0 THEN 1 ELSE 0 END) AS inactive_wards
+        FROM (
+            SELECT w.id, COUNT(r.id) AS report_count
+            FROM wards w LEFT JOIN reports r ON r.ward_id = w.id
+            GROUP BY w.id
+        ) sub
+        """,
+    ),
+    (
+        "report_states",
+        """
+        SELECT state, COUNT(*) AS count
+        FROM reports GROUP BY state ORDER BY count DESC
+        """,
+    ),
+    (
+        "user_submission_rates",
+        """
+        SELECT COUNT(*) AS total_users,
+               SUM(CASE WHEN report_count > 0 THEN 1 ELSE 0 END) AS active_submitters,
+               MAX(report_count) AS max_by_one_user
+        FROM (
+            SELECT u.id, COUNT(r.id) AS report_count
+            FROM users u LEFT JOIN reports r ON r.submitted_by = u.id
+            GROUP BY u.id
+        ) sub
+        """,
+    ),
+    (
+        "recent_activity",
+        """
+        SELECT DATE(submitted_at) AS day,
+               COUNT(*) AS submissions
+        FROM reports WHERE submitted_at IS NOT NULL
+        GROUP BY day ORDER BY day DESC LIMIT 14
+        """,
+    ),
+]
+
+
+async def _run_anomaly_sweep(
+    conn_row: Dict[str, Any],
+    org_id: str,
+    mgr,
+) -> str:
+    """
+    Execute diagnostic queries and synthesise findings into a human-readable
+    anomaly report. Returns the final narrative string.
+    """
+    db_type = conn_row.get("db_type", "mysql")
+    queries = _ANOMALY_QUERIES_PG if db_type == "postgresql" else _ANOMALY_QUERIES_MYSQL
+
+    # Run all diagnostic queries, collecting results
+    findings: Dict[str, Any] = {}
+    for label, sql in queries:
+        try:
+            data, err = await _execute_sql(sql, conn_row, org_id, mgr)
+            if data is not None:
+                findings[label] = data
+            else:
+                findings[label] = f"ERROR: {err}"
+        except Exception as exc:
+            findings[label] = f"ERROR: {exc}"
+
+    # Build a structured facts summary for the LLM
+    facts_lines = []
+
+    # LGA distribution
+    lga_data = findings.get("lga_distribution", [])
+    if isinstance(lga_data, list) and lga_data:
+        total_reports = sum(r.get("report_count", 0) for r in lga_data)
+        top_lga = lga_data[0]
+        active_lgas = [r for r in lga_data if r.get("report_count", 0) > 0]
+        inactive_lgas = [r for r in lga_data if r.get("report_count", 0) == 0]
+        facts_lines.append(f"LGA Distribution: {len(lga_data)} total LGAs, {len(active_lgas)} active, {len(inactive_lgas)} with zero reports.")
+        if top_lga:
+            top_pct = (top_lga["report_count"] / total_reports * 100) if total_reports else 0
+            facts_lines.append(f"  Top LGA: {top_lga['lga_name']} with {top_lga['report_count']} reports ({top_pct:.0f}% of total).")
+            if len(active_lgas) > 1:
+                second = active_lgas[1]
+                ratio = top_lga["report_count"] / max(second["report_count"], 1)
+                facts_lines.append(f"  Second: {second['lga_name']} with {second['report_count']} reports ({ratio:.0f}x less than top).")
+        if inactive_lgas:
+            inactive_names = [r["lga_name"] for r in inactive_lgas[:5]]
+            facts_lines.append(f"  Inactive LGAs ({len(inactive_lgas)}): {', '.join(inactive_names)}{'...' if len(inactive_lgas) > 5 else ''}")
+
+    # Inactive wards
+    ward_data = findings.get("inactive_wards", [])
+    if isinstance(ward_data, list) and ward_data:
+        row = ward_data[0]
+        total_w = row.get("total_wards", 0)
+        inactive_w = row.get("inactive_wards", 0)
+        if total_w:
+            pct = inactive_w / total_w * 100
+            facts_lines.append(f"Ward Activity: {inactive_w}/{total_w} wards ({pct:.0f}%) have zero reports.")
+
+    # Report states
+    state_data = findings.get("report_states", [])
+    if isinstance(state_data, list) and state_data:
+        state_parts = [f"{r['state']}: {r['count']}" for r in state_data]
+        facts_lines.append(f"Report States: {', '.join(state_parts)}.")
+
+    # User submission rates
+    user_data = findings.get("user_submission_rates", [])
+    if isinstance(user_data, list) and user_data:
+        row = user_data[0]
+        total_u = row.get("total_users", 0)
+        active_u = row.get("active_submitters", 0)
+        max_u = row.get("max_by_one_user", 0)
+        if total_u:
+            pct = active_u / total_u * 100
+            facts_lines.append(f"User Engagement: {active_u}/{total_u} users ({pct:.0f}%) have submitted at least one report. Top user submitted {max_u} reports.")
+
+    # Recent activity
+    recent_data = findings.get("recent_activity", [])
+    if isinstance(recent_data, list) and recent_data:
+        recent_parts = [f"{r.get('week') or r.get('day')}: {r.get('submissions', 0)}" for r in recent_data[:6]]
+        facts_lines.append(f"Recent Submissions (by week/day): {', '.join(recent_parts)}")
+
+    facts_block = "\n".join(facts_lines)
+
+    # Synthesise with LLM
+    system_prompt = (
+        "You are an expert data analyst producing a concise platform health report.\n\n"
+        "Given the diagnostic facts below, write a clear insight summary that:\n"
+        "1. Calls out any entity that dominates a distribution by an unusual margin\n"
+        "2. Flags entities completely absent from activity they should have\n"
+        "3. Notes any recent spikes or drops in activity\n"
+        "4. Identifies anything that needs administrator attention\n\n"
+        "Use comparative framing to make numbers meaningful ('22x more than second place', "
+        "'74% of wards have zero activity'). Be direct and specific — no filler.\n"
+        "Keep the response under 300 words. Use bullet points for clarity."
+    )
+
+    prompt = (
+        f"DIAGNOSTIC DATA:\n{facts_block}\n\n"
+        "Produce a platform health / anomaly report based on the data above."
+    )
+
+    try:
+        from app.services.groq_client import groq_client
+        narrative = await groq_client.generate(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=0.3,
+            max_tokens=600,
+        )
+        return _redact_pii(narrative.strip())
+    except Exception as exc:
+        logger.warning("Anomaly synthesis failed: %s", exc)
+        return f"**Platform Diagnostics:**\n\n{facts_block}"
 
 
 def _is_schema_meta_query(query: str) -> bool:
@@ -208,15 +593,35 @@ def _is_blocked_column(name: str) -> bool:
     return any(b in lower for b in _BLOCKED_COLUMNS)
 
 
+def _is_binary_value(v: Any) -> bool:
+    """Detect raw ciphertext/binary values that leaked through column-name checks."""
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return True
+    if isinstance(v, str) and (
+        v.startswith("b'\\x") or v.startswith('b"\\x') or v.startswith("\\x")
+    ):
+        return True
+    return False
+
+
 def scrub_sensitive_columns(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Remove blocked columns from every row. Public export for v1 chat.py bridge."""
+    """Remove blocked columns and mask binary/ciphertext values in every row."""
     if not rows:
         return rows
     try:
         blocked_keys = {k for k in rows[0] if _is_blocked_column(k)}
-        if not blocked_keys:
-            return rows
-        return [{k: v for k, v in row.items() if k not in blocked_keys} for row in rows]
+        scrubbed = []
+        for row in rows:
+            clean_row = {}
+            for k, v in row.items():
+                if k in blocked_keys:
+                    continue
+                if _is_binary_value(v):
+                    clean_row[k] = "[encrypted]"
+                else:
+                    clean_row[k] = v
+            scrubbed.append(clean_row)
+        return scrubbed
     except Exception:
         return rows
 
@@ -477,6 +882,24 @@ def _build_system_prompt(ddl: str, db_type: str = "mysql") -> str:
     return f"""You are an expert database analyst who can query ANY type of database — \
 healthcare, education, e-commerce, finance, logistics, or any other domain.
 
+DOMAIN CONTEXT (WDC — Ward Development Committee Platform):
+This is a civic health reporting platform in Kaduna State, Nigeria. Ward-level \
+secretaries submit health reports through field devices. LGAs aggregate ward reports. \
+Investigations are opened when something needs attention.
+
+What "good" looks like: every ward submitting regularly, no coverage gaps, reports \
+moving from draft→submitted→sealed without long delays, investigations resolved promptly.
+
+What "needs attention" looks like: wards that have never submitted, wards that \
+submitted once and stopped, LGAs with very low coverage relative to their ward count, \
+reports stuck in draft state for a long time, open high-priority investigations.
+
+CRITICAL — interpreting administrative questions:
+When asked to "prioritise", "flag", "highlight concerns", "what needs follow-up", \
+or "what needs attention" — ALWAYS reason from COVERAGE GAPS and INACTIVITY, not volume. \
+High submission volume means things are working. Zero or low activity means intervention \
+is needed. Prioritise wards/LGAs/users with the LEAST activity, not the most.
+
 DATABASE SCHEMA (auto-discovered):
 {ddl}
 
@@ -497,6 +920,11 @@ RULES:
 8. If the question is ambiguous but answerable, pick the most likely interpretation.
 9. If the schema shows no relevant table for the question, set confidence to 0.1 and
    explain clearly in the explanation field.
+10. When answering "how many" or "which" questions, return BOTH the identifying details
+    (names, IDs, codes) AND counts when possible. Users need context, not just numbers.
+    Example: Instead of just COUNT(*), also include the actual names in the result.
+11. When asked about priorities, follow-up, or what needs attention — query for entities
+    with ZERO or LOW activity (LEFT JOIN + HAVING COUNT = 0). Never rank by highest volume.
 
 DATE SYNTAX for {db_type}:
 {date_examples}
@@ -532,6 +960,62 @@ def _parse_llm_response(raw: str) -> Tuple[Optional[str], Optional[str], float]:
         sql = m.group(1).replace('\\"', '"').replace("\\n", "\n")
         return sql, "Parsed via regex fallback", 0.4
     return None, None, 0.0
+
+
+def _validate_sql_against_schema(
+    sql: str,
+    schema: Optional[Dict[str, Any]],
+) -> Tuple[bool, Optional[str]]:
+    """
+    Check if SQL references columns that might not exist in schema.
+    Returns (is_valid, warning_message).
+
+    Focuses on common assumption columns: active, status, is_active, enabled, deleted.
+    """
+    if not schema or not sql:
+        return True, None
+
+    # Build set of all actual columns from schema
+    actual_columns = set()
+    tables_data = schema.get("tables", [])
+
+    # Handle both dict and list formats
+    if isinstance(tables_data, dict):
+        table_list = tables_data.values()
+    elif isinstance(tables_data, list):
+        table_list = tables_data
+    else:
+        return True, None  # Unknown format, skip validation
+
+    for table_info in table_list:
+        for col in table_info.get("columns", []):
+            actual_columns.add(col["name"].lower())
+
+    # Common assumption columns that often don't exist
+    ASSUMPTION_COLUMNS = {
+        "active", "is_active", "status", "enabled", "is_enabled",
+        "deleted", "is_deleted", "archived", "is_archived"
+    }
+
+    # Extract WHERE/HAVING clause columns (simple regex)
+    # Matches: column_name = 'value' or table.column_name
+    where_pattern = r'\b(?:WHERE|HAVING|AND|OR)\s+(?:\w+\.)?(\w+)\s*[=<>!]'
+    found_columns = re.findall(where_pattern, sql, re.IGNORECASE)
+
+    # Check for assumption columns that don't exist
+    warnings = []
+    for col in found_columns:
+        col_lower = col.lower()
+        if col_lower in ASSUMPTION_COLUMNS and col_lower not in actual_columns:
+            warnings.append(
+                f"⚠️ Column '{col}' not found in schema. "
+                f"The query assumes it exists — results may be incorrect or empty."
+            )
+
+    if warnings:
+        return False, " ".join(warnings)
+
+    return True, None
 
 
 # ── Cache helpers (org-namespaced) ────────────────────────────────────────────
@@ -610,7 +1094,12 @@ async def _narrate(
         "3. Keep response under 200 words.\n"
         "4. Be purely descriptive — state only what the data shows.\n"
         "5. If there are many rows, summarise the highlights (totals, top values, trends).\n"
-        "6. If data is empty, state clearly that no records match the query."
+        "6. If data is empty, state clearly that no records match the query.\n"
+        "7. NEVER add filler phrases like 'No additional trends available', 'More analysis\n"
+        "   would be needed', or 'No comparative data are available'. Just answer with\n"
+        "   what's present in the data.\n"
+        "8. If the result is a single number or simple fact, state it directly without\n"
+        "   elaboration or apologizing for lack of detail."
     )
 
     prompt = (
@@ -627,7 +1116,12 @@ async def _narrate(
             temperature=0.3,
             max_tokens=500,
         )
-        return _redact_pii(narrative)
+        narrative = _redact_pii(narrative)
+
+        # NEW: Enhance count-only responses with actual item names
+        narrative = _enhance_narrative_with_details(narrative, data, question)
+
+        return narrative
     except Exception as exc:
         logger.warning("Narrative generation failed: %s", exc)
         if row_count == 1 and len(data[0]) == 1:
@@ -635,6 +1129,51 @@ async def _narrate(
             label = col.replace("_", " ").strip()
             return f"**Insight**: {label.title()} for {context_name} is {val}."
         return f"Query returned {row_count} result(s) for {context_name}."
+
+
+def _enhance_narrative_with_details(
+    narrative: str,
+    data: List[Dict[str, Any]],
+    question: str,
+) -> str:
+    """
+    If narrative only mentions counts but data contains identifiable items, append list.
+    Ensures symmetric detail level for "how many" vs "which" questions.
+    """
+    if not data or len(data) > 50:
+        return narrative  # Skip if too many items
+
+    # Skip single-row aggregate results (e.g. COUNT(*) = 255)
+    if len(data) == 1 and len(data[0]) <= 2:
+        return narrative
+
+    # Detect count-only responses (mentions a number but doesn't list items)
+    count_pattern = r'\b(\d+)\s+(wards?|users?|items?|records?|facilities?|lgas?|entries?|rows?)\b'
+    has_count = re.search(count_pattern, narrative, re.IGNORECASE)
+
+    # Check if narrative already lists specific names (has commas or bullets)
+    has_list = ',' in narrative or '•' in narrative or '\n-' in narrative or '\n*' in narrative
+
+    if has_count and not has_list:
+        # Find name/identifier columns in data
+        for row in data[:1]:
+            name_cols = [
+                k for k in row.keys()
+                if any(x in k.lower() for x in ['name', 'title', 'code', 'id', 'ward', 'lga', 'facility'])
+            ]
+            if name_cols:
+                col = name_cols[0]
+                items = [str(row[col]) for row in data if col in row and row[col]]
+                if items and len(items) <= 50:
+                    if len(items) <= 10:
+                        narrative += f"\n\nThey are: {', '.join(items)}."
+                    else:
+                        narrative += f"\n\nThey include: {', '.join(items[:20])}"
+                        if len(items) > 20:
+                            narrative += f", and {len(items) - 20} more."
+                break
+
+    return narrative
 
 
 # ── Execution helper ─────────────────────────────────────────────────────────
@@ -847,6 +1386,34 @@ def _parse_mongo_response(
     return None, None, None, 0.0
 
 
+def _resolve_extended_json(obj: Any) -> Any:
+    """Recursively convert Extended JSON patterns (e.g. {"$date": "..."}) to Python types.
+
+    LLMs generate Extended JSON v2 syntax for date literals, but pymongo/motor
+    require native Python datetime objects in aggregation pipelines.
+    """
+    from datetime import datetime as _dt, timezone as _tz
+
+    if isinstance(obj, dict):
+        # {"$date": "2026-05-01T00:00:00Z"} or {"$date": {"$isoDate": "..."}}
+        if "$date" in obj and len(obj) == 1:
+            date_val = obj["$date"]
+            if isinstance(date_val, dict) and "$isoDate" in date_val:
+                date_val = date_val["$isoDate"]
+            if isinstance(date_val, str):
+                try:
+                    date_val = date_val.replace("Z", "+00:00")
+                    return _dt.fromisoformat(date_val)
+                except ValueError:
+                    pass
+            return obj
+        # {"$dateSubtract": {...}} — valid aggregation expression, leave as-is
+        return {k: _resolve_extended_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_resolve_extended_json(item) for item in obj]
+    return obj
+
+
 async def _execute_mql(
     pipeline: List[Any],
     collection_name: str,
@@ -860,7 +1427,7 @@ async def _execute_mql(
     try:
         async with mgr.get_connection(conn_id, conn_row, org_id) as (db, _):
             coll = db[collection_name]
-            safe_pipeline = list(pipeline)
+            safe_pipeline = [_resolve_extended_json(stage) for stage in pipeline]
             # Enforce max_rows via $limit if the pipeline has no $limit stage
             if not any("$limit" in stage for stage in safe_pipeline):
                 safe_pipeline.append({"$limit": max_rows})
@@ -995,7 +1562,8 @@ class UniversalNL2SQLEngine:
 
         db_type = conn_row.get("db_type", "mysql")
 
-        # ── Step 1: Conversational short-circuit ─────────────────────────────
+        # ── Step 1: Conversational pre-routing ────────────────────────────────
+        # 1a: Pure conversational (greetings, thanks, bye)
         if _is_conversational(query):
             return UniversalQueryResult(
                 success=True,
@@ -1009,6 +1577,40 @@ class UniversalNL2SQLEngine:
                 query_id=None,
                 error=None,
             )
+
+        # 1b: Acknowledgements ("interesting", "that's helpful")
+        if _is_acknowledgement(query):
+            return UniversalQueryResult(
+                success=True,
+                answer=_acknowledgement_response(query),
+                data=None,
+                sql_query=None,
+                explanation="conversational_ack",
+                confidence=1.0,
+                execution_ms=int((time.monotonic() - t_start) * 1000),
+                row_count=0,
+                query_id=None,
+                error=None,
+            )
+
+        # 1c: Follow-up questions that reference the previous answer
+        if _is_followup(query):
+            prev_ctx = await _get_session_context(session_id)
+            if prev_ctx:
+                followup_answer = await _followup_response(query, prev_ctx)
+                return UniversalQueryResult(
+                    success=True,
+                    answer=followup_answer,
+                    data=None,
+                    sql_query=None,
+                    explanation="conversational_followup",
+                    confidence=1.0,
+                    execution_ms=int((time.monotonic() - t_start) * 1000),
+                    row_count=0,
+                    query_id=None,
+                    error=None,
+                )
+            # No previous context — fall through to SQL (treat as analytical)
 
         # ── Step 2: Intent classification ───────────────────────────────────
         intent = await classify_query_intent(query)
@@ -1056,6 +1658,24 @@ class UniversalNL2SQLEngine:
                 data=None,
                 sql_query=None,
                 explanation="schema_overview",
+                confidence=1.0,
+                execution_ms=int((time.monotonic() - t_start) * 1000),
+                row_count=0,
+                query_id=None,
+                error=None,
+            )
+
+        # ── Step 3c: Anomaly / open-ended insight detection ────────────────────
+        if _is_anomaly_query(query):
+            anomaly_answer = await _run_anomaly_sweep(conn_row, org_id, self._mgr)
+            if session_id:
+                await _set_session_context(session_id, anomaly_answer)
+            return UniversalQueryResult(
+                success=True,
+                answer=anomaly_answer,
+                data=None,
+                sql_query=None,
+                explanation="anomaly_sweep",
                 confidence=1.0,
                 execution_ms=int((time.monotonic() - t_start) * 1000),
                 row_count=0,
@@ -1126,6 +1746,9 @@ class UniversalNL2SQLEngine:
         if cached is not None:
             cached["source"] = f"cache:{cached.get('source', 'groq_v2')}"
             cached["execution_ms"] = int((time.monotonic() - t_start) * 1000)
+            # Save session context for follow-up questions
+            if cached.get("answer") and session_id:
+                await _set_session_context(session_id, cached["answer"])
             return UniversalQueryResult(
                 success=cached.get("success", True),
                 answer=cached.get("answer"),
@@ -1180,6 +1803,36 @@ class UniversalNL2SQLEngine:
                 error = "LLM did not return a parseable SQL query"
                 last_error_feedback = "The response was not valid JSON with a 'sql' field."
                 continue
+
+            # NEW: Refuse low-confidence queries to prevent hallucinations
+            LOW_CONFIDENCE_THRESHOLD = 0.4
+            if confidence < LOW_CONFIDENCE_THRESHOLD:
+                error = f"Low confidence ({confidence:.0%}) — query interpretation unclear"
+                return UniversalQueryResult(
+                    success=False,
+                    answer=(
+                        f"I couldn't confidently interpret your question (confidence: {confidence:.0%}). "
+                        f"Could you rephrase or provide more context?\n\n"
+                        f"My understanding: {explanation}"
+                    ),
+                    data=None,
+                    sql_query=sql_query,  # Include for debugging
+                    explanation=explanation,
+                    confidence=confidence,
+                    execution_ms=int((time.monotonic() - t_start) * 1000),
+                    row_count=0,
+                    query_id=None,
+                    error=error,
+                    was_blocked=True,
+                    intent=intent,
+                )
+
+            # NEW: Validate SQL against schema (check for assumption columns)
+            is_valid, schema_warning = _validate_sql_against_schema(sql_query, schema)
+            if not is_valid and schema_warning:
+                # Append warning to explanation so user knows assumption was made
+                explanation = f"{explanation}\n\n{schema_warning}"
+                logger.warning("Schema validation warning for org %s: %s", org_id, schema_warning)
 
             # Sanitize
             clean_sql, san_err = sanitize(sql_query, dialect=db_type, max_rows=max_rows)
@@ -1268,6 +1921,10 @@ class UniversalNL2SQLEngine:
                 },
                 ttl_seconds=1800,
             )
+
+        # ── Step 11: Store session context for follow-up questions ──────────────
+        if answer and session_id:
+            await _set_session_context(session_id, answer)
 
         return UniversalQueryResult(
             success=data is not None,

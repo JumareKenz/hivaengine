@@ -40,6 +40,7 @@ import logging
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote_plus as _quote_plus
 
 from .universal_sql_sanitizer import sanitize_or_raise
 
@@ -61,16 +62,14 @@ async def discover_schema(
     db_type = conn_row["db_type"]
 
     if db_type == "mongodb":
-        # MongoDB does not go through DynamicConnectionManager (no SQL pool).
-        # Credentials must already be available in conn_row["_plaintext"] (set
-        # by the sync worker after fetching from Port 8400).
         creds = conn_row.get("_plaintext")
-        if not creds:
-            raise ValueError(
-                "MongoDB schema discovery requires plaintext credentials in "
-                "conn_row['_plaintext'] — set by connection_sync.py before calling."
-            )
-        return await _discover_mongodb(conn_row, creds)
+        if creds:
+            # Fast path: plaintext creds already available (set by sync worker).
+            return await _discover_mongodb(conn_row, creds)
+        # Fallback: build/reuse the Motor pool via the manager so that the
+        # connection manager handles credential decryption internally.
+        async with manager.get_connection(conn_id, conn_row, org_id) as (db, _):
+            return await _discover_mongodb_from_db(db, conn_row)
 
     async with manager.get_connection(conn_id, conn_row, org_id) as (conn, _):
         if db_type == "mysql":
@@ -178,9 +177,12 @@ async def _discover_mongodb(
     password = creds.get("password", "")
 
     if username:
-        uri = f"mongodb://{username}:{password}@{host}:{port}/{db_name}"
+        uri = (
+            f"mongodb://{_quote_plus(username)}:{_quote_plus(password)}"
+            f"@{host}:{port}/{_quote_plus(db_name)}"
+        )
     else:
-        uri = f"mongodb://{host}:{port}/{db_name}"
+        uri = f"mongodb://{host}:{port}/{_quote_plus(db_name)}"
 
     client = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=10_000)
     try:
@@ -205,6 +207,16 @@ async def _discover_mongodb(
                     t = _mongo_type(val)
                     field_types.setdefault(key, set()).add(t)
 
+            # Discover indexes to help the LLM choose efficient $match fields
+            indexed_fields: set = set()
+            try:
+                async for idx in db[coll_name].list_indexes():
+                    for key in idx.get("key", {}):
+                        if key != "_id":
+                            indexed_fields.add(key)
+            except Exception:
+                pass
+
             columns = []
             for field_name, type_set in field_types.items():
                 col_type = list(type_set)[0] if len(type_set) == 1 else "mixed"
@@ -212,7 +224,7 @@ async def _discover_mongodb(
                     "name": field_name,
                     "type": col_type,
                     "nullable": True,
-                    "key": "",
+                    "key": "IDX" if field_name in indexed_fields else "",
                 })
 
             tables.append({
@@ -254,6 +266,76 @@ def _mongo_type(value) -> str:
     if value is None:
         return "null"
     return type(value).__name__
+
+
+async def _discover_mongodb_from_db(
+    db: Any,
+    conn_row: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Discover MongoDB schema from an existing AsyncIOMotorDatabase object.
+
+    Called when plaintext credentials are not available in conn_row and the
+    Motor client was obtained via the DynamicConnectionManager pool instead.
+    Behaviour is identical to _discover_mongodb.
+    """
+    db_name: str = db.name
+    collection_names = await db.list_collection_names()
+    tables: List[Dict[str, Any]] = []
+
+    for coll_name in collection_names[:MAX_TABLES]:
+        try:
+            sample_docs = await db[coll_name].find({}).limit(100).to_list(length=100)
+        except Exception:
+            sample_docs = []
+
+        doc_count = await db[coll_name].estimated_document_count()
+
+        field_types: Dict[str, set] = {}
+        for doc in sample_docs:
+            for key, val in doc.items():
+                if key == "_id":
+                    continue
+                t = _mongo_type(val)
+                field_types.setdefault(key, set()).add(t)
+
+        # Discover indexes to help the LLM choose efficient $match fields
+        indexed_fields: set = set()
+        try:
+            async for idx in db[coll_name].list_indexes():
+                for key in idx.get("key", {}):
+                    if key != "_id":
+                        indexed_fields.add(key)
+        except Exception:
+            pass
+
+        columns = []
+        for field_name, type_set in field_types.items():
+            col_type = list(type_set)[0] if len(type_set) == 1 else "mixed"
+            columns.append({
+                "name": field_name,
+                "type": col_type,
+                "nullable": True,
+                "key": "IDX" if field_name in indexed_fields else "",
+            })
+
+        tables.append({
+            "name": coll_name,
+            "estimated_rows": int(doc_count),
+            "columns": columns,
+        })
+
+    tables.sort(key=lambda t: t["estimated_rows"], reverse=True)
+
+    return {
+        "db_type": "mongodb",
+        "database": db_name,
+        "total_tables": len(collection_names),
+        "included_tables": len(tables),
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "tables": tables,
+        "_note": "Column types inferred from 100-document sample; not schema-enforced.",
+    }
 
 
 def _build_snapshot(
@@ -316,7 +398,10 @@ async def get_cached_schema(
     expires_at = row["expires_at"]
     if expires_at and expires_at < datetime.now(timezone.utc):
         return None  # expired
-    return dict(row["schema_json"])
+    # asyncpg returns JSONB columns as a Python str (JSON text), not a dict.
+    # json.loads() deserialises it back to the original snapshot dict.
+    raw = row["schema_json"]
+    return json.loads(raw) if isinstance(raw, str) else dict(raw)
 
 
 async def save_schema_cache(
@@ -336,6 +421,8 @@ async def save_schema_cache(
             "DELETE FROM org_schema_cache WHERE conn_id = $1",
             conn_id,
         )
+        # asyncpg's JSONB codec expects a JSON string (str), not a Python dict.
+        # Pass json.dumps(schema_json) so asyncpg stores it as a proper JSONB object.
         await db.execute(
             """
             INSERT INTO org_schema_cache (id, conn_id, schema_json, captured_at, expires_at)
@@ -348,7 +435,10 @@ async def save_schema_cache(
             expires_at,
         )
 
-    logger.info("Schema cached for conn_id=%s (expires %s)", conn_id, expires_at)
+    logger.info(
+        "Schema cached for conn_id=%s tables=%d (expires %s)",
+        conn_id, len(schema_json.get("tables", [])), expires_at,
+    )
 
 
 async def refresh_schema_cache(

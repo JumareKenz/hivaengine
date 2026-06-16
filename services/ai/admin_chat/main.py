@@ -16,13 +16,13 @@ from app.core.config import settings
 from app.services.database_service import database_service
 from app.services.schema_mapper import schema_mapper
 from app.services.domain_router import domain_router
-from app.api.v1 import admin
 
 # Phase 0: org DB connection infrastructure
 from app.core.platform_db import (
     init_platform_db,
     close_platform_db,
     is_platform_db_available,
+    get_platform_db,
 )
 from app.core.credential_crypto import init_crypto
 from app.core.connection_manager import init_connection_manager, get_connection_manager
@@ -185,6 +185,19 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"   ConnectionManager init skipped: {e}")
 
+    # --- Universal NL2SQL engine (v2+ platform) ───────────────────────────────
+    print("Initializing Universal NL2SQL engine...")
+    try:
+        from app.core.universal_nl2sql import init_universal_engine
+        init_universal_engine(
+            platform_pool=get_platform_db() if is_platform_db_available() else None,
+            connection_manager=get_connection_manager(),
+            crypto=get_crypto(),
+        )
+        print("   Universal NL2SQLEngine ready")
+    except Exception as e:
+        print(f"   Universal engine init failed: {e} — platform endpoints will return 503")
+
     # --- State configuration (v2) ---
     if settings.ENABLE_STATE_ISOLATION:
         print("Initializing state configuration for v2...")
@@ -320,11 +333,22 @@ async def lifespan(app: FastAPI):
     if settings.SCHEMA_CRAWL_STARTUP_RECOVER and settings.PLATFORM_DB_URL:
         try:
             from app.services.connection_sync import startup_recovery
-            from app.core.platform_db import get_platform_db
-            asyncio.create_task(startup_recovery(get_platform_db()))
+            from app.core.platform_db import get_platform_db as _get_pdb_recovery
+            asyncio.create_task(startup_recovery(_get_pdb_recovery()))
             print("   Schema crawl startup recovery task queued")
         except Exception as e:
             print(f"   Schema crawl recovery failed to queue (non-fatal): {e}")
+
+    # --- Portal scheduler (HIVA Agent recurring reports) ----------------------
+    if settings.PLATFORM_DB_URL:
+        try:
+            from app.services.portal_scheduler import initialize_portal_scheduler, recover_schedules
+            from app.core.platform_db import get_platform_db as _get_pdb_portal
+            initialize_portal_scheduler()
+            asyncio.create_task(recover_schedules(_get_pdb_portal()))
+            print("   Portal scheduler started (schedule recovery queued)")
+        except Exception as e:
+            print(f"   Portal scheduler failed to start (non-fatal): {e}")
 
     if not settings.INTERNAL_BRIDGE_SECRET:
         print(
@@ -407,6 +431,32 @@ _proxy_client = httpx.AsyncClient(base_url=_PLATFORM_URL, timeout=90.0)
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 
+_MAX_BODY_SIZE = 1_048_576  # 1 MB
+
+
+class ContentSizeLimitMiddleware(BaseHTTPMiddleware):
+    """Reject requests whose body exceeds _MAX_BODY_SIZE bytes (returns 413)."""
+
+    async def dispatch(self, request: StarletteRequest, call_next):
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > _MAX_BODY_SIZE:
+            return Response(
+                content=b'{"detail":"Request body too large (max 1 MB)"}',
+                status_code=413,
+                media_type="application/json",
+            )
+        return await call_next(request)
+
+
+class RemoveServerHeaderMiddleware(BaseHTTPMiddleware):
+    """Strip the uvicorn 'server' header from every response."""
+
+    async def dispatch(self, request: StarletteRequest, call_next):
+        response = await call_next(request)
+        if "server" in response.headers:
+            del response.headers["server"]
+        return response
+
 
 class PlatformProxyMiddleware(BaseHTTPMiddleware):
     """Forward chatbot-platform paths to port 8400."""
@@ -454,6 +504,12 @@ class PlatformProxyMiddleware(BaseHTTPMiddleware):
 # Add proxy middleware BEFORE CORS so CORS headers are applied to proxied responses too
 app.add_middleware(PlatformProxyMiddleware)
 
+# Body size guard (1 MB) — applied after proxy so upstream size limits are still respected
+app.add_middleware(ContentSizeLimitMiddleware)
+
+# Strip uvicorn 'server' header
+app.add_middleware(RemoveServerHeaderMiddleware)
+
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
@@ -469,7 +525,6 @@ if settings.ENABLE_STATE_ISOLATION:
     app.add_middleware(AuditMiddleware)
 
 # Include routers
-app.include_router(admin.router, prefix="/api/v1", tags=["admin"])
 
 # Agency org-DB endpoints  (Phase 0–4)
 # Auth is RS256 JWT issued by Port 8400 — no token-exchange endpoint.
@@ -512,6 +567,14 @@ if settings.ENABLE_STATE_ISOLATION:
 # Clinical intelligence reports (REPORTING_ENABLED flag gates the endpoint)
 from app.api.v1.reports import router as reports_router
 app.include_router(reports_router, prefix="/api/v1/reports", tags=["clinical-reports"])
+
+# Portal: DHIS2 connections, schedules, exports, org registration
+from app.api.v1.portal.router import portal_router
+app.include_router(portal_router)
+
+# API key management (GitHub-style personal access tokens)
+from app.api.v1.keys import router as keys_router
+app.include_router(keys_router, prefix="/api/keys", tags=["api-keys"])
 
 # Include enhanced health checks and metrics
 from app.api.health import router as health_router

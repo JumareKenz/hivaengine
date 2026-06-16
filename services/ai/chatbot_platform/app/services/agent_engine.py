@@ -334,12 +334,18 @@ def _scan_local_danger_signs(text: str) -> List[str]:
     return signs
 
 
-def build_agent_prompt(session: dict, phase: str, knowledge_base_context: str) -> List[dict]:
+def build_agent_prompt(session: dict, phase: str, knowledge_base_context: str, channel: str = "web") -> List[dict]:
     language = session.get("language", "English")
     identity = _IDENTITY_CONSTRAINT.format(language=language)
     phase_instruction = _PHASE_INSTRUCTION.get(phase, _PHASE_INSTRUCTION["INTAKE"])
 
     system_content = f"{identity}\n\n{phase_instruction}\n\n{_STRUCTURED_OUTPUT_CONTRACT}"
+
+    if channel == "voice":
+        system_content += (
+            "\n\nThe user is on a voice channel. Keep the \"message\" field to max 3 sentences. "
+            "No lists, no markdown, no headers. One key point only."
+        )
 
     messages: List[dict] = [{"role": "system", "content": system_content}]
 
@@ -386,6 +392,7 @@ async def process_agent_turn(
     db: AsyncSession,
     redis,
     conversation_id=None,
+    channel: str = "web",
 ) -> AgentResponse:
     from app.services.rag_engine import hybrid_retrieve, query_chatbot
     from app.services.llm_client import call_llm
@@ -502,7 +509,7 @@ async def process_agent_turn(
             )
 
     if session["mode"] == "passive":
-        rag = await query_chatbot(db, chatbot, user_message, conversation_id=conversation_id)
+        rag = await query_chatbot(db, chatbot, user_message, conversation_id=conversation_id, channel=channel)
         session["turn_count"] = turn_count + 1
         session["last_active_at"] = datetime.now(timezone.utc).isoformat()
         await _save_session(redis, session)
@@ -560,7 +567,7 @@ async def process_agent_turn(
         context_parts.append(f"[{i}{heading}]\n{c.content}")
     knowledge_base_context = "\n\n---\n\n".join(context_parts)
 
-    messages = build_agent_prompt(session, current_phase, knowledge_base_context)
+    messages = build_agent_prompt(session, current_phase, knowledge_base_context, channel=channel)
 
     from app.services.llm_client import call_llm
 
@@ -602,7 +609,7 @@ async def process_agent_turn(
         session["turn_count"] = turn_count + 1
         session["last_active_at"] = datetime.now(timezone.utc).isoformat()
         await _save_session(redis, session)
-        rag_fallback = await query_chatbot(db, chatbot, user_message)
+        rag_fallback = await query_chatbot(db, chatbot, user_message, channel=channel)
         return AgentResponse(
             message=rag_fallback.answer, phase=current_phase,
             confidence=int(rag_fallback.confidence_score * 100),

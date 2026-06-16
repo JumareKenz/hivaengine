@@ -1,9 +1,9 @@
 """
-HIVA AI - Provider RAG & Clinical PPH Service
+HIVA AI - Provider RAG Service
 Powered by Groq API
 
 State-specific chatbots have been migrated to the Chatbot Platform (port 8400).
-This service now handles only Provider RAG and Clinical PPH.
+This service now handles only Provider RAG.
 """
 import os
 from fastapi import FastAPI
@@ -12,16 +12,15 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
 from .api.v1.providers.kb import router as providers_kb_router
-from .api.v1.clinical_pph import router as clinical_pph_router
 from .core import config
 
 # Groq API configuration
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+OPENROUTER_BASE_URL = "https://api.groq.com/openai/v1"
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("HIVA AI (Provider RAG + Clinical PPH) starting...")
+    print("HIVA AI (Provider RAG) starting...")
 
     # Initialize Provider RAG Service (production-grade, zero-hallucination)
     try:
@@ -38,7 +37,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=config.settings.SERVICE_NAME,
-    description="HIVA AI — Provider RAG & Clinical PPH (state chatbots on platform :8400)",
+    description="HIVA AI — Provider RAG (state chatbots on platform :8400)",
     version="4.0.0",
     lifespan=lifespan,
 )
@@ -60,7 +59,6 @@ app.add_middleware(
 
 # ==================== ROUTERS ====================
 app.include_router(providers_kb_router, prefix="/api/v1/providers")
-app.include_router(clinical_pph_router, prefix="/api/v1")
 
 # ==================== FRONTEND ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -79,7 +77,7 @@ def health_check():
         "status": "healthy",
         "service": "provider-rag",
         "model": config.settings.LLM_MODEL,
-        "backend": "Groq API",
-        "endpoint": GROQ_BASE_URL,
+        "backend": "Groq",
+        "endpoint": OPENROUTER_BASE_URL,
         "state_chatbots": "migrated to platform :8400",
     }

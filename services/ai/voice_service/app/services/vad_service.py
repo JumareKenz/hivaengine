@@ -124,29 +124,63 @@ class SileroVADService:
     def is_speech(self, audio_chunk: np.ndarray, sample_rate: int = 16000) -> bool:
         """
         Quick check if audio chunk contains speech.
-        
+
+        Silero VAD requires exactly 512 samples at 16kHz or 256 at 8kHz.
+        If the chunk is a different length, take a 512-sample window from
+        the middle (most representative for streaming) or average a few
+        evenly-spaced frame probabilities.
+
         Args:
-            audio_chunk: Small audio chunk (30ms - 500ms recommended)
+            audio_chunk: Audio chunk (variable length)
             sample_rate: Sample rate
-            
+
         Returns:
             True if speech detected
         """
         if not self._initialized:
             raise RuntimeError("VAD service not initialized")
-        
-        # Convert to tensor
+
+        # Convert to 1-D float32 tensor
         if audio_chunk.dtype == np.int16:
-            tensor = torch.from_numpy(
-                audio_chunk.astype(np.float32) / 32768.0
-            )
+            audio = torch.from_numpy(audio_chunk.astype(np.float32) / 32768.0)
         else:
-            tensor = torch.from_numpy(audio_chunk.astype(np.float32))
-        
-        # Get probability
+            audio = torch.from_numpy(audio_chunk.astype(np.float32))
+
+        if audio.dim() == 0:
+            audio = audio.unsqueeze(0)
+        if audio.dim() == 1:
+            audio = audio.unsqueeze(0)  # (1, N)
+
+        frame_size = 512 if sample_rate == 16000 else 256
+        n_samples = audio.shape[1]
+
+        if n_samples < frame_size:
+            # Pad to exact frame size if the chunk is too short
+            pad = torch.zeros(1, frame_size - n_samples)
+            audio = torch.cat([audio, pad], dim=1)
+            with torch.no_grad():
+                speech_prob = self.model(audio, sample_rate).item()
+            return speech_prob > self.config.threshold
+
+        if n_samples == frame_size:
+            with torch.no_grad():
+                speech_prob = self.model(audio, sample_rate).item()
+            return speech_prob > self.config.threshold
+
+        # For variable-length chunks: average 3 evenly-spaced frame probes
+        # to avoid processing every sample (keeps latency < 10ms per chunk)
+        step = max(frame_size // 3, 64)
+        starts = [0, (n_samples - frame_size) // 2, n_samples - frame_size]
+        probs = []
         with torch.no_grad():
-            speech_prob = self.model(tensor, sample_rate).item()
-        
+            for s in starts:
+                frame = audio[:, s:min(s + frame_size, n_samples)]
+                if frame.shape[1] < frame_size:
+                    pad = torch.zeros(1, frame_size - frame.shape[1])
+                    frame = torch.cat([frame, pad], dim=1)
+                probs.append(self.model(frame, sample_rate).item())
+
+        speech_prob = sum(probs) / len(probs)
         return speech_prob > self.config.threshold
 
 

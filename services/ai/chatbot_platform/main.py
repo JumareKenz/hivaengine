@@ -1,10 +1,16 @@
 """
 HIVA Chatbot Platform — FastAPI application
 Multi-tenant chatbot lifecycle management with RAG-powered Q&A.
+
+Remediations in this file:
+  P1-2: Lower Qdrant indexing_threshold to 500 + enable scalar quantization on startup
+  P3-1: Prometheus metrics via prometheus-fastapi-instrumentator
+  P3-4: Structured JSON logging (correlation_id, latency_ms per request)
 """
 
 import asyncio
 import logging
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -17,60 +23,146 @@ from app.core.exceptions import PlatformError
 from app.core.redis_client import init_agent_redis, close_agent_redis
 from app.api.v1.router import api_router
 
-logging.basicConfig(
-    level=getattr(logging, settings.LOG_LEVEL),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+# ── Structured JSON logging (P3-4) ───────────────────────────────────────────
+from pythonjsonlogger import jsonlogger  # type: ignore[import]
+
+
+def _configure_logging() -> None:
+    """Replace the default formatter with a JSON formatter on the root logger."""
+    handler = logging.StreamHandler()
+    fmt = jsonlogger.JsonFormatter(
+        fmt="%(asctime)s %(levelname)s %(name)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+        rename_fields={"asctime": "ts", "levelname": "level", "name": "logger"},
+    )
+    handler.setFormatter(fmt)
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(getattr(logging, settings.LOG_LEVEL))
+
+
+_configure_logging()
 logger = logging.getLogger(__name__)
 
 VAULT_DEGRADED: bool = False
 
 
+async def _configure_qdrant_collections() -> None:
+    """
+    P1-2: Lower indexing_threshold to 500 on every collection so HNSW builds
+    before the collection grows to the default 10k-vector threshold.
+    P4-2: Enable int8 scalar quantization (4× memory savings, <2% accuracy loss).
+    """
+    try:
+        from qdrant_client import QdrantClient
+        from qdrant_client.models import (
+            OptimizersConfigDiff,
+            ScalarQuantization,
+            ScalarQuantizationConfig,
+            ScalarType,
+            QuantizationConfig,
+        )
+        client = QdrantClient(
+            host=settings.QDRANT_HOST,
+            port=settings.QDRANT_PORT,
+            check_compatibility=False,
+        )
+        collections = [c.name for c in client.get_collections().collections]
+        for name in collections:
+            try:
+                info = client.get_collection(name)
+                coll_dim = info.config.params.vectors.size  # type: ignore[union-attr]
+
+                # Lower indexing threshold for HNSW auto-build
+                client.update_collection(
+                    collection_name=name,
+                    optimizer_config=OptimizersConfigDiff(indexing_threshold=500),
+                )
+
+                # Enable scalar quantization only on collections matching current model dim
+                if coll_dim == settings.EMBEDDING_DIMENSION:
+                    client.update_collection(
+                        collection_name=name,
+                        quantization_config=ScalarQuantization(
+                            scalar=ScalarQuantizationConfig(
+                                type=ScalarType.INT8,
+                                always_ram=True,
+                                quantile=0.99,
+                            )
+                        ),
+                    )
+                    logger.info(
+                        "qdrant_collection_configured name=%s dim=%d indexing_threshold=500 quant=int8",
+                        name, coll_dim,
+                    )
+                else:
+                    logger.warning(
+                        "qdrant_dimension_mismatch name=%s stored_dim=%d model_dim=%d "
+                        "— collection queries will be skipped until re-indexed",
+                        name, coll_dim, settings.EMBEDDING_DIMENSION,
+                    )
+            except Exception as exc:
+                logger.warning("qdrant_collection_config_failed name=%s error=%s", name, exc)
+
+        logger.info("qdrant_startup_config done collections=%d", len(collections))
+    except Exception as exc:
+        logger.warning("qdrant_startup_config_failed (non-fatal): %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Chatbot Platform starting on port %d ...", settings.PORT)
+    logger.info("chatbot_platform_starting port=%d env=%s", settings.PORT, settings.ENVIRONMENT)
 
     if not settings.INTERNAL_BRIDGE_SECRET:
         logger.warning(
-            "INTERNAL_BRIDGE_SECRET is not set — "
-            "GET /internal/connections/*/credentials will return 503. "
-            "Set this to the same value as admin-chat INTERNAL_BRIDGE_SECRET."
+            "INTERNAL_BRIDGE_SECRET not set — "
+            "GET /internal/connections/*/credentials will return 503."
         )
 
     # Initialize pgvector extension
     try:
         await init_db()
-        logger.info("Database initialized (pgvector extension ready)")
-    except Exception as e:
-        logger.warning("Database initialization warning: %s", e)
+        logger.info("db_initialized pgvector=ready")
+    except Exception as exc:
+        logger.warning("db_init_warning error=%s", exc)
 
-    # Initialize credential encryption for org DB connections
+    # Qdrant startup configuration (P1-2, P4-2)
+    await _configure_qdrant_collections()
+
+    # Credential encryption
     try:
         from app.core.credential_crypto import init_crypto
         if settings.MASTER_ENCRYPTION_KEY:
             init_crypto(master_key_b64=settings.MASTER_ENCRYPTION_KEY)
-            logger.info("Credential crypto initialised (local HKDF mode)")
+            logger.info("credential_crypto_init mode=local_hkdf")
         elif settings.VAULT_ENABLED:
-            # Vault client will be used — init_crypto called after Vault init below
             pass
         else:
-            logger.warning(
-                "MASTER_ENCRYPTION_KEY not set and VAULT_ENABLED=false — "
-                "org DB connection feature will return 503 until configured."
-            )
+            logger.warning("MASTER_ENCRYPTION_KEY not set and VAULT_ENABLED=false")
     except Exception as exc:
-        logger.warning("Credential crypto init failed (non-fatal): %s", exc)
+        logger.warning("credential_crypto_init_failed (non-fatal): %s", exc)
 
-    # Initialize event emitter Redis (DB 4)
+    # Event emitter Redis
     try:
         from app.services.event_emitter import init_event_redis
         event_redis = init_event_redis(settings.REDIS_URL, db=settings.EVENT_REDIS_DB)
         await event_redis.ping()
-        logger.info("Event emitter Redis initialised (DB %d)", settings.EVENT_REDIS_DB)
+        logger.info("event_redis_init db=%d", settings.EVENT_REDIS_DB)
     except Exception as exc:
-        logger.warning("Event emitter Redis unavailable — event delivery degraded: %s", exc)
+        logger.warning("event_redis_unavailable — event delivery degraded: %s", exc)
 
-    # Initialize Vault Transit JWT signer
+    # Public-ask Redis
+    if settings.PUBLIC_ASK_ENABLED:
+        try:
+            from app.services.public_rate_limiter import init_public_redis
+            public_redis = init_public_redis()
+            await public_redis.ping()
+            logger.info("public_ask_redis_init db=%d", settings.PUBLIC_ASK_REDIS_DB)
+        except Exception as exc:
+            logger.warning("public_ask_redis_unavailable: %s", exc)
+
+    # Vault Transit JWT signer
     if settings.VAULT_ENABLED:
         import sys
         sys.path.insert(0, "/opt/hiva/services/ai")
@@ -80,7 +172,7 @@ async def lifespan(app: FastAPI):
         try:
             pub_key = Path(settings.JWT_PUBLIC_KEY_PATH).read_text()
         except Exception:
-            logger.warning("JWT public key not found at %s", settings.JWT_PUBLIC_KEY_PATH)
+            logger.warning("jwt_public_key_not_found path=%s", settings.JWT_PUBLIC_KEY_PATH)
         try:
             configure_vault_signer(
                 vault_addr=settings.VAULT_ADDR,
@@ -91,52 +183,42 @@ async def lifespan(app: FastAPI):
                 public_key_pem=pub_key,
                 issuer=settings.JWT_ISSUER,
             )
-            logger.info("Vault Transit signer initialized (key=%s)", settings.VAULT_TRANSIT_KEY)
+            logger.info("vault_transit_signer_init key=%s", settings.VAULT_TRANSIT_KEY)
         except Exception as exc:
             global VAULT_DEGRADED
             VAULT_DEGRADED = True
-            logger.warning("Vault connection failed — JWT issuance degraded: %s", exc)
-
-        # Note: credential encryption for org DB connections uses MASTER_ENCRYPTION_KEY
-        # (local HKDF), NOT Vault transit. The Port 8400 AppRole policy is scoped to
-        # JWT signing only and does not grant transit/encrypt for hiva-org-* keys.
+            logger.warning("vault_connection_failed — jwt_issuance_degraded: %s", exc)
     else:
-        logger.warning(
-            "VAULT_ENABLED=false — JWT issuance disabled. "
-            "Set VAULT_ENABLED=true and provide VAULT_ROLE_ID / VAULT_SECRET_ID."
-        )
+        logger.warning("VAULT_ENABLED=false — JWT issuance disabled")
 
+    # Agent Redis + session cleanup
     try:
         redis_client = init_agent_redis()
         await redis_client.ping()
-        logger.info("Agent Redis connected (DB 3)")
+        logger.info("agent_redis_connected db=3")
 
         try:
             from app.core.database import async_session as _async_session
             from sqlalchemy import text as _text
             async with _async_session() as _db:
-                _result = await _db.execute(_text(
+                _r = await _db.execute(_text(
                     "SELECT column_name FROM information_schema.columns "
                     "WHERE table_name='chatbots' AND column_name='agent_mode'"
                 ))
-                if _result.fetchone() is None:
-                    logger.warning(
-                        "agent_mode column not found — run: alembic upgrade head\n"
-                        "  Agent mode override (Layer 3) will default to 'auto' for all chatbots "
-                        "until migration is applied."
-                    )
+                if _r.fetchone() is None:
+                    logger.warning("agent_mode_column_missing — run: alembic upgrade head")
                 else:
-                    logger.info("agent_mode column confirmed in chatbots table")
-        except Exception as _col_exc:
-            logger.warning("agent_mode column check failed (non-fatal): %s", _col_exc)
+                    logger.info("agent_mode_column_confirmed")
+        except Exception as exc:
+            logger.warning("agent_mode_column_check_failed: %s", exc)
 
         from app.services.agent_engine import cleanup_expired_sessions
         asyncio.create_task(cleanup_expired_sessions(redis_client))
-        logger.info("Agent session cleanup task started (30-minute interval)")
+        logger.info("agent_session_cleanup_started interval=30min")
     except Exception as exc:
-        logger.warning("Agent Redis unavailable — agentic sessions disabled: %s", exc)
+        logger.warning("agent_redis_unavailable — agentic sessions disabled: %s", exc)
 
-    # Start event retry background task
+    # Event retry loop
     try:
         from app.services.event_emitter import run_event_retry_loop
         asyncio.create_task(
@@ -146,22 +228,24 @@ async def lifespan(app: FastAPI):
                 max_retries=settings.EVENT_MAX_RETRIES,
             )
         )
-        logger.info(
-            "Connection event retry loop started (interval=%ds)",
-            settings.EVENT_RETRY_INTERVAL_SECONDS,
-        )
+        logger.info("event_retry_loop_started interval=%ds", settings.EVENT_RETRY_INTERVAL_SECONDS)
     except Exception as exc:
-        logger.warning("Event retry loop failed to start (non-fatal): %s", exc)
+        logger.warning("event_retry_loop_start_failed: %s", exc)
 
     yield
 
-    logger.info("Chatbot Platform shutting down ...")
+    logger.info("chatbot_platform_shutting_down")
     await close_agent_redis()
-    try:
-        from app.services.event_emitter import close_event_redis
-        await close_event_redis()
-    except Exception:
-        pass
+    for cleanup_fn in (
+        ("app.services.event_emitter", "close_event_redis"),
+        ("app.services.public_rate_limiter", "close_public_redis"),
+    ):
+        try:
+            import importlib
+            mod = importlib.import_module(cleanup_fn[0])
+            await getattr(mod, cleanup_fn[1])()
+        except Exception:
+            pass
 
 
 app = FastAPI(
@@ -171,7 +255,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Middleware (order matters: last added = first executed)
+# ── Prometheus metrics (P3-1) ─────────────────────────────────────────────────
+try:
+    from prometheus_fastapi_instrumentator import Instrumentator  # type: ignore[import]
+    Instrumentator(
+        should_group_status_codes=True,
+        should_ignore_untemplated=True,
+        should_respect_env_var=False,
+        excluded_handlers=["/metrics", "/health"],
+    ).instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)
+    logger.info("prometheus_metrics_exposed endpoint=/metrics")
+except ImportError:
+    logger.warning("prometheus-fastapi-instrumentator not installed — /metrics unavailable")
+
+# Middleware (last added = first executed)
 from app.middleware.request_logger import RequestLoggerMiddleware
 from app.middleware.rate_limiter import RateLimitMiddleware
 
@@ -188,9 +285,11 @@ app.add_middleware(
 # Routers
 app.include_router(api_router)
 
-# Internal service-to-service router — NOT under /api/v1/, NOT proxied by nginx
 from app.api.internal.credentials import router as internal_router
 app.include_router(internal_router)
+
+from app.api.public.ask import router as public_ask_router
+app.include_router(public_ask_router)
 
 
 @app.middleware("http")

@@ -56,21 +56,23 @@ class PlatformSettings(BaseSettings):
     # Migration window: accept legacy UUID bearer tokens until this ISO date
     JWT_UUID_COMPAT_UNTIL: str = "2026-03-18"
 
-    # LLM Configuration (Groq primary, RunPod fallback, Ollama local)
-    GROQ_API_KEY: str = Field(default="", description="Groq API key")
-    GROQ_API_URL: str = "https://api.groq.com/openai/v1"
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    # LLM Configuration (Groq primary, RunPod fallback)
+    OPENROUTER_API_KEY: str = Field(default="", description="Groq API key")
+    OPENROUTER_BASE_URL: str = "https://api.groq.com/openai/v1"
+    OPENROUTER_MODEL: str = "openai/gpt-oss-120b"
+
+    # Deprecated Groq legacy aliases — kept as fallback aliases
+    GROQ_API_KEY: str = Field(default="", description="Deprecated: use OPENROUTER_API_KEY")
+    GROQ_API_URL: str = "https://api.groq.com/openai/v1"  # Deprecated alias
+    GROQ_MODEL: str = "openai/gpt-oss-120b"  # Deprecated alias
 
     RUNPOD_API_URL: str = Field(default="", description="RunPod serverless endpoint")
     RUNPOD_API_KEY: str = Field(default="", description="RunPod API key")
     RUNPOD_MODEL: str = "Qwen/Qwen2.5-7B-Instruct"
 
-    OLLAMA_API_URL: str = "http://localhost:11434"
-    OLLAMA_MODEL: str = "llama3.2:3b"
-
-    # Embedding
-    EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
-    EMBEDDING_DIMENSION: int = 384
+    # Embedding — upgraded to bge-base-en-v1.5 (768-dim, +~8% MTEB recall vs small)
+    EMBEDDING_MODEL: str = "BAAI/bge-base-en-v1.5"
+    EMBEDDING_DIMENSION: int = 768
 
     # RAG defaults
     DEFAULT_TEMPERATURE: float = 0.1
@@ -87,6 +89,50 @@ class PlatformSettings(BaseSettings):
     MAX_UPLOAD_SIZE_MB: int = 50
     CHUNK_SIZE: int = 1200
     CHUNK_OVERLAP: int = 150
+
+    # Semantic Chunking (Priority 4)
+    ENABLE_SEMANTIC_CHUNKING: bool = Field(
+        default=True,
+        description="Enable semantic chunking with intelligent boundary detection",
+    )
+    SEMANTIC_CHUNK_TARGET_TOKENS: int = 512  # Target ~512 tokens per chunk
+    SEMANTIC_CHUNK_MAX_TOKENS: int = 1024   # Maximum before forced split
+    SEMANTIC_SIMILARITY_THRESHOLD: float = 0.75  # Cosine similarity for topic breaks
+
+    # Reranking
+    ENABLE_RERANKING: bool = Field(
+        default=True,
+        description="Enable cross-encoder reranking (BAAI/bge-reranker-v2-m3)",
+    )
+    RERANKER_MODEL: str = "BAAI/bge-reranker-v2-m3"
+
+    # HyDE: embed a hypothetical answer instead of the raw query (P4)
+    ENABLE_HYDE: bool = Field(
+        default=True,
+        description="Hypothetical Document Embedding: generate a short hypothetical answer "
+                    "and embed that for retrieval instead of the raw query.",
+    )
+
+    # NLI-Based Grounding — re-enabled (was incorrectly disabled in .env)
+    ENABLE_NLI_GROUNDING: bool = Field(
+        default=True,
+        description="Enable NLI-based grounding verification (semantic entailment)",
+    )
+    NLI_MODEL: str = "cross-encoder/nli-deberta-v3-base"  # Efficient NLI model
+    NLI_ENTAILMENT_THRESHOLD: float = 0.65  # Minimum entailment score
+    NLI_BATCH_SIZE: int = 4  # Batch size for efficiency
+
+    # Adaptive retrieval weights - rebalance when keyword match is strong
+    ADAPTIVE_RETRIEVAL_WEIGHTS: bool = Field(
+        default=True,
+        description="Enable adaptive rebalancing of dense/sparse weights when tsvector top score > 0.5",
+    )
+
+    # Keyword champion RRF - guarantee high-keyword matches in top 3
+    KEYWORD_CHAMPION_RRF: bool = Field(
+        default=True,
+        description="Enable keyword champion rule: chunks with tsvector score > 0.5 guaranteed in top 3",
+    )
 
     # Rate limiting
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 60
@@ -145,6 +191,111 @@ class PlatformSettings(BaseSettings):
         default=None,
         description="Shared secret for internal endpoints (/internal/*). "
                     "Must match the value set in admin-chat .env.",
+    )
+
+    # Voice service (Port 8500)
+    VOICE_SERVICE_URL: str = Field(
+        default="http://localhost:8500",
+        description="Internal base URL for Port 8500 (voice service). "
+                    "Used for the WS proxy and config endpoint.",
+    )
+
+    # WhatsApp Business Cloud API
+    WHATSAPP_ACCESS_TOKEN: str = Field(
+        default="",
+        description="Permanent system user access token from Meta Business Manager",
+    )
+    WHATSAPP_PHONE_NUMBER_ID: str = Field(
+        default="",
+        description="WhatsApp Phone Number ID from Meta API Setup page",
+    )
+    WHATSAPP_VERIFY_TOKEN: str = Field(
+        default="",
+        description="Webhook verify token set in Meta dashboard (any string you choose)",
+    )
+    WHATSAPP_APP_SECRET: str = Field(
+        default="",
+        description="App Secret from Meta App Dashboard → Basic Settings (for HMAC verification)",
+    )
+    WHATSAPP_CLINICAL_CHATBOT_SLUG: str = Field(
+        default="",
+        description="Chatbot slug for clinical keyword fast-path routing (skips menu for urgent queries)",
+    )
+    WHATSAPP_SESSION_TTL_SECONDS: int = Field(
+        default=21600,
+        description="How long a WhatsApp routing session persists without activity (default 6 hours)",
+    )
+
+    # WhatsApp Admin Chat (NL-to-SQL via Port 8001)
+    WHATSAPP_ADMIN_STATES: str = Field(
+        default="Osun,Zamfara,Rivers,Kogi,Adamawa,FCT,Kaduna,Kano,Sokoto",
+        description="Comma-separated list of state names shown in the admin state-selection menu",
+    )
+    WHATSAPP_ADMIN_AUTH_TTL_SECONDS: int = Field(
+        default=300,
+        description="Seconds the state-selection prompt stays open before expiring (default 5 min)",
+    )
+    WHATSAPP_ADMIN_PASSWORD: str = Field(
+        default="",
+        description="Plaintext admin password for WhatsApp admin chat authentication (set in .env)",
+    )
+    WHATSAPP_ADMIN_SESSION_TTL_SECONDS: int = Field(
+        default=3600,
+        description="How long an authenticated admin WhatsApp session stays active (default 1 hour)",
+    )
+    ADMIN_CHAT_API_KEY: str = Field(
+        default="",
+        description="X-API-Key for Port 8001 admin query endpoint",
+    )
+
+    # Public Ask Gateway (ai.hiva.chat/ask) — unauthenticated public endpoints
+    PUBLIC_ASK_ENABLED: bool = Field(
+        default=True,
+        description="Master switch for the /api/public/ask/* gateway. "
+                    "Set to false to return 503 on all public-ask routes.",
+    )
+    PUBLIC_ASK_REDIS_DB: int = Field(
+        default=6,
+        description="Redis DB index for public-gateway rate limiting + sessions. "
+                    "Isolated from agent DB 3 so abuse cannot evict live sessions.",
+    )
+    PUBLIC_ASK_RATE_PER_MIN: int = Field(
+        default=20,
+        description="Max public-ask requests per IP per minute.",
+    )
+    PUBLIC_ASK_RATE_PER_DAY: int = Field(
+        default=200,
+        description="Max public-ask requests per IP per day.",
+    )
+    PUBLIC_ASK_SESSION_TTL_SECONDS: int = Field(
+        default=1800,
+        description="TTL for public-ask multi-turn session context (default 30 min).",
+    )
+    PUBLIC_ASK_MAX_TURNS: int = Field(
+        default=20,
+        description="Max turns retained per public-ask session (LIFO cap).",
+    )
+
+    # HIP Database (Read-Only) — Shared claims database for vetting service
+    HIP_DB_HOST: str = Field(
+        default="claimify-api.hayokmedicare.ng",
+        description="HIP MySQL database host",
+    )
+    HIP_DB_PORT: int = Field(
+        default=3306,
+        description="HIP MySQL database port",
+    )
+    HIP_DB_NAME: str = Field(
+        default="hip",
+        description="HIP MySQL database name",
+    )
+    HIP_DB_USER: str = Field(
+        default="hipnanle",
+        description="HIP MySQL database user",
+    )
+    HIP_DB_PASSWORD: str = Field(
+        default="",
+        description="HIP MySQL database password",
     )
 
     @field_validator("PLATFORM_ADMIN_KEY", mode="after")

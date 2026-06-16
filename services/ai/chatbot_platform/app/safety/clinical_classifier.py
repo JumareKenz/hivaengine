@@ -40,7 +40,7 @@ _PAT_SYMPTOMS = re.compile(
 )
 
 _PAT_EMERGENCY = re.compile(
-    r"\b(emergency|urgent|critical|immediately|help|gaggawa|pajawiri)\b",
+    r"\b(emergency|urgent|critical|immediately|gaggawa|pajawiri)\b",
     re.IGNORECASE,
 )
 

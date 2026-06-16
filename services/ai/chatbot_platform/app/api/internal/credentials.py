@@ -157,3 +157,45 @@ async def get_credentials(
         password=plain["password"],
         ssl_mode=row.ssl_mode or "prefer",
     )
+
+
+# ── GET /internal/connections/list ────────────────────────────────────────────
+
+@router.get(
+    "/connections/list",
+    summary="[INTERNAL] List all non-revoked connections (metadata only, no credentials)",
+    include_in_schema=False,
+)
+async def list_connections_internal(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Return metadata (never credentials) for all non-revoked connections.
+    Called by Port 8001's POST /internal/connections/resync-all to recover
+    missed sync events when Port 8001 was down during connection creation.
+    """
+    _require_internal(request)
+
+    result = await db.execute(
+        select(
+            OrgDbConnection.id,
+            OrgDbConnection.org_id,
+            OrgDbConnection.db_type,
+            OrgDbConnection.display_name,
+            OrgDbConnection.is_primary,
+            OrgDbConnection.status,
+        ).where(OrgDbConnection.status != "revoked")
+    )
+    rows = result.all()
+    return [
+        {
+            "connection_id": str(r.id),
+            "org_id": str(r.org_id),
+            "db_type": r.db_type,
+            "display_name": r.display_name,
+            "is_primary": r.is_primary,
+            "status": r.status,
+        }
+        for r in rows
+    ]

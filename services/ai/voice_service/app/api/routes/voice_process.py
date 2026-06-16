@@ -27,7 +27,7 @@ logger = logging.getLogger("hiva.voice.process")
 router = APIRouter()
 
 
-def _voice_clean(text: str, max_chars: int = 2500) -> str:
+def _voice_clean(text: str, max_chars: int = 800) -> str:
     """
     Prepare NLP answer for TTS: strip markdown formatting, then truncate at
     the nearest sentence boundary within max_chars.
@@ -60,19 +60,10 @@ def _voice_clean(text: str, max_chars: int = 2500) -> str:
     return (text[:idx] + '...').strip() if idx > 0 else text[:max_chars]
 
 
-# ── Feature flag guard (inline — avoids cross-package import) ─────────────────
-
-def _flag(name: str, default: bool = False) -> bool:
-    val = os.getenv(name, "").strip().lower()
-    if val in ("1", "true", "yes", "on"):
-        return True
-    if val in ("0", "false", "no", "off"):
-        return False
-    return default
-
+# ── Feature flag guard ────────────────────────────────────────────────────────
 
 async def _require_voice_enabled() -> None:
-    if not _flag("VOICE_ENABLED", False):
+    if not get_settings().ENABLED:
         raise HTTPException(status_code=404, detail="Not found")
 
 
@@ -95,8 +86,58 @@ async def _require_voice_models_ready() -> None:
 
 
 async def _require_test_ui_enabled() -> None:
-    if not _flag("VOICE_TEST_UI_ENABLED", True):
+    if not get_settings().TEST_UI_ENABLED:
         raise HTTPException(status_code=404, detail="Not found")
+
+
+# ── POST /api/voice/transcribe ────────────────────────────────────────────────
+
+@router.post(
+    "/transcribe",
+    dependencies=[Depends(_require_voice_enabled), Depends(_require_voice_models_ready)],
+    summary="Speech-to-text only (no NLP, no TTS)",
+)
+async def voice_transcribe(
+    audio: UploadFile = File(..., description="Audio file (ogg/opus, wav, mp3, m4a)"),
+    language: Optional[str] = Form(None, description="ISO 639-1 language hint"),
+):
+    """
+    Transcribe audio and return the text. No NLP, no TTS.
+
+    Used by other services (e.g. WhatsApp voice notes) that run their own
+    downstream routing and only need speech recognition.
+
+    An empty transcript is NOT an error — the response returns
+    ``{"transcript": "", "error": "empty"}`` so the caller can decide how to
+    react (typically: ask the user to re-record).
+    """
+    try:
+        audio_bytes = await audio.read()
+    except Exception as exc:
+        logger.error("transcribe: failed to read upload: %s", exc)
+        raise HTTPException(status_code=400, detail="Could not read uploaded audio.")
+
+    if not audio_bytes:
+        return {
+            "transcript": "",
+            "detected_language": language or "en",
+            "duration_ms": 0,
+            "processing_ms": 0,
+            "error": "empty_upload",
+        }
+
+    t0 = time.monotonic()
+    stt = await transcribeAudio(audio_bytes, hint_language=language)
+    proc_ms = int((time.monotonic() - t0) * 1000)
+
+    transcript = (stt.get("text") or "").strip()
+    return {
+        "transcript": transcript,
+        "detected_language": stt.get("language") or language or "en",
+        "duration_ms": stt.get("duration_ms", 0),
+        "processing_ms": stt.get("processing_ms", proc_ms),
+        "error": stt.get("error") or ("empty" if not transcript else None),
+    }
 
 
 # ── POST /api/voice/process ───────────────────────────────────────────────────
@@ -249,36 +290,32 @@ async def voice_health():
     Probe cloud STT and TTS providers and report connectivity + latency.
 
     Cloud-only mode: no local model file checks.
-    Probes: Groq Whisper, ElevenLabs, Google Cloud TTS (if credentials present), gTTS.
+    Probes: OpenRouter/Groq/OpenAI Whisper (STT chain), ElevenLabs, Google Cloud TTS (if credentials present), gTTS.
 
     Always returns HTTP 200.  Check ``providers.*.ok`` for individual status.
     """
     settings = get_settings()
     results: dict[str, dict] = {}
 
-    # ── Groq Whisper ──────────────────────────────────────────────────────────
-    t0 = time.monotonic()
-    groq_key = (
-        os.getenv("VOICE_GROQ_API_KEY", "") or os.getenv("GROQ_API_KEY", "")
-        or settings.GROQ_API_KEY
-    )
-    if groq_key:
+    # ── STT — OpenRouter (primary) → Groq → OpenAI; report the active one ──────
+    _stt_candidates = [
+        ("openrouter_stt", os.getenv("VOICE_OPENROUTER_API_KEY", "") or os.getenv("OPENROUTER_API_KEY", "") or getattr(settings, "OPENROUTER_API_KEY", ""), "https://openrouter.ai/api/v1/models"),
+        ("groq_stt",       os.getenv("VOICE_GROQ_API_KEY", "")       or os.getenv("GROQ_API_KEY", "")       or settings.GROQ_API_KEY,                        "https://api.groq.com/openai/v1/models"),
+        ("openai_stt",     os.getenv("VOICE_OPENAI_API_KEY", "")      or os.getenv("OPENAI_API_KEY", "")      or settings.OPENAI_API_KEY,                       "https://api.openai.com/v1/models"),
+    ]
+    for _label, _key, _url in _stt_candidates:
+        t0 = time.monotonic()
+        if not _key:
+            continue
         try:
             async with httpx.AsyncClient(timeout=3.0) as c:
-                r = await c.get(
-                    "https://api.groq.com/openai/v1/models",
-                    headers={"Authorization": f"Bearer {groq_key}"},
-                )
-            groq_ok, groq_detail = r.status_code < 500, f"HTTP {r.status_code}"
+                r = await c.get(_url, headers={"Authorization": f"Bearer {_key}"})
+            _ok, _detail = r.status_code < 500, f"HTTP {r.status_code}"
         except Exception as exc:
-            groq_ok, groq_detail = False, str(exc)
-    else:
-        groq_ok, groq_detail = False, "no api key"
-    results["groq_stt"] = {
-        "ok": groq_ok,
-        "latency_ms": int((time.monotonic() - t0) * 1000),
-        "detail": groq_detail,
-    }
+            _ok, _detail = False, str(exc)
+        results[_label] = {"ok": _ok, "latency_ms": int((time.monotonic() - t0) * 1000), "detail": _detail}
+        if _ok:
+            break  # report only the active provider
 
     # ── ElevenLabs ────────────────────────────────────────────────────────────
     t0 = time.monotonic()

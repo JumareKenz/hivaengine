@@ -41,7 +41,7 @@ class DatabaseSettings(BaseSettings):
     # Qdrant (Vector Database)
     qdrant_host: str = Field(default="localhost", alias="QDRANT_HOST")
     qdrant_port: int = Field(default=6333, alias="QDRANT_PORT")
-    qdrant_collection: str = Field(default="clinical_pph", alias="QDRANT_COLLECTION")
+    qdrant_collection: str = Field(default="providers", alias="QDRANT_COLLECTION")
     
     @property
     def postgres_url(self) -> str:
@@ -127,11 +127,16 @@ class SecuritySettings(BaseSettings):
 
 class LLMSettings(BaseSettings):
     """LLM and AI service settings"""
-    
-    # Groq API
+
+    # Groq API (primary)
+    openrouter_api_key: Optional[str] = Field(default=None, alias="OPENROUTER_API_KEY")
+    openrouter_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="OPENROUTER_BASE_URL")
+    openrouter_model: str = Field(default="openai/gpt-oss-120b", alias="OPENROUTER_MODEL")
+
+    # Deprecated Groq legacy aliases — kept as fallback aliases
     groq_api_key: Optional[str] = Field(default=None, alias="GROQ_API_KEY")
     groq_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="GROQ_BASE_URL")
-    groq_model: str = Field(default="llama-3.1-70b-versatile", alias="GROQ_MODEL")
+    groq_model: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL")
     
     # RunPod (optional)
     runpod_api_key: Optional[str] = Field(default=None, alias="RUNPOD_API_KEY")
@@ -254,8 +259,8 @@ class HIVASettings(BaseSettings):
             errors.append("Either JWT_PUBLIC_KEY_PATH or JWT_SECRET_KEY_LEGACY must be set")
         
         # Check LLM configuration
-        if not self.llm.groq_api_key:
-            errors.append("GROQ_API_KEY is required for LLM functionality")
+        if not (self.llm.openrouter_api_key or self.llm.groq_api_key):
+            errors.append("OPENROUTER_API_KEY is required for LLM functionality")
         
         return errors
     

@@ -1,6 +1,5 @@
 """
-LLM client with Groq → RunPod → Ollama failover chain.
-Adapted from providers_rag/generator.py lines 194-274.
+LLM client with Groq → RunPod failover chain.
 """
 
 import logging
@@ -49,48 +48,26 @@ async def _call_openai_compatible(
     return ""
 
 
-async def _call_ollama(
-    api_url: str,
-    model: str,
-    messages: List[Dict],
-    temperature: float,
-) -> str:
-    """Call Ollama API."""
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-        "options": {"temperature": temperature},
-    }
-    endpoint = f"{api_url.rstrip('/')}/api/chat"
-
-    async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
-        response = await client.post(endpoint, json=payload, headers={"Content-Type": "application/json"})
-        if response.status_code != 200:
-            raise LLMError(f"Ollama returned {response.status_code}: {response.text[:300]}")
-        data = response.json()
-
-    return (data.get("message", {}).get("content") or "").strip()
-
-
 async def call_llm(
     messages: List[Dict],
     temperature: float = 0.1,
     max_tokens: int = 1024,
 ) -> str:
     """
-    Call LLM with Groq → RunPod → Ollama failover chain.
+    Call LLM with Groq → RunPod failover chain.
     Returns the generated text.
     """
     errors = []
 
     # 1. Try Groq
-    if settings.GROQ_API_KEY:
+    openrouter_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
+    if openrouter_key:
         try:
-            base = settings.GROQ_API_URL.rstrip("/")
+            base = settings.OPENROUTER_BASE_URL.rstrip("/")
             endpoint = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+            model = settings.OPENROUTER_MODEL or settings.GROQ_MODEL
             return await _call_openai_compatible(
-                endpoint, settings.GROQ_API_KEY, settings.GROQ_MODEL,
+                endpoint, openrouter_key, model,
                 messages, temperature, max_tokens,
             )
         except Exception as e:
@@ -107,16 +84,6 @@ async def call_llm(
                 messages, temperature, max_tokens,
             )
         except Exception as e:
-            logger.warning("RunPod failed, trying Ollama: %s", e)
             errors.append(f"RunPod: {e}")
-
-    # 3. Try Ollama (local fallback)
-    try:
-        return await _call_ollama(
-            settings.OLLAMA_API_URL, settings.OLLAMA_MODEL,
-            messages, temperature,
-        )
-    except Exception as e:
-        errors.append(f"Ollama: {e}")
 
     raise LLMError("All LLM providers failed: " + "; ".join(errors))

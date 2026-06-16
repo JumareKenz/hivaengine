@@ -74,8 +74,9 @@ class VoiceSettings(BaseSettings):
     CHATBOT_SLUG: str = "hiva-medichat"
 
     # ── Cloud STT ──────────────────────────────────────────────────────────────
-    GROQ_API_KEY: str = ""          # primary  (whisper-large-v3-turbo, ~1-2s)
-    OPENAI_API_KEY: str = ""        # fallback (whisper-1, ~2-4s)
+    OPENROUTER_API_KEY: str = ""    # primary  (openai/whisper-large-v3-turbo via OpenRouter)
+    GROQ_API_KEY: str = ""          # secondary (whisper-large-v3-turbo, ~1-2s)
+    OPENAI_API_KEY: str = ""        # fallback  (whisper-1, ~2-4s)
 
     # ── Cloud TTS ──────────────────────────────────────────────────────────────
     # ElevenLabs: primary for English (true streaming, ~200ms first chunk)
@@ -83,6 +84,10 @@ class VoiceSettings(BaseSettings):
     # Google Cloud TTS: primary for Nigerian languages (ha/yo/ig/pcm)
     # Auth via GOOGLE_APPLICATION_CREDENTIALS or GOOGLE_APPLICATION_CREDENTIALS_JSON
     # (not prefixed with VOICE_ — standard GCP env vars)
+
+    # ── Feature flags ─────────────────────────────────────────────────────────
+    ENABLED: bool = False           # VOICE_ENABLED — gates /api/voice/process
+    TEST_UI_ENABLED: bool = True    # VOICE_TEST_UI_ENABLED — gates /api/voice/test
 
     # ── Rate limiting ──────────────────────────────────────────────────────────
     RATE_LIMIT_WS_PER_MINUTE: int = 10  # new WebSocket connections per user per minute

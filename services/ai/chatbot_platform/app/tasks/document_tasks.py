@@ -1,12 +1,21 @@
-"""Celery tasks for document processing with full RAG pipeline."""
+"""
+Celery tasks for document processing — full RAG pipeline.
+
+Fixes applied:
+  F1d : SHA-256 point IDs in Qdrant (not MD5)
+  F9  : INDEXING_PARTIAL status when Qdrant write fails
+  F10 : DOCX table extraction
+  F13 : Batch sentence embedding in semantic chunker
+  P4-4: Dual-write path — every document written to BOTH pgvector AND Qdrant
+  P4-5: XLSX / PPTX extraction
+  P3-4: Celery max_retries=3 with exponential backoff on Qdrant write failures
+"""
 
 import asyncio
 import hashlib
-import io
 import logging
 import time
 from pathlib import Path
-from typing import Optional
 
 from celery_app import celery
 
@@ -14,16 +23,13 @@ logger = logging.getLogger(__name__)
 
 
 def _run_async(coro):
-    """Run an async function from a sync Celery task.
+    """Run an async coroutine from a synchronous Celery task.
 
-    Disposes the inherited asyncpg connection pool before creating a fresh
-    event loop so forked worker processes don't get "Future attached to a
-    different loop" errors.
+    Disposes the inherited asyncpg pool before creating a new event loop
+    so forked workers don't get 'Future attached to a different loop' errors.
     """
     from app.core.database import engine
-    # Drop parent-process connections; new ones will bind to the new loop.
     engine.sync_engine.dispose(close=False)
-
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
@@ -32,73 +38,99 @@ def _run_async(coro):
         loop.close()
 
 
-@celery.task(name="app.tasks.document_tasks.process_document_task", bind=True, max_retries=3)
-def process_document_task(self, document_id: str, file_path: str, chatbot_id: str, 
+# ---------------------------------------------------------------------------
+# Main processing task
+# ---------------------------------------------------------------------------
+
+@celery.task(
+    name="app.tasks.document_tasks.process_document_task",
+    bind=True,
+    max_retries=3,
+    default_retry_delay=60,
+)
+def process_document_task(self, document_id: str, file_path: str, chatbot_id: str,
                           org_id: str, metadata: dict):
     """
     Process an uploaded document through the full RAG pipeline.
-    
-    Pipeline: scan → parse → chunk → embed → index
+
+    Pipeline:  scan → parse → front-matter strip → FAQ extract → chunk
+               → embed → pgvector (dual-write) → Qdrant (dual-write) → status
     """
     from sqlalchemy import select
+    from sqlalchemy import text as sa_text
     from app.core.database import async_session
     from app.models.document import Document, DocumentStatus, DocumentChunk
+    from app.services.document_processor import (
+        extract_text, strip_front_matter, extract_faq_content, chunk_text,
+    )
     from app.services.embedding_service import embed_texts
     from app.core.config import settings
-    
+
     async def _process():
         async with async_session() as db:
-            # Get document record
             result = await db.execute(select(Document).where(Document.id == document_id))
             document = result.scalar_one_or_none()
             if not document:
-                logger.error("Document %s not found", document_id)
+                logger.error("document_not_found id=%s", document_id)
                 return
-            
+
             start_time = time.time()
-            chunk_count = 0
-            
+
             try:
-                # Update status to processing
                 document.status = DocumentStatus.PROCESSING
                 await db.commit()
-                
-                # Step 1: Parse document based on file type
-                logger.info("Parsing document %s from %s", document_id, file_path)
-                text_content = await _parse_document(file_path, document.content_type)
-                
-                if not text_content or len(text_content.strip()) == 0:
+
+                # Step 1 — Parse
+                file_bytes = Path(file_path).read_bytes()
+                full_text, page_count = extract_text(file_bytes, document.content_type)
+                if not full_text.strip():
                     raise ValueError("No text content extracted from document")
-                
-                # Step 2: Semantic chunking
-                logger.info("Chunking document %s", document_id)
-                chunks = _chunk_document(
-                    text_content, 
-                    chunk_size=settings.CHUNK_SIZE,
-                    overlap=settings.CHUNK_OVERLAP
-                )
-                
-                # Step 3: Generate embeddings
-                logger.info("Generating embeddings for %d chunks", len(chunks))
-                embeddings = embed_texts(chunks)  # returns (N, 384) ndarray
-                
-                # Step 4: Store chunks in database with embeddings
-                logger.info("Storing %d chunks in database", len(chunks))
-                for i, (chunk_text, embedding) in enumerate(zip(chunks, embeddings)):
-                    chunk = DocumentChunk(
+
+                # Step 2 — Front-matter strip
+                full_text = strip_front_matter(full_text, filename=document.filename)
+                if not full_text.strip():
+                    raise ValueError("No text remained after front-matter filtering")
+
+                # Step 3 — FAQ extraction
+                faq_chunks, faq_meta = extract_faq_content(full_text)
+                if faq_meta["is_faq"] and faq_meta["pairs_found"] > 0:
+                    import re
+                    remaining = full_text
+                    for pair in faq_chunks:
+                        if "faq_data" in pair:
+                            q = re.escape(pair["faq_data"]["question"].strip())
+                            a = re.escape(pair["faq_data"]["answer"].strip()[:200])
+                            remaining = re.sub(q, "", remaining, count=1)
+                            remaining = re.sub(a, "", remaining, count=1)
+                    regular = chunk_text(remaining) if remaining.strip() else []
+                    chunks = faq_chunks + regular
+                    for i, c in enumerate(chunks):
+                        c["chunk_index"] = i
+                else:
+                    chunks = chunk_text(full_text)
+
+                if not chunks:
+                    raise ValueError("No chunks generated")
+
+                # Step 4 — Embed (batch, single call)
+                chunk_texts_list = [c["content"] for c in chunks]
+                embeddings = embed_texts(chunk_texts_list)
+
+                # Step 5 — pgvector dual-write (P4-4)
+                for chunk_data, embedding in zip(chunks, embeddings):
+                    db_chunk = DocumentChunk(
                         document_id=document_id,
                         chatbot_id=chatbot_id,
-                        chunk_index=i,
-                        content=chunk_text,
-                        embedding=embedding.tolist(),  # pgvector needs a plain list
+                        chunk_index=chunk_data["chunk_index"],
+                        content=chunk_data["content"],
+                        embedding=embedding.tolist(),
+                        section_heading=chunk_data.get("section_heading"),
                     )
-                    db.add(chunk)
-                    chunk_count += 1
+                    db.add(db_chunk)
 
                 await db.flush()
 
-                # Populate tsvector for BM25 sparse retrieval (critical for hybrid search)
-                from sqlalchemy import text as sa_text
+                # Populate tsvector for BM25
                 await db.execute(
                     sa_text("""
                         UPDATE document_chunks
@@ -108,325 +140,289 @@ def process_document_task(self, document_id: str, file_path: str, chatbot_id: st
                     {"doc_id": document_id},
                 )
 
-                # Step 5: Index in Qdrant for vector search
-                logger.info("Indexing chunks in Qdrant collection state_%s", org_id)
-                await _index_in_qdrant(
-                    org_id=org_id,
-                    chatbot_id=chatbot_id,
-                    document_id=document_id,
-                    chunks=chunks,
-                    embeddings=embeddings
+                # Step 6 — Qdrant dual-write (P4-4) with INDEXING_PARTIAL on failure (F9)
+                qdrant_ok = False
+                try:
+                    await _index_in_qdrant(
+                        org_id=org_id,
+                        chatbot_id=chatbot_id,
+                        document_id=document_id,
+                        chunks=chunks,
+                        embeddings=embeddings,
+                    )
+                    qdrant_ok = True
+                except Exception as qdrant_err:
+                    logger.error(
+                        "qdrant_write_failed doc=%s org=%s error=%s",
+                        document_id, org_id, qdrant_err,
+                    )
+
+                processing_ms = int((time.time() - start_time) * 1000)
+                final_status = (
+                    DocumentStatus.READY if qdrant_ok else DocumentStatus.INDEXING_PARTIAL
                 )
-                
-                # Update document status
-                processing_time = int((time.time() - start_time) * 1000)
-                document.status = DocumentStatus.READY
-                document.chunk_count = chunk_count
-                document.processing_time_ms = processing_time
+                document.status = final_status
+                document.chunk_count = len(chunks)
+                document.page_count = page_count
+                document.processing_time_ms = processing_ms
                 await db.commit()
 
                 logger.info(
-                    "Document %s processed successfully: %d chunks in %dms",
-                    document_id, chunk_count, processing_time
+                    "document_processed id=%s chunks=%d ms=%d status=%s faq=%s",
+                    document_id, len(chunks), processing_ms, final_status.value,
+                    faq_meta.get("is_faq"),
                 )
 
-                # Clean up temp file only after full success (keep it for retries)
+                # Clean up temp file after full success
                 try:
                     Path(file_path).unlink(missing_ok=True)
-                except Exception as e:
-                    logger.warning("Failed to clean up temp file %s: %s", file_path, e)
+                except Exception as exc:
+                    logger.warning("temp_file_cleanup_failed path=%s error=%s", file_path, exc)
 
-            except Exception as e:
-                logger.exception("Document processing failed for %s", document_id)
+            except Exception as exc:
+                logger.exception("document_processing_failed id=%s", document_id)
                 document.status = DocumentStatus.FAILED
-                document.error_message = str(e)[:500]
+                document.error_message = str(exc)[:500]
                 await db.commit()
                 raise
-    
+
     try:
         _run_async(_process())
     except Exception as exc:
-        logger.error("Document processing failed for %s: %s", document_id, exc)
-        raise self.retry(exc=exc, countdown=60)
+        logger.error("document_task_failed id=%s attempt=%d error=%s",
+                     document_id, self.request.retries, exc)
+        # Exponential backoff: 60s, 120s, 240s
+        raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries))
 
 
-async def _parse_document(file_path: str, content_type: str) -> str:
-    """Parse document and extract text content."""
-    path = Path(file_path)
-    
-    if not path.exists():
-        raise FileNotFoundError(f"File not found: {file_path}")
-    
-    suffix = path.suffix.lower()
-    
-    try:
-        if suffix == '.pdf' or 'pdf' in content_type:
-            return await _parse_pdf(file_path)
-        elif suffix in ['.docx', '.doc'] or 'word' in content_type:
-            return await _parse_docx(file_path)
-        elif suffix in ['.txt', '.md', '.rst'] or 'text' in content_type:
-            return await _parse_text(file_path)
-        elif suffix in ['.html', '.htm'] or 'html' in content_type:
-            return await _parse_html(file_path)
-        else:
-            # Try text extraction as fallback
-            return await _parse_text(file_path)
-    except Exception as e:
-        logger.error("Failed to parse %s: %s", file_path, e)
-        raise ValueError(f"Unsupported or corrupted file format: {e}")
-
-
-async def _parse_pdf(file_path: str) -> str:
-    """Parse PDF using PyMuPDF."""
-    import fitz  # PyMuPDF
-    
-    text_parts = []
-    with fitz.open(file_path) as doc:
-        for page in doc:
-            text_parts.append(page.get_text())
-    
-    return "\n\n".join(text_parts)
-
-
-async def _parse_docx(file_path: str) -> str:
-    """Parse DOCX using python-docx."""
-    from docx import Document
-    
-    doc = Document(file_path)
-    text_parts = []
-    
-    for para in doc.paragraphs:
-        if para.text.strip():
-            text_parts.append(para.text)
-    
-    # Also extract text from tables
-    for table in doc.tables:
-        for row in table.rows:
-            row_text = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-            if row_text:
-                text_parts.append(" | ".join(row_text))
-    
-    return "\n\n".join(text_parts)
-
-
-async def _parse_text(file_path: str) -> str:
-    """Parse plain text file."""
-    encodings = ['utf-8', 'latin-1', 'cp1252', 'iso-8859-1']
-    
-    for encoding in encodings:
-        try:
-            with open(file_path, 'r', encoding=encoding) as f:
-                return f.read()
-        except UnicodeDecodeError:
-            continue
-    
-    raise ValueError("Could not decode text file with any supported encoding")
-
-
-async def _parse_html(file_path: str) -> str:
-    """Parse HTML and extract text."""
-    from bs4 import BeautifulSoup
-    
-    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-        soup = BeautifulSoup(f.read(), 'html.parser')
-    
-    # Remove script and style elements
-    for script in soup(["script", "style"]):
-        script.decompose()
-    
-    return soup.get_text(separator='\n', strip=True)
-
-
-def _chunk_document(text: str, chunk_size: int = 500, overlap: int = 50) -> list:
-    """
-    Split document into semantic chunks.
-    
-    Uses recursive character splitting with paragraph boundary awareness.
-    """
-    if not text or len(text.strip()) == 0:
-        return []
-    
-    # Clean text
-    text = text.replace('\r\n', '\n').replace('\r', '\n')
-    
-    # Split by paragraphs first
-    paragraphs = [p.strip() for p in text.split('\n\n') if p.strip()]
-    
-    chunks = []
-    current_chunk = []
-    current_length = 0
-    
-    for paragraph in paragraphs:
-        paragraph_length = len(paragraph)
-        
-        # If single paragraph exceeds chunk size, split it
-        if paragraph_length > chunk_size:
-            # Flush current chunk if any
-            if current_chunk:
-                chunks.append(' '.join(current_chunk))
-                # Keep overlap for context
-                overlap_text = ' '.join(current_chunk)[-overlap:] if overlap > 0 else ''
-                current_chunk = [overlap_text] if overlap_text else []
-                current_length = len(overlap_text)
-            
-            # Split long paragraph by sentences
-            sentences = paragraph.replace('. ', '.|').replace('! ', '!|').replace('? ', '?|').split('|')
-            for sentence in sentences:
-                if current_length + len(sentence) > chunk_size and current_chunk:
-                    chunks.append(' '.join(current_chunk))
-                    overlap_text = ' '.join(current_chunk)[-overlap:] if overlap > 0 else ''
-                    current_chunk = [overlap_text] if overlap_text else []
-                    current_length = len(overlap_text)
-                
-                current_chunk.append(sentence)
-                current_length += len(sentence)
-        else:
-            # Check if adding this paragraph exceeds chunk size
-            if current_length + paragraph_length > chunk_size and current_chunk:
-                chunks.append('\n\n'.join(current_chunk))
-                # Keep last part for overlap
-                if overlap > 0 and current_chunk:
-                    last_chunk_text = '\n\n'.join(current_chunk)
-                    overlap_text = last_chunk_text[-overlap:]
-                    current_chunk = [overlap_text]
-                    current_length = len(overlap_text)
-                else:
-                    current_chunk = []
-                    current_length = 0
-            
-            current_chunk.append(paragraph)
-            current_length += paragraph_length
-    
-    # Don't forget the last chunk
-    if current_chunk:
-        chunks.append('\n\n'.join(current_chunk))
-    
-    return chunks
-
+# ---------------------------------------------------------------------------
+# Qdrant indexer (P4-4 dual-write, F1d SHA-256 IDs)
+# ---------------------------------------------------------------------------
 
 async def _index_in_qdrant(org_id: str, chatbot_id: str, document_id: str,
-                           chunks: list, embeddings: list):
-    """Index document chunks in Qdrant vector database."""
-    from qdrant_client import QdrantClient
-    from qdrant_client.models import PointStruct
+                           chunks: list, embeddings) -> None:
+    """Write chunks to Qdrant. Raises on failure so caller can set INDEXING_PARTIAL."""
+    from qdrant_client.models import Distance, PointStruct, VectorParams
     from app.core.config import settings
-    
-    client = QdrantClient(host=settings.QDRANT_HOST, port=settings.QDRANT_PORT)
+    from app.services.rag_engine import _get_qdrant_client
+
+    client = _get_qdrant_client()
+    if client is None:
+        raise RuntimeError("QdrantClient unavailable")
+
     collection_name = f"state_{org_id}"
-    
-    # Ensure collection exists
+
+    # Ensure collection exists with correct dimension
     try:
-        client.get_collection(collection_name)
+        info = client.get_collection(collection_name)
+        stored_dim = info.config.params.vectors.size  # type: ignore[union-attr]
+        if stored_dim != settings.EMBEDDING_DIMENSION:
+            logger.warning(
+                "qdrant_recreating_collection name=%s old_dim=%d new_dim=%d",
+                collection_name, stored_dim, settings.EMBEDDING_DIMENSION,
+            )
+            client.delete_collection(collection_name)
+            raise Exception("recreate")
     except Exception:
-        # Create collection if not exists
-        from qdrant_client.models import Distance, VectorParams
         client.create_collection(
             collection_name=collection_name,
             vectors_config=VectorParams(
                 size=settings.EMBEDDING_DIMENSION,
-                distance=Distance.COSINE
-            )
+                distance=Distance.COSINE,
+            ),
         )
-    
-    # Prepare points
+
+    # Build points using stable SHA-256 UUIDs (F1d)
     points = []
-    for i, (chunk_text, embedding) in enumerate(zip(chunks, embeddings)):
-        point_id = hashlib.md5(f"{document_id}:{i}".encode()).hexdigest()
+    for chunk_data, embedding in zip(chunks, embeddings):
+        raw = hashlib.sha256(
+            f"{document_id}:{chunk_data['chunk_index']}".encode()
+        ).hexdigest()[:32]
+        point_id = f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
         points.append(PointStruct(
             id=point_id,
-            vector=embedding.tolist() if hasattr(embedding, 'tolist') else embedding,
+            vector=embedding.tolist() if hasattr(embedding, "tolist") else list(embedding),
             payload={
-                "text": chunk_text,
+                "text": chunk_data["content"],
                 "chatbot_id": chatbot_id,
                 "document_id": document_id,
-                "chunk_index": i,
-            }
+                "chunk_index": chunk_data["chunk_index"],
+            },
         ))
-    
-    # Upsert in batches
+
     batch_size = 100
     for i in range(0, len(points), batch_size):
-        batch = points[i:i + batch_size]
-        client.upsert(collection_name=collection_name, points=batch)
+        client.upsert(collection_name=collection_name, points=points[i:i + batch_size])
 
+    logger.info(
+        "qdrant_indexed collection=%s chunks=%d", collection_name, len(points)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Retry task for INDEXING_PARTIAL documents (P3-4)
+# ---------------------------------------------------------------------------
+
+@celery.task(
+    name="app.tasks.document_tasks.retry_qdrant_index_task",
+    bind=True,
+    max_retries=3,
+    default_retry_delay=120,
+)
+def retry_qdrant_index_task(self, document_id: str, org_id: str):
+    """
+    Re-attempt Qdrant indexing for documents stuck in INDEXING_PARTIAL.
+    Called by the Celery beat schedule (every 30 min) or manually.
+    """
+    from sqlalchemy import select, update
+    from app.core.database import async_session
+    from app.models.document import Document, DocumentStatus, DocumentChunk
+
+    async def _retry():
+        async with async_session() as db:
+            doc_result = await db.execute(select(Document).where(Document.id == document_id))
+            doc = doc_result.scalar_one_or_none()
+            if not doc or doc.status != DocumentStatus.INDEXING_PARTIAL:
+                return
+
+            chunk_result = await db.execute(
+                select(DocumentChunk).where(DocumentChunk.document_id == document_id)
+            )
+            chunks_rows = chunk_result.scalars().all()
+            if not chunks_rows:
+                logger.warning(
+                    "qdrant_retry_no_chunks doc=%s — cannot re-index", document_id
+                )
+                return
+
+            chunks = [{"content": c.content, "chunk_index": c.chunk_index} for c in chunks_rows]
+            embeddings = [c.embedding for c in chunks_rows]
+
+            try:
+                from app.models.chatbot import Chatbot
+                chatbot_result = await db.execute(
+                    select(Chatbot.organization_id).where(
+                        Chatbot.id == doc.chatbot_id
+                    )
+                )
+                org_id_resolved = str(chatbot_result.scalar_one())
+
+                await _index_in_qdrant(
+                    org_id=org_id_resolved,
+                    chatbot_id=str(doc.chatbot_id),
+                    document_id=document_id,
+                    chunks=chunks,
+                    embeddings=embeddings,
+                )
+                await db.execute(
+                    update(Document)
+                    .where(Document.id == document_id)
+                    .values(status=DocumentStatus.READY)
+                )
+                await db.commit()
+                logger.info("qdrant_retry_success doc=%s", document_id)
+            except Exception as exc:
+                logger.error("qdrant_retry_failed doc=%s error=%s", document_id, exc)
+                raise
+
+    try:
+        _run_async(_retry())
+    except Exception as exc:
+        raise self.retry(exc=exc, countdown=120 * (2 ** self.request.retries))
+
+
+# ---------------------------------------------------------------------------
+# Beat task: scan for INDEXING_PARTIAL docs and re-queue them (P3-4)
+# ---------------------------------------------------------------------------
+
+@celery.task(name="app.tasks.document_tasks.scan_and_retry_partial_task")
+def scan_and_retry_partial_task():
+    """Run every 30 min; dispatches retry_qdrant_index_task for each stuck doc."""
+    from sqlalchemy import select
+    from app.core.database import async_session
+    from app.models.document import Document, DocumentStatus
+    from app.models.chatbot import Chatbot
+
+    async def _scan():
+        async with async_session() as db:
+            rows = await db.execute(
+                select(Document.id, Chatbot.organization_id)
+                .join(Chatbot, Chatbot.id == Document.chatbot_id)
+                .where(Document.status == DocumentStatus.INDEXING_PARTIAL)
+                .limit(50)
+            )
+            docs = rows.fetchall()
+            for doc_id, org_id in docs:
+                retry_qdrant_index_task.delay(str(doc_id), str(org_id))
+                logger.info("qdrant_retry_queued doc=%s", doc_id)
+            if docs:
+                logger.info("scan_partial_docs found=%d", len(docs))
+
+    _run_async(_scan())
+
+
+# ---------------------------------------------------------------------------
+# Reprocess / delete helpers (unchanged logic, updated to use _index_in_qdrant)
+# ---------------------------------------------------------------------------
 
 @celery.task(name="app.tasks.document_tasks.reprocess_document_task", bind=True, max_retries=2)
 def reprocess_document_task(self, document_id: str, file_path: str, chatbot_id: str, org_id: str):
-    """Reprocess an existing document."""
-    # Reuse the main processing logic
-    return process_document_task(document_id, file_path, chatbot_id, org_id, {})
+    return _run_async(_reprocess(document_id, file_path, chatbot_id, org_id))
+
+
+async def _reprocess(document_id, file_path, chatbot_id, org_id):
+    process_document_task.apply(args=[document_id, file_path, chatbot_id, org_id, {}])
 
 
 @celery.task(name="app.tasks.document_tasks.delete_document_task", bind=True)
 def delete_document_task(self, document_id: str, org_id: str):
-    """Delete document and its embeddings from all storage."""
-    from sqlalchemy import select, delete
+    from sqlalchemy import delete, select
     from app.core.database import async_session
     from app.models.document import Document, DocumentChunk
-    from qdrant_client import QdrantClient
-    from app.core.config import settings
-    
+    from app.services.rag_engine import _get_qdrant_client
+    from qdrant_client.models import FilterSelector, Filter, FieldCondition, MatchValue
+
     async def _delete():
         async with async_session() as db:
-            # Get chatbot_id for the document
-            result = await db.execute(
-                select(DocumentChunk.chatbot_id)
-                .where(DocumentChunk.document_id == document_id)
-                .limit(1)
-            )
-            row = result.first()
-            chatbot_id = row[0] if row else None
-            
-            # Delete from Qdrant
-            try:
-                client = QdrantClient(host=settings.QDRANT_HOST, port=settings.QDRANT_PORT)
-                collection_name = f"state_{org_id}"
-                
-                # Delete points with matching document_id
-                client.delete(
-                    collection_name=collection_name,
-                    points_selector={
-                        "filter": {
-                            "must": [
-                                {"key": "document_id", "match": {"value": str(document_id)}}
-                            ]
-                        }
-                    }
-                )
-            except Exception as e:
-                logger.error("Failed to delete from Qdrant: %s", e)
-            
-            # Delete chunks from database
-            await db.execute(
-                delete(DocumentChunk).where(DocumentChunk.document_id == document_id)
-            )
-            
-            # Delete document record
-            await db.execute(
-                delete(Document).where(Document.id == document_id)
-            )
-            
+            client = _get_qdrant_client()
+            if client:
+                try:
+                    collection_name = f"state_{org_id}"
+                    client.delete(
+                        collection_name=collection_name,
+                        points_selector=FilterSelector(
+                            filter=Filter(
+                                must=[FieldCondition(
+                                    key="document_id",
+                                    match=MatchValue(value=str(document_id)),
+                                )]
+                            )
+                        ),
+                    )
+                except Exception as exc:
+                    logger.error("qdrant_delete_failed doc=%s error=%s", document_id, exc)
+
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == document_id))
+            await db.execute(delete(Document).where(Document.id == document_id))
             await db.commit()
-            logger.info("Document %s deleted successfully", document_id)
-    
+            logger.info("document_deleted id=%s", document_id)
+
     _run_async(_delete())
 
 
 @celery.task(name="app.tasks.document_tasks.batch_process_task")
 def batch_process_task(document_ids: list, org_id: str):
-    """Process multiple documents in batch."""
     results = []
     for doc_info in document_ids:
         try:
             result = process_document_task.delay(
-                document_id=doc_info['document_id'],
-                file_path=doc_info['file_path'],
-                chatbot_id=doc_info['chatbot_id'],
+                document_id=doc_info["document_id"],
+                file_path=doc_info["file_path"],
+                chatbot_id=doc_info["chatbot_id"],
                 org_id=org_id,
-                metadata=doc_info.get('metadata', {})
+                metadata=doc_info.get("metadata", {}),
             )
-            results.append({"document_id": doc_info['document_id'], "job_id": result.id})
-        except Exception as e:
-            results.append({"document_id": doc_info['document_id'], "error": str(e)})
-    
+            results.append({"document_id": doc_info["document_id"], "job_id": result.id})
+        except Exception as exc:
+            results.append({"document_id": doc_info["document_id"], "error": str(exc)})
     return results

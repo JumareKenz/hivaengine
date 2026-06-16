@@ -198,10 +198,54 @@ class DatabaseService:
             except Exception as e:
                 raise RuntimeError(f"Query execution failed: {str(e)}")
     
+    async def execute_with_conn(
+        self,
+        query: str,
+        conn: Any,
+        db_type: str,
+        params: Optional[List[Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Execute a validated read-only SQL query on a *pre-acquired* connection.
+        Called by routes that supply their own pool (connection_id path) instead
+        of the default ANALYTICS_DB_* singleton.  Security validation is
+        identical to execute_query(); only the pool source differs.
+        The caller is responsible for acquiring/releasing the connection (e.g.
+        via ``async with connection_manager.get_connection(...) as (conn, db_type)``).
+        """
+        # Same read-only safety checks as execute_query()
+        query_upper = query.strip().upper()
+        if not query_upper.startswith("SELECT"):
+            raise ValueError("Query must start with SELECT. Only read-only queries are allowed.")
+        words = re.split(r"[\s,;()]+", query_upper)
+        forbidden = [
+            "INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER",
+            "TRUNCATE", "GRANT", "REVOKE", "EXEC", "EXECUTE", "REPLACE",
+        ]
+        for kw in forbidden:
+            if kw in words:
+                raise ValueError(
+                    f"Query contains forbidden keyword '{kw}'. Only SELECT queries are allowed."
+                )
+
+        try:
+            if db_type == "postgresql":
+                rows = await conn.fetch(query, *params) if params else await conn.fetch(query)
+                return [dict(row) for row in rows]
+            elif db_type == "mysql":
+                async with conn.cursor(aiomysql.DictCursor) as cursor:
+                    await cursor.execute(query, params) if params else await cursor.execute(query)
+                    rows = await cursor.fetchall()
+                    return list(rows) if rows else []
+            else:
+                raise ValueError(f"Unsupported db_type: {db_type!r}")
+        except Exception as exc:
+            raise RuntimeError(f"Query execution failed: {exc}") from exc
+
     async def get_schema_info(self, table_name: Optional[str] = None) -> Dict[str, Any]:
         """
         Get database schema information
-        
+
         Args:
             table_name: Optional specific table name, or None for all tables
         

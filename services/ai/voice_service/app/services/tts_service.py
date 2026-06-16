@@ -90,6 +90,15 @@ class TTSResult:
 
 # ── Text helpers ──────────────────────────────────────────────────────────────
 
+def truncate_for_tts(text: str, max_chars: int = 800) -> str:
+    """Truncate text to a TTS-friendly length, cutting at sentence boundaries."""
+    if len(text) <= max_chars:
+        return text
+    truncated = text[:max_chars]
+    cut = max(truncated.rfind('.'), truncated.rfind('?'), truncated.rfind('!'))
+    return truncated[:cut + 1] if cut > max_chars * 0.6 else truncated
+
+
 def _strip_markdown(text: str) -> str:
     """Remove basic markdown formatting unsuitable for speech."""
     text = re.sub(r'\*+([^*\n]+)\*+', r'\1', text)
@@ -99,6 +108,29 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(r'\s+\.', '.', text)
     text = re.sub(r'\.{2,}', '.', text)
     return text
+
+
+async def _align_int16(
+    stream: AsyncGenerator[bytes, None],
+) -> AsyncGenerator[bytes, None]:
+    """
+    Ensure every yielded chunk has an even byte length so the client can
+    construct an Int16Array without a RangeError.
+
+    Carries a single trailing byte across chunk boundaries and flushes it
+    with the next chunk (or drops it at end-of-stream — at most ½ sample).
+    """
+    leftover = b""
+    async for chunk in stream:
+        if leftover:
+            chunk = leftover + chunk
+            leftover = b""
+        if len(chunk) % 2:
+            leftover = chunk[-1:]
+            chunk = chunk[:-1]
+        if chunk:
+            yield chunk
+    # leftover at most 1 byte — half a sample; safe to discard
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -341,58 +373,9 @@ class CloudTTSService:
             return
 
         text = _strip_markdown(text)
-        if len(text) > 2500:
-            text = text[:2497] + "..."
+        text = truncate_for_tts(text)
 
-        el_key = self._el_key()
-
-        # ── English ────────────────────────────────────────────────────────
-        if language == "en":
-            if el_key:
-                got = False
-                async for chunk in _el_stream(text, el_key, language="en"):
-                    got = True
-                    yield chunk
-                if got:
-                    return
-            # ElevenLabs unavailable/failed → gTTS
-            async for chunk in _gtts_stream_bytes(text, language):
-                yield chunk
-            return
-
-        # ── Nigerian languages ─────────────────────────────────────────────
-        if language in ("ha", "yo", "ig", "pcm"):
-            if self._has_google_creds():
-                got = False
-                async for chunk in _google_tts_stream(text, language):
-                    got = True
-                    yield chunk
-                if got:
-                    return
-
-            # Google failed → try ElevenLabs multilingual
-            if el_key:
-                got = False
-                async for chunk in _el_stream(text, el_key, language=language):
-                    got = True
-                    yield chunk
-                if got:
-                    return
-
-            # Last resort → gTTS
-            async for chunk in _gtts_stream_bytes(text, language):
-                yield chunk
-            return
-
-        # ── Any other language ─────────────────────────────────────────────
-        if el_key:
-            got = False
-            async for chunk in _el_stream(text, el_key, language=language):
-                got = True
-                yield chunk
-            if got:
-                return
-
+        # ── All languages: gTTS only ───────────────────────────────────────
         async for chunk in _gtts_stream_bytes(text, language):
             yield chunk
 

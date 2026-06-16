@@ -209,6 +209,10 @@ async def _call_wizard_groq(
 
     system_prompt = await _build_wizard_prompt(session, turn_context)
     messages_raw = session.get("messages") or []
+    if isinstance(messages_raw, str):
+        import json as _json
+        messages_raw = _json.loads(messages_raw)
+    messages_raw = [m for m in messages_raw if isinstance(m, dict)]
 
     # Build conversation history (last 6 turns to stay within token limits)
     recent = messages_raw[-12:] if len(messages_raw) > 12 else messages_raw
@@ -453,7 +457,12 @@ async def send_message(
         )
 
     # Append user message to history
-    messages: List[Dict] = list(session.get("messages") or [])
+    # asyncpg may return jsonb as a raw string rather than a parsed object
+    _raw_msgs = session.get("messages") or []
+    if isinstance(_raw_msgs, str):
+        import json as _json
+        _raw_msgs = _json.loads(_raw_msgs)
+    messages: List[Dict] = [m for m in _raw_msgs if isinstance(m, dict)]
     messages.append({"role": "user", "content": user_message})
     session["messages"] = messages
 

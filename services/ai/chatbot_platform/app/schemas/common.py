@@ -1,7 +1,7 @@
 """Shared Pydantic schemas."""
 
 from datetime import datetime
-from typing import Generic, List, Optional, TypeVar
+from typing import Any, Dict, Generic, List, Optional, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -23,6 +23,8 @@ class HealthResponse(BaseModel):
     version: str
     database: str
     timestamp: datetime
+    qdrant: Optional[Dict[str, Any]] = None
+    indexing_partial_docs: Optional[int] = None
 
 
 class ErrorResponse(BaseModel):

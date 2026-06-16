@@ -52,6 +52,7 @@ async def get_current_org(
     result = await db.execute(
         select(ApiKey)
         .where(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True))
+        .limit(1)
     )
     db_key = result.scalar_one_or_none()
 

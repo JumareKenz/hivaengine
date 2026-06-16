@@ -148,6 +148,28 @@ CREATE INDEX IF NOT EXISTS ix_sync_conn_sage
     ON synced_connections (sage_onboarding_status)
     WHERE sage_onboarding_status <> 'complete';
 
+-- Org API keys for external service-to-service integration
+-- Raw key is NEVER stored; only SHA-256 hex hash is persisted.
+CREATE TABLE IF NOT EXISTS org_api_keys (
+    id           TEXT        PRIMARY KEY,
+    org_id       TEXT        NOT NULL,
+    name         VARCHAR(255) NOT NULL,
+    key_hash     TEXT        NOT NULL UNIQUE,
+    key_prefix   VARCHAR(20) NOT NULL,
+    org_role     VARCHAR(32) NOT NULL DEFAULT 'org_admin',
+    is_active    BOOLEAN     NOT NULL DEFAULT TRUE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at   TIMESTAMPTZ,
+    last_used_at TIMESTAMPTZ,
+    created_by   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_api_keys_org_id
+    ON org_api_keys (org_id);
+CREATE INDEX IF NOT EXISTS idx_org_api_keys_hash
+    ON org_api_keys (key_hash)
+    WHERE is_active = TRUE;
+
 -- ── Schema Sage knowledge-graph tables ───────────────────────────────────────
 
 CREATE TABLE IF NOT EXISTS sage_semantic_mappings (

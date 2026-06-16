@@ -34,6 +34,11 @@ celery.conf.update(
             "task": "app.tasks.cleanup_tasks.purge_expired_data",
             "schedule": crontab(hour=3, minute=0, day_of_week=0),
         },
+        # P3-4: scan for INDEXING_PARTIAL documents and retry Qdrant write every 30 min
+        "retry-partial-qdrant-index": {
+            "task": "app.tasks.document_tasks.scan_and_retry_partial_task",
+            "schedule": crontab(minute="*/30"),
+        },
     },
 )
 

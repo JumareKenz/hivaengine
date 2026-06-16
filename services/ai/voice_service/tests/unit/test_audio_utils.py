@@ -96,11 +96,11 @@ class TestNormalization:
         assert np.all(result == 0)
     
     def test_normalize_signal(self):
-        # Create signal at -10 dB
-        audio = np.random.randint(-1000, 1000, 1000, dtype=np.int16)
+        # Create a loud signal (near int16 max) and normalize down to -20 dBFS
+        audio = np.random.randint(20000, 30000, 1000, dtype=np.int16)
         result = normalize_audio(audio, target_db=-20)
-        
-        # Result should have lower RMS
+
+        # A loud signal normalized to -20 dBFS should have lower RMS
         original_rms = np.sqrt(np.mean(audio.astype(np.float32) ** 2))
         result_rms = np.sqrt(np.mean(result.astype(np.float32) ** 2))
         assert result_rms < original_rms

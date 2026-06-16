@@ -542,6 +542,107 @@ celery -A celery_app worker --loglevel=info --purge
 - First load downloads ~130MB model from HuggingFace
 - Subsequent loads use cached model in `~/.cache/torch/sentence_transformers/`
 
+## Public Ask Gateway (`/api/public/ask/*`)
+
+An unauthenticated, rate-limited public surface for visitors of `ai.hiva.chat` to
+ask questions about HIVA and Hayok — and, optionally, scope a question to a
+single publicly-listed tenant's RAG chatbot.
+
+### Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET  | `/api/public/ask/tenants` | Lists opt-in public tenants. `Cache-Control: public, max-age=300`. |
+| POST | `/api/public/ask/query`   | General-mode (no `tenant_code`) or scoped-mode Q&A. |
+| GET  | `/api/public/ask/health`  | Gateway + Redis health. |
+
+**Request** (`POST /query`):
+```json
+{"query": "What is HIVA?", "tenant_code": null, "session_id": null}
+```
+**Response**:
+```json
+{
+  "answer": "...",
+  "mode": "general" | "scoped" | "clinical_deflect",
+  "tenant_code": null,
+  "sources": [],
+  "session_id": "opaque-token",
+  "latency_ms": 812
+}
+```
+
+### Modes
+- **General** (default): system-prompt-only LLM answer about HIVA, Hayok, supported
+  channels, subscription, and high-level tech. No retrieval, no citations. A future
+  extension can seed a dedicated `hiva_general` Qdrant collection — see the TODO
+  block in `app/services/public_general_handler.py`.
+- **Scoped**: when `tenant_code` maps to an `is_active AND is_public_facing` org with
+  an `ACTIVE` chatbot, delegates to `rag_engine.query_chatbot()` with
+  `session_id=None, redis=None` — this deliberately skips the agentic clinical FSM
+  so unauthenticated users cannot trigger clinical reasoning state.
+- **Clinical deflection**: any query flagged by `safety.clinical_classifier` returns
+  a static deflection to the WhatsApp clinical channel without any LLM call.
+
+### Opting a tenant in
+
+Platform admins flip the flag via the existing organizations endpoint:
+```bash
+curl -X PATCH "$API/api/v1/organizations/$ORG_ID" \
+  -H "X-Platform-Key: $PLATFORM_ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"is_public_facing": true}'
+```
+The `is_public_facing` column (added by migration `007`) defaults to `false` — no
+tenant is exposed until explicitly flipped.
+
+### Rate limiting
+
+Per-IP Redis sliding window on a dedicated DB (default `PUBLIC_ASK_REDIS_DB=6`)
+so abusive traffic cannot evict live agent sessions on DB 3. Fails open on Redis
+outage. Defaults:
+- `PUBLIC_ASK_RATE_PER_MIN` = 20
+- `PUBLIC_ASK_RATE_PER_DAY` = 200
+
+### Session context
+
+Opaque `session_id` (`secrets.token_urlsafe(24)`) bound to `sha256(ip + user_agent)`.
+TTL 30 min, LIFO-capped to the last 20 turns (`PUBLIC_ASK_MAX_TURNS`). Session
+mismatch rebinds transparently (no 401 for casual users).
+
+### Env vars
+
+```
+PUBLIC_ASK_ENABLED=true
+PUBLIC_ASK_REDIS_DB=6
+PUBLIC_ASK_RATE_PER_MIN=20
+PUBLIC_ASK_RATE_PER_DAY=200
+PUBLIC_ASK_SESSION_TTL_SECONDS=1800
+PUBLIC_ASK_MAX_TURNS=20
+```
+
+### Migration
+
+```bash
+cd services/ai/chatbot_platform
+alembic upgrade head   # applies 007_add_is_public_facing
+```
+
+### Smoke test
+
+```bash
+BASE=http://localhost:8400 \
+TENANT=<slug-of-a-public-org> \
+./scripts/smoke_public_ask.sh
+```
+
+### Nginx (deploy-time, not in code)
+
+Either alias `server_name ai.hiva.chat;` onto the existing 8400 block and
+restrict its `location /api/public/ask/` to Port 8400, or create a dedicated
+`/etc/nginx/sites-enabled/ai.hiva.chat.conf`. CORS already whitelists
+`https://ai.hiva.chat` in `app/core/config.py`.
+
 ## License
 
 Copyright © 2025 HIVA Platform. All rights reserved.

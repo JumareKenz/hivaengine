@@ -46,4 +46,16 @@ def check_response_security(text: str) -> Tuple[bool, str]:
         if pat.search(text):
             return False, "Response contains potential PII"
 
+    # Email detection (PII)
+    if re.search(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b", text):
+        return False, "Response contains email address"
+
     return True, ""
+
+
+def contains_sensitive_info(text: str) -> Tuple[bool, str]:
+    """Alias for check_response_security (backwards compatibility)."""
+    is_safe, reason = check_response_security(text)
+    if not is_safe:
+        return True, reason
+    return False, ""

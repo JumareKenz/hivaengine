@@ -65,10 +65,11 @@ def _get_translation_mw():
     if _translation_mw is None:
         try:
             from shared.middleware.translation import TranslationMiddleware
-            if settings.GROQ_API_KEY:
+            llm_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
+            if llm_key:
                 redis_client = _get_redis()
                 _translation_mw = TranslationMiddleware(
-                    groq_api_key=settings.GROQ_API_KEY,
+                    groq_api_key=llm_key,
                     redis_client=redis_client,
                     session_ttl=settings.REDIS_CACHE_DEFAULT_TTL,
                 )
@@ -86,13 +87,18 @@ class ChatQueryIn(BaseModel):
     connection_id: Optional[str] = Field(None, description="Org DB connection UUID (required for org-DB path)")
     session_id: Optional[str] = Field(None, description="Conversation session key for multi-turn context")
     narrate: bool = Field(True, description="Include LLM narrative summary in response")
+    include_debug: bool = Field(
+        False,
+        description="Return raw SQL in response. Honored only for org_admin / platform_admin.",
+    )
 
 
 class ChatQueryOut(BaseModel):
     success: bool
     answer: Optional[str] = None
     data: Optional[List[Dict[str, Any]]] = None
-    sql_query: Optional[str] = None
+    data_column_names: Optional[List[str]] = None
+    sql_query: Optional[str] = None          # None unless include_debug=True + org_admin
     visualization_type: Optional[str] = None
     execution_ms: int
     confidence: float = 0.0
@@ -107,22 +113,44 @@ class ChatQueryOut(BaseModel):
 def _guess_viz_type(data: Optional[List[Dict[str, Any]]], sql: Optional[str]) -> Optional[str]:
     """
     Return a simple visualization hint for the frontend based on result shape.
+    Works for both SQL queries and MongoDB aggregation pipeline JSON.
     Returns None when the data shape is ambiguous.
     """
     if not data or not sql:
         return None
-    sql_upper = sql.upper()
+    query_upper = sql.upper()
     cols = list(data[0].keys()) if data else []
     num_cols = len(cols)
     num_rows = len(data)
 
-    if "GROUP BY" in sql_upper and num_rows > 1:
+    # ── SQL heuristics ──────────────────────────────────────────────────────
+    if "GROUP BY" in query_upper and num_rows > 1:
         if num_cols == 2:
             return "bar_chart"
         if num_cols >= 3:
             return "table"
-    if "COUNT" in sql_upper and num_cols == 1:
+    if "COUNT" in query_upper and num_cols == 1:
         return "stat_card"
+
+    # ── MongoDB pipeline heuristics ─────────────────────────────────────────
+    # $group or $bucket / $bucketAuto → aggregation / grouping
+    if "$GROUP" in query_upper or "$BUCKET" in query_upper:
+        if num_cols == 2 and num_rows > 1:
+            return "bar_chart"
+        if num_cols >= 3 or num_rows > 10:
+            return "table"
+    # $count stage → single stat
+    if "\"$COUNT\"" in sql or "'$COUNT'" in sql:
+        if num_cols == 1:
+            return "stat_card"
+    # $facet → multi-dimensional results, best as table
+    if "$FACET" in query_upper:
+        return "table"
+    # $lookup → joined data, usually tabular
+    if "$LOOKUP" in query_upper and num_cols >= 3:
+        return "table"
+
+    # ── Common heuristics (SQL + MongoDB) ───────────────────────────────────
     if num_rows > 1 and num_cols == 2 and "date" in " ".join(cols).lower():
         return "line_chart"
     if num_rows > 10:
@@ -175,22 +203,24 @@ async def chat_query(
                         connection_id, user.org_id,
                     )
                 else:
-                    # Return list of available connections for the frontend to surface
+                    # Log available connections server-side for diagnostics
                     available = await sync_repo.list_active(user.org_id)
                     conn_list = [
                         {"connection_id": c["connection_id"], "display_name": c["display_name"],
                          "db_type": c["db_type"]}
                         for c in available
                     ]
+                    logger.info(
+                        "No primary connection for org %s. Available: %s",
+                        user.org_id, conn_list,
+                    )
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={
-                            "message": (
-                                "connection_id is required. "
-                                "No primary database is configured for your organisation."
-                            ),
-                            "available_connections": conn_list,
-                        },
+                        detail=(
+                            "connection_id is required. "
+                            "No primary database is configured for your organisation. "
+                            "Use GET /api/v1/agency/connections to list your registered databases."
+                        ),
                     )
             except HTTPException:
                 raise
@@ -252,26 +282,23 @@ async def chat_query(
 
     # ── Run pipeline ──────────────────────────────────────────────────────────
     try:
-        from app.services.org_sql_pipeline import OrgSQLGenerationPipeline
-        from app.core.credential_crypto import get_crypto
+        from app.core.universal_nl2sql import get_universal_engine
 
-        pipeline = OrgSQLGenerationPipeline(
-            platform_pool=get_platform_db(),
-            connection_manager=get_connection_manager(),
-            crypto=get_crypto(),
-        )
+        engine = get_universal_engine()
+        if not engine:
+            raise RuntimeError("Universal NL2SQL engine not initialised")
 
         # ── Translation sandwich (narrative only — raw data/SQL untouched) ────
         mw = _get_translation_mw()
         inner_result_holder: list = [None]
 
         async def _sql_service_fn(translated_query: str) -> str:
-            inner_result_holder[0] = await pipeline.run(
+            inner_result_holder[0] = await engine.run(
                 query=translated_query,
                 org_id=user.org_id,
                 connection_id=connection_id,
-                session_id=session_id,
                 user_id=user.user_id,
+                session_id=session_id,
                 max_rows=settings.ORG_QUERY_MAX_ROWS,
                 narrate=body.narrate,
             )
@@ -289,12 +316,12 @@ async def chat_query(
             result = inner_result_holder[0]
             translated_answer = tr.response_translated if result.answer else result.answer
         else:
-            result = await pipeline.run(
+            result = await engine.run(
                 query=body.query,
                 org_id=user.org_id,
                 connection_id=connection_id,
-                session_id=session_id,
                 user_id=user.user_id,
+                session_id=session_id,
                 max_rows=settings.ORG_QUERY_MAX_ROWS,
                 narrate=body.narrate,
             )
@@ -307,13 +334,30 @@ async def chat_query(
             detail=f"Query execution failed: {exc}",
         )
 
-    viz_type = _guess_viz_type(result.data, result.sql_query)
+    # ── Gate raw SQL: only org_admin / platform_admin with explicit opt-in ──────
+    _ADMIN_ROLES = {"org_admin", "platform_admin"}
+    exposed_sql = (
+        result.sql_query
+        if (body.include_debug and user.org_role in _ADMIN_ROLES)
+        else None
+    )
+
+    # ── Scrub + cap data before it leaves the service boundary ────────────────
+    from app.core.universal_nl2sql import scrub_sensitive_columns
+    scrubbed_data: Optional[List[Dict[str, Any]]] = None
+    col_names: Optional[List[str]] = None
+    if result.data is not None:
+        scrubbed_data = scrub_sensitive_columns(result.data)[:200]
+        col_names = list(scrubbed_data[0].keys()) if scrubbed_data else []
+
+    viz_type = _guess_viz_type(scrubbed_data, result.sql_query)
 
     return ChatQueryOut(
         success=result.success,
         answer=translated_answer,
-        data=result.data,
-        sql_query=result.sql_query,
+        data=scrubbed_data,
+        data_column_names=col_names,
+        sql_query=exposed_sql,
         visualization_type=viz_type,
         execution_ms=result.execution_ms,
         confidence=result.confidence,

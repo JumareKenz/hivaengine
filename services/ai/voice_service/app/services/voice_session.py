@@ -411,9 +411,12 @@ class VoiceSession:
             tts_start   = time.time()
             chunk_count = 0
 
-            async for chunk in self.tts_service.synthesize_streaming(
-                nlp_result.text,
-                language=self._session_language,
+            from app.services.tts_service import _align_int16
+            async for chunk in _align_int16(
+                self.tts_service.synthesize_streaming(
+                    nlp_result.text,
+                    language=self._session_language,
+                )
             ):
                 if self._barge_in_requested:
                     logger.debug("TTS [%s]: barge-in, stopping stream", self.session_id)
@@ -450,16 +453,33 @@ class VoiceSession:
                 self.audio_buffer.clear()
 
     async def _speak_error(self, message: str, send_transcript: bool = True):
-        """Send an audible error message to the client."""
+        """Send an audible error message to the client.
+
+        TTS is attempted first.  The error text frame is only sent when TTS
+        fails (so the frontend has something to show if no audio arrives).
+        Sending the error frame *before* TTS caused the frontend to display an
+        error while simultaneously playing audio, because the audio chunks
+        arrived after the error frame and were played anyway.
+        """
         try:
             self.state = SessionState.SPEAKING
-            if send_transcript:
+            tts_succeeded = False
+            try:
+                async for chunk in self.tts_service.synthesize_streaming(
+                    message, language="en"
+                ):
+                    await self.websocket.send_bytes(chunk)
+                await self.websocket.send_text(json.dumps({"type": "audio_complete"}))
+                tts_succeeded = True
+            except Exception:
+                pass
+
+            # Only send the text error frame when TTS failed — the audio itself
+            # communicates the error when it plays successfully.
+            if send_transcript and not tts_succeeded:
                 await self.websocket.send_text(json.dumps({
                     "type": "error", "message": message,
                 }))
-            async for chunk in self.tts_service.synthesize_streaming(message, language="en"):
-                await self.websocket.send_bytes(chunk)
-            await self.websocket.send_text(json.dumps({"type": "audio_complete"}))
         except Exception:
             pass
         finally:

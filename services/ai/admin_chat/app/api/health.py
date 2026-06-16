@@ -42,8 +42,8 @@ async def readiness_probe():
     except Exception:
         checks["state_config"] = False
 
-    # Check Groq API key
-    checks["groq_configured"] = bool(settings.GROQ_API_KEY)
+    # Check LLM API key (Groq primary, legacy alias deprecated fallback)
+    checks["llm_configured"] = bool(settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY)
 
     # Check circuit breakers
     try:

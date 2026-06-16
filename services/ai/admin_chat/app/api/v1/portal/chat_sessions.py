@@ -95,6 +95,7 @@ class ChatSessionCreateOut(BaseModel):
 class ChatSessionListItem(BaseModel):
     id: str
     title: str
+    connection_id: Optional[str] = None
     created_at: str
     updated_at: str
     message_count: int
@@ -142,6 +143,9 @@ async def create_session(
 
     Returns the session ID and creation timestamp.
     """
+    if not body.connection_id:
+        logger.warning(f"Session created without connection_id for user {user.user_id}")
+
     pool = get_platform_db()
     session_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
@@ -192,6 +196,7 @@ async def list_sessions(
 
     Returns session metadata with message count (full messages not included in list view).
     """
+    logger.info(f"Listing sessions for user {user.user_id}, offset={offset}, limit={limit}")
     pool = get_platform_db()
 
     async with pool.acquire() as db:
@@ -200,6 +205,7 @@ async def list_sessions(
             SELECT
                 id,
                 title,
+                connection_id,
                 created_at,
                 updated_at,
                 jsonb_array_length(messages) as message_count
@@ -222,6 +228,7 @@ async def list_sessions(
         ChatSessionListItem(
             id=row["id"],
             title=row["title"],
+            connection_id=row["connection_id"],
             created_at=row["created_at"].isoformat(),
             updated_at=row["updated_at"].isoformat(),
             message_count=row["message_count"] or 0,
@@ -260,7 +267,7 @@ async def get_session(
     async with pool.acquire() as db:
         row = await db.fetchrow(
             """
-            SELECT id, title, messages, dhis2_context_snapshot, created_at, updated_at
+            SELECT id, title, connection_id, messages, dhis2_context_snapshot, created_at, updated_at
             FROM chat_sessions
             WHERE id = $1
             """,
@@ -268,6 +275,7 @@ async def get_session(
         )
 
     if not row:
+        logger.warning(f"Session {session_id} not found")
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found",
@@ -286,12 +294,21 @@ async def get_session(
             detail="Session does not belong to your user account",
         )
 
+    # Ensure messages is a proper list (asyncpg returns JSONB as parsed Python objects)
+    messages = row["messages"] if row["messages"] is not None else []
+    if not isinstance(messages, list):
+        logger.error(f"Session {session_id} has invalid messages type: {type(messages)}")
+        messages = []
+
+    logger.info(f"Retrieved session {session_id}: {len(messages)} messages")
+
     return ChatSessionDetailOut(
         session={
             "id": row["id"],
             "title": row["title"],
-            "messages": row["messages"],
-            "dhis2_context_snapshot": row["dhis2_context_snapshot"],
+            "connection_id": row["connection_id"],  # Include connection_id in response
+            "messages": messages,
+            "dhis2_context_snapshot": row["dhis2_context_snapshot"] if row["dhis2_context_snapshot"] else {},
             "created_at": row["created_at"].isoformat(),
             "updated_at": row["updated_at"].isoformat(),
         }
@@ -351,27 +368,34 @@ async def update_session(
         import json
         message_dict = body.message.dict()
 
-        async with pool.acquire() as db:
-            await db.execute(
-                """
-                UPDATE chat_sessions
-                SET messages = messages || $1::jsonb,
-                    updated_at = $2
-                WHERE id = $3
-                """,
-                json.dumps([message_dict]),  # asyncpg expects JSON string for JSONB
-                now,
-                session_id,
+        try:
+            async with pool.acquire() as db:
+                await db.execute(
+                    """
+                    UPDATE chat_sessions
+                    SET messages = messages || $1::jsonb,
+                        updated_at = $2
+                    WHERE id = $3
+                    """,
+                    json.dumps([message_dict]),  # asyncpg expects JSON string for JSONB
+                    now,
+                    session_id,
+                )
+        except Exception as e:
+            logger.error(f"Failed to append message to session {session_id}: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to save message: {str(e)}",
             )
 
         # Auto-generate title if still "New Chat" and this is the first user message
         current_title = row["title"]
-        current_messages = row["messages"]
+        current_messages = row["messages"] or []  # Handle None case
 
         if current_title == "New Chat" and body.message.role == "user":
             # Check if there are any prior user messages
             has_prior_user_msg = any(
-                msg.get("role") == "user" for msg in current_messages
+                msg.get("role") == "user" for msg in current_messages if isinstance(msg, dict)
             )
 
             if not has_prior_user_msg:

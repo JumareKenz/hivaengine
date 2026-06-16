@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, async_session
+from fastapi import HTTPException
 from app.core.redis_client import get_agent_redis
 from app.models.chatbot import Chatbot, ChatbotStatus
 from app.models.conversation import MessageRole
@@ -36,9 +37,10 @@ def _get_translation_mw():
             from shared.middleware.translation import TranslationMiddleware
             from app.core.config import settings
             from app.core.redis_client import get_agent_redis
-            if settings.GROQ_API_KEY:
+            llm_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
+            if llm_key:
                 _translation_mw = TranslationMiddleware(
-                    groq_api_key=settings.GROQ_API_KEY,
+                    groq_api_key=llm_key,
                     redis_client=get_agent_redis(),
                 )
         except Exception as exc:
@@ -250,6 +252,7 @@ async def chat(
             db, chatbot, translated_msg,
             session_id=session_id, redis=redis,
             conversation_id=conv.id,
+            channel=req.channel,
         )
         return rag_result_holder[0].answer
 
@@ -266,6 +269,7 @@ async def chat(
             db, chatbot, req.message,
             session_id=session_id, redis=redis,
             conversation_id=conv.id,
+            channel=req.channel,
         )
         final_answer = rag_result.answer
 
@@ -376,6 +380,207 @@ async def chat(
     )
 
 
+# ── P4-6: SSE streaming endpoint ─────────────────────────────────────────────
+
+@router.post("/{slug}/stream")
+async def chat_stream(
+    slug: str,
+    req: ChatRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Streaming chat via Server-Sent Events.  First token delivered <500ms.
+
+    SSE event types:
+      data: {"type": "token",  "token": "..."}        — incremental token
+      data: {"type": "done",   "answer": "...",        — final assembled answer
+               "confidence_level": "...", "citations": [...],
+               "retrieval_time_ms": N, "generation_time_ms": N}
+      data: {"type": "error",  "detail": "..."}
+    """
+    try:
+        from sse_starlette.sse import EventSourceResponse  # type: ignore[import]
+    except ImportError:
+        raise HTTPException(
+            status_code=501,
+            detail="SSE not available — install sse-starlette",
+        )
+
+    chatbot = await _get_active_chatbot(slug, db)
+    session_id = request.headers.get("X-Session-ID") or str(uuid.uuid4())
+    redis = get_agent_redis()
+
+    conv = await get_or_create_conversation(
+        db, chatbot.id,
+        conversation_id=req.conversation_id,
+        external_user_id=req.external_user_id,
+        channel=req.channel,
+    )
+    await save_message(db, conv.id, MessageRole.USER, req.message)
+    await db.commit()
+
+    async def _event_generator():
+        import httpx
+        import time as _time
+
+        retrieval_start = _time.time()
+        try:
+            # Retrieval (non-streaming — fast, typically <200ms)
+            from app.services.rag_engine import (
+                hybrid_retrieve, compute_confidence, GROUNDED_SYSTEM_PROMPT,
+                _generate_hyde_embedding, _translate_query_to_english,
+            )
+            from app.safety.query_classifier import classify_query
+            from app.core.config import settings
+
+            domain_kws = (chatbot.domain_keywords or {}).get("keywords", [])
+            classification = classify_query(req.message, domain_kws)
+
+            # Fast-path social turns
+            if any([
+                classification["is_greeting"],
+                classification["is_thanks"],
+                classification["is_acknowledgment"],
+                classification["is_farewell"],
+            ]):
+                answer = chatbot.welcome_message or "Hello! How can I help you today?"
+                yield {"data": json.dumps({"type": "token", "token": answer})}
+                yield {"data": json.dumps({"type": "done", "answer": answer,
+                                           "confidence_level": "HIGH",
+                                           "citations": [],
+                                           "retrieval_time_ms": 0,
+                                           "generation_time_ms": 0})}
+                return
+
+            retrieval_query = await _translate_query_to_english(req.message)
+            hyde_emb = await _generate_hyde_embedding(retrieval_query) if settings.ENABLE_HYDE else None
+            chunks = await hybrid_retrieve(db, chatbot, retrieval_query,
+                                           top_k=chatbot.top_k, hyde_embedding=hyde_emb)
+            retrieval_ms = int((_time.time() - retrieval_start) * 1000)
+
+            if not chunks:
+                msg = chatbot.fallback_message or "I don't have enough information to answer that."
+                yield {"data": json.dumps({"type": "token", "token": msg})}
+                yield {"data": json.dumps({"type": "done", "answer": msg,
+                                           "confidence_level": "NONE",
+                                           "citations": [],
+                                           "retrieval_time_ms": retrieval_ms,
+                                           "generation_time_ms": 0})}
+                return
+
+            top_score = max(c.score for c in chunks)
+            confidence_level, confidence_score = compute_confidence(top_score, chatbot)
+            if confidence_level == "NONE":
+                msg = chatbot.fallback_message or "I don't have enough information."
+                yield {"data": json.dumps({"type": "token", "token": msg})}
+                yield {"data": json.dumps({"type": "done", "answer": msg,
+                                           "confidence_level": "NONE",
+                                           "citations": [],
+                                           "retrieval_time_ms": retrieval_ms,
+                                           "generation_time_ms": 0})}
+                return
+
+            context_chunks = chunks[:settings.DEFAULT_MAX_CONTEXT_DOCS]
+            context = "\n\n---\n\n".join(
+                f"[{i}{' (' + c.section_heading + ')' if c.section_heading else ''}]\n{c.content}"
+                for i, c in enumerate(context_chunks, 1)
+            )
+            system_prompt = GROUNDED_SYSTEM_PROMPT
+            if chatbot.system_prompt:
+                system_prompt = chatbot.system_prompt + "\n\n" + system_prompt
+            lang = classification.get("detected_language", "en")
+            if lang == "ha":
+                system_prompt += "\n\nLANGUAGE: Respond entirely in Hausa."
+
+            user_prompt = (
+                f"RETRIEVED CONTEXT:\n{context}\n\n"
+                f"USER QUESTION: {req.message}\n\n"
+                "Based ONLY on the context above, answer helpfully."
+            )
+
+            # Streaming LLM call via httpx
+            gen_start = _time.time()
+            openrouter_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
+            base = settings.OPENROUTER_BASE_URL.rstrip("/")
+            endpoint = (f"{base}/chat/completions" if base.endswith("/v1")
+                        else f"{base}/v1/chat/completions")
+            payload = {
+                "model": settings.OPENROUTER_MODEL,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": chatbot.temperature,
+                "max_tokens": settings.DEFAULT_MAX_RESPONSE_TOKENS,
+                "stream": True,
+            }
+
+            full_answer = ""
+            async with httpx.AsyncClient(timeout=60.0) as http_client:
+                async with http_client.stream(
+                    "POST", endpoint,
+                    json=payload,
+                    headers={"Authorization": f"Bearer {openrouter_key}",
+                             "Content-Type": "application/json"},
+                ) as resp:
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            chunk_data = json.loads(raw)
+                            token = (chunk_data.get("choices", [{}])[0]
+                                     .get("delta", {}).get("content", ""))
+                            if token:
+                                full_answer += token
+                                yield {"data": json.dumps({"type": "token", "token": token})}
+                        except json.JSONDecodeError:
+                            pass
+
+            gen_ms = int((_time.time() - gen_start) * 1000)
+
+            citations = [
+                {
+                    "document_id": str(c.document_id),
+                    "chunk_index": c.chunk_index,
+                    "content_preview": c.content[:200],
+                    "score": round(c.score, 3),
+                }
+                for c in chunks[:5]
+            ]
+            yield {"data": json.dumps({
+                "type": "done",
+                "answer": full_answer,
+                "confidence_level": confidence_level,
+                "confidence_score": round(confidence_score, 3),
+                "citations": citations,
+                "retrieval_time_ms": retrieval_ms,
+                "generation_time_ms": gen_ms,
+            })}
+
+            # Persist assistant message
+            async with async_session() as _save_db:
+                await save_message(
+                    _save_db, conv.id, MessageRole.ASSISTANT, full_answer,
+                    confidence_level=confidence_level,
+                    confidence_score=confidence_score,
+                    is_grounded=True,
+                    citations_json={"citations": citations} if citations else None,
+                    retrieval_time_ms=retrieval_ms,
+                    generation_time_ms=gen_ms,
+                )
+                await _save_db.commit()
+
+        except Exception as exc:
+            logger.error("stream_error slug=%s error=%s", slug, exc)
+            yield {"data": json.dumps({"type": "error", "detail": str(exc)[:200]})}
+
+    return EventSourceResponse(_event_generator())
+
+
 @router.websocket("/{slug}/ws")
 async def chat_ws(websocket: WebSocket, slug: str):
     """WebSocket streaming chat endpoint."""
@@ -419,10 +624,13 @@ async def chat_ws(websocket: WebSocket, slug: str):
                 ws_mw = _get_translation_mw()
                 ws_rag_holder: list = [None]
 
+                ws_channel = msg.get("channel", "web")
+
                 async def _ws_service_fn(translated_msg: str) -> str:
                     ws_rag_holder[0] = await query_chatbot(
                         db, chatbot, translated_msg,
                         conversation_id=conv.id,
+                        channel=ws_channel,
                     )
                     return ws_rag_holder[0].answer
 
@@ -438,6 +646,7 @@ async def chat_ws(websocket: WebSocket, slug: str):
                     rag_result = await query_chatbot(
                         db, chatbot, user_message,
                         conversation_id=conv.id,
+                        channel=ws_channel,
                     )
                     ws_final_answer = rag_result.answer
 

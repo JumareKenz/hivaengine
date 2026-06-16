@@ -48,6 +48,7 @@ def _try_rs256_jwt(token: str) -> Optional[Dict[str, Any]]:
             "user_id": payload.get("sub", ""),
             "org_id": payload.get("org_id", ""),
             "org_role": payload.get("org_role", ""),
+            "org_name": payload.get("org_name", ""),
             "state_code": payload.get("state_code", ""),
             "auth_method": "rs256_jwt",
             "authenticated": True,
@@ -64,14 +65,30 @@ async def authenticate(
     Authenticate via API key or org RS256 JWT.
 
     Priority:
-    1. X-API-Key header matching ADMIN_API_KEY
+    1. Bearer token as RS256 JWT from chatbot platform (org login) — checked
+       first so that nginx's injected X-API-Key does not shadow a real JWT
     2. Bearer token matching ADMIN_API_KEY (plain string)
-    3. Bearer token as RS256 JWT from chatbot platform (org login)
-    4. Development mode (no key configured — allow access)
+    3. X-API-Key header matching ADMIN_API_KEY
     """
     admin_key = settings.ADMIN_API_KEY
 
-    # Try X-API-Key header
+    if credentials:
+        token = credentials.credentials
+        # RS256 org JWT wins over everything — nginx injects X-API-Key on every
+        # /api/v2/* request, so we must check the Bearer token first or the
+        # injected key always short-circuits org routing.
+        org_auth = _try_rs256_jwt(token)
+        if org_auth:
+            return org_auth
+        # Fall back: bearer token used as a plain API key
+        if admin_key and token == admin_key:
+            return {
+                "user_id": "admin",
+                "auth_method": "bearer",
+                "authenticated": True,
+            }
+
+    # X-API-Key header (nginx-injected or sent directly by server-side clients)
     if api_key and admin_key and api_key == admin_key:
         return {
             "user_id": "admin",
@@ -79,21 +96,6 @@ async def authenticate(
             "authenticated": True,
         }
 
-    if credentials:
-        token = credentials.credentials
-        # Try bearer token as plain API key
-        if admin_key and token == admin_key:
-            return {
-                "user_id": "admin",
-                "auth_method": "bearer",
-                "authenticated": True,
-            }
-        # Try bearer token as RS256 org JWT
-        org_auth = _try_rs256_jwt(token)
-        if org_auth:
-            return org_auth
-
-    # No key configured — deny all access (matches v1 auth.py behaviour)
     if not admin_key:
         raise HTTPException(
             status_code=401,

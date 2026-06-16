@@ -485,7 +485,7 @@ async def refresh_schema(
 
     return SchemaResponse(
         connection_id=conn_id,
-        schema=schema,
+        schema_data=schema,
         cached=False,  # freshly computed
         captured_at=now,
         expires_at=now + timedelta(seconds=settings.SCHEMA_CACHE_TTL_SECONDS),
@@ -525,7 +525,7 @@ async def get_schema(
 
     return SchemaResponse(
         connection_id=conn_id,
-        schema=schema,
+        schema_data=schema,
         cached=schema is not None,
         captured_at=captured_at,
     )

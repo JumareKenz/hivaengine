@@ -49,7 +49,7 @@ class TestListStates:
         codes = [s["code"] for s in data["states"]]
         assert "zamfara" in codes
         assert "kano" in codes
-        assert "bauchi" in codes
+        assert "fct" in codes
 
     def test_list_states_structure(self, client):
         resp = client.get("/api/v2/states")

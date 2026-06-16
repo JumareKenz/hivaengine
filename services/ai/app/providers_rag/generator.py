@@ -214,65 +214,39 @@ Based ONLY on the context above, provide a helpful answer. If the context doesn'
             {"role": "user", "content": user_prompt},
         ]
         
-        # Prepare API call
-        api_url = settings.LLM_API_URL
-        api_key = getattr(settings, "LLM_API_KEY", None)
-        model = settings.LLM_MODEL
-        
-        # Determine API format
-        is_openai_compatible = api_key is not None or "groq" in api_url.lower() or "openai" in api_url.lower()
-        
-        if is_openai_compatible:
-            # OpenAI/Groq format
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": self.config.temperature,  # Low for determinism
-                "max_tokens": self.config.max_response_tokens,
-                "stream": False,
-            }
-            base = api_url.rstrip("/")
-            if base.endswith("/v1"):
-                endpoint = f"{base}/chat/completions"
-            else:
-                endpoint = f"{base}/v1/chat/completions"
-            
-            headers = {"Content-Type": "application/json"}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-        else:
-            # Ollama format
-            payload = {
-                "model": model,
-                "messages": messages,
-                "stream": False,
-                "options": {
-                    "temperature": self.config.temperature,
-                },
-            }
-            endpoint = f"{api_url.rstrip('/')}/api/chat"
-            headers = {"Content-Type": "application/json"}
-        
+        # Prepare API call — use Groq as the primary LLM
+        api_key = settings.effective_llm_api_key
+        base_url = settings.effective_llm_base_url.rstrip("/")
+        model = settings.GROQ_MODELS[0] if settings.GROQ_MODELS else settings.LLM_MODEL
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_response_tokens,
+            "stream": False,
+        }
+        endpoint = f"{base_url}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
         # Make API call
         async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT_SECONDS) as client:
             response = await client.post(endpoint, json=payload, headers=headers)
-            
+
             if response.status_code != 200:
                 logger.error(f"LLM API error {response.status_code}: {response.text[:500]}")
                 raise Exception(f"LLM API error: {response.status_code}")
-            
+
             data = response.json()
-        
+
         # Parse response
-        if is_openai_compatible:
-            choices = data.get("choices", [])
-            if choices:
-                return (choices[0].get("message", {}).get("content") or "").strip()
-            return ""
-        else:
-            msg = data.get("message", {})
-            return (msg.get("content") or "").strip()
-    
+        choices = data.get("choices", [])
+        if choices:
+            return (choices[0].get("message", {}).get("content") or "").strip()
+        return ""
+
     def _handle_token_truncation(self, response: str) -> str:
         """
         Handle token truncation by ensuring complete sentences.

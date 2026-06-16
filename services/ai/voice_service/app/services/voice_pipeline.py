@@ -301,8 +301,8 @@ async def synthesizeSpeech(
     Synthesize speech via ElevenLabs (~0.5s). Falls back to Google TTS.
     Never raises. On total failure audio=b"" and error is set.
     """
-    if len(text) > 2500:
-        text = text[:2497] + "..."
+    from app.services.tts_service import truncate_for_tts
+    text = truncate_for_tts(text)
 
     el_key = (
         os.getenv("VOICE_ELEVENLABS_API_KEY", "")

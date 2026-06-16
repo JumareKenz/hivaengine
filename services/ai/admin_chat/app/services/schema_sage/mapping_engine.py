@@ -44,7 +44,7 @@ _PII_PATTERNS = [
     r"ip_?addr|location|latitude|longitude)",
 ]
 
-_BATCH_SIZE = 5   # tables per Groq call
+_BATCH_SIZE = 3   # tables per Groq call (kept small for wide tables)
 
 
 def _adjust_confidence(col_name: str, raw_score: float) -> float:
@@ -62,9 +62,12 @@ def _adjust_confidence(col_name: str, raw_score: float) -> float:
 
 
 def _is_pii_candidate(col_name: str, confidence: float) -> bool:
-    """Conservative PII flagging: flag if name matches pattern OR confidence < 0.8."""
-    if confidence < 0.8:
-        return True
+    """PII flagging based on column name patterns only.
+
+    Low confidence is handled separately by `needs_review` — using it
+    to blanket-flag PII causes 97 %+ false positives and empties out
+    the column context the LLM needs for SQL generation.
+    """
     name_lower = col_name.lower()
     for pat in _PII_PATTERNS:
         if re.search(pat, name_lower):
@@ -155,7 +158,7 @@ async def _call_groq_for_mappings(
             prompt=user_prompt,
             system_prompt=_SYSTEM_PROMPT,
             temperature=0.0,
-            max_tokens=4000,
+            max_tokens=8000,
         )
     except Exception as exc:
         logger.warning("Groq call failed for mapping batch: %s", exc)
@@ -188,8 +191,10 @@ def _parse_groq_entry(
         rc = raw_cols_by_name.get(col.name, {})
         raw_score = float(rc.get("confidence_score", 0.5))
         adj_score = _adjust_confidence(col.name, raw_score)
-        pii = rc.get("is_pii", _is_pii_candidate(col.name, adj_score))
-        # Conservative override: if confidence < 0.8 and name has PII hint → force pii=True
+        # Trust Groq's is_pii when present; fall back to name-pattern heuristic
+        groq_pii = rc.get("is_pii")
+        pii = groq_pii if groq_pii is not None else _is_pii_candidate(col.name, adj_score)
+        # Always override to True when name clearly matches a PII pattern
         pii = pii or _is_pii_candidate(col.name, adj_score)
 
         columns.append(ColumnMapEntry(
@@ -287,7 +292,7 @@ async def persist_mappings(
 
     async with platform_pool.acquire() as db:
         for entry in entries:
-            mapping_id = str(uuid.uuid4())
+            mid = uuid.uuid4()
 
             # Upsert table-level mapping
             existing = await db.fetchrow(
@@ -296,24 +301,23 @@ async def persist_mappings(
                 connection_id, entry.physical_table,
             )
             if existing:
-                mapping_id = str(existing["id"])
+                mid = existing["id"]  # already a uuid.UUID from asyncpg
                 await db.execute(
                     """
                     UPDATE sage_semantic_mappings SET
-                        logical_entity = $3,
-                        description = $4,
-                        domain_tags = $5::jsonb,
-                        example_questions = $6::jsonb,
-                        onboarding_status = $7,
-                        updated_at = $8
-                    WHERE id = $9
+                        logical_entity = $1,
+                        description = $2,
+                        domain_tags = $3::jsonb,
+                        example_questions = $4::jsonb,
+                        onboarding_status = $5,
+                        updated_at = $6
+                    WHERE id = $7
                     """,
-                    connection_id, entry.physical_table,
                     entry.logical_entity, entry.description,
                     json.dumps(entry.domain_tags),
                     json.dumps(entry.example_questions),
                     entry.onboarding_status,
-                    now, mapping_id,
+                    now, mid,
                 )
             else:
                 await db.execute(
@@ -322,7 +326,7 @@ async def persist_mappings(
                         (id, connection_id, org_id, physical_table, logical_entity,
                          description, domain_tags, example_questions, onboarding_status,
                          created_at, updated_at)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$10)
+                    VALUES ($1::uuid,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$10)
                     ON CONFLICT (connection_id, physical_table) DO UPDATE SET
                         logical_entity = EXCLUDED.logical_entity,
                         description = EXCLUDED.description,
@@ -331,7 +335,7 @@ async def persist_mappings(
                         onboarding_status = EXCLUDED.onboarding_status,
                         updated_at = NOW()
                     """,
-                    mapping_id, connection_id, org_id,
+                    str(mid), connection_id, org_id,
                     entry.physical_table, entry.logical_entity,
                     entry.description,
                     json.dumps(entry.domain_tags),
@@ -339,7 +343,7 @@ async def persist_mappings(
                     entry.onboarding_status, now,
                 )
 
-            mapping_ids[entry.physical_table] = mapping_id
+            mapping_ids[entry.physical_table] = str(mid)
 
             # Upsert column-level mappings
             for col in entry.columns:
@@ -350,7 +354,7 @@ async def persist_mappings(
                          logical_name, business_label, description, data_type, unit,
                          is_pii, is_metric, confidence_score, needs_review,
                          created_at, updated_at)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
+                    VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
                     ON CONFLICT (connection_id, mapping_id, physical_column) DO UPDATE SET
                         logical_name = EXCLUDED.logical_name,
                         business_label = EXCLUDED.business_label,
@@ -363,7 +367,7 @@ async def persist_mappings(
                         needs_review = EXCLUDED.needs_review,
                         updated_at = NOW()
                     """,
-                    str(uuid.uuid4()), mapping_id, connection_id, org_id,
+                    str(uuid.uuid4()), mid, connection_id, org_id,
                     col.physical_column, col.logical_name, col.business_label,
                     col.description, col.data_type, col.unit,
                     col.is_pii, col.is_metric, col.confidence_score, col.needs_review,

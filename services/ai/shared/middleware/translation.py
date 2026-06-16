@@ -163,8 +163,8 @@ _IG_VOCAB_MIN_HITS = 2
 
 # ── Translation Groq model ────────────────────────────────────────────────────
 
-TRANSLATION_MODEL = "llama-3.3-70b-versatile"
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+TRANSLATION_MODEL = "openai/gpt-oss-120b"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"  # Points to Groq
 
 # ── Data models ───────────────────────────────────────────────────────────────
 

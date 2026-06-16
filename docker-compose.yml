@@ -4,20 +4,19 @@
 # First Principles Design:
 # - Single command startup: docker-compose up -d
 # - Hot reload for development (code changes reflect immediately)
-# - Schema isolation for shared PostgreSQL (dcal_claims, chatbot_platform)
+# - Schema isolation for shared PostgreSQL (chatbot_platform)
 # - Health checks ensure proper startup order
 # - Network isolation between services
 #
 # Services:
-# - PostgreSQL: Shared database (dcal_claims, chatbot_platform schemas)
+# - PostgreSQL: Shared database (chatbot_platform schema)
 # - MySQL: Admin Chat analytics (read-only replica)
 # - Redis: Shared caching, sessions, conversation persistence
 # - Qdrant: Vector database for RAG
-# - Main RAG (Port 8000): Provider RAG + Clinical PPH (state chatbots removed)
-# - Clinical PPH (Port 8002): Clinical document retrieval service
-# - Claims Automation (Port 8003): DCAL claims processing service
+# - Main RAG (Port 8000): Provider RAG
 # - Admin Chat (Port 8001): SQL analytics chatbot service
 # - Chatbot Platform (Port 8400): Multi-tenant state chatbots (Osun, Zamfara, etc.)
+# - Voice Service (Port 8500): Cloud STT/TTS service
 # - NGINX: API gateway with unified routing
 #
 # Migration Notes:
@@ -117,106 +116,8 @@ services:
       QDRANT__SERVICE__GRPC_PORT: 6334
 
   # ============================================
-# AI SERVICES
+  # AI SERVICES
   # ============================================
-
-  # Clinical PPH Service (Port 8002)
-  clinical_pph:
-    build:
-      context: ./services/ai
-      dockerfile: clinical_pph/Dockerfile
-    container_name: hiva_clinical_pph
-    environment:
-      # Service Configuration
-      SERVICE_NAME: clinical-pph
-      PORT: 8002
-      
-      # JWT Configuration (using shared auth)
-      JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
-      JWT_ISSUER: hiva-auth
-      
-      # Qdrant Vector Database
-      QDRANT_HOST: qdrant
-      QDRANT_PORT: 6333
-      QDRANT_COLLECTION: clinical_pph
-      
-      # Redis Cache
-      REDIS_URL: redis://redis:6379/0
-      
-      # Logging
-      LOG_LEVEL: INFO
-      LOG_FORMAT: json
-    volumes:
-      - ./services/ai/clinical_pph:/app/clinical_pph:ro
-      - ./services/ai/shared:/app/shared:ro
-      - ./keys:/run/secrets:ro
-    ports:
-      - "8002:8002"
-    depends_on:
-      qdrant:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-    networks:
-      - hiva_network
-    restart: unless-stopped
-    # Development: Hot reload
-    command: uvicorn clinical_pph.main:app --host 0.0.0.0 --port 8002 --reload --reload-dir /app
-
-  # Claims Automation Service (Port 8003)
-  claims_automation:
-    build:
-      context: ./services/ai/claims_automation
-      dockerfile: Dockerfile
-    container_name: hiva_claims_automation
-    environment:
-      # Service Configuration
-      SERVICE_NAME: claims-automation
-      PORT: 8003
-      
-      # Database (PostgreSQL with dcal_claims schema)
-      DATABASE_URL: postgresql://hiva:hiva_dev_password@postgres:5432/hiva_shared?options=-csearch_path=dcal_claims,public
-      
-      # JWT Configuration
-      JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
-      JWT_ISSUER: hiva-auth
-      
-      # Redis
-      REDIS_URL: redis://redis:6379/1
-      
-      # Groq API
-      GROQ_API_KEY: ${GROQ_API_KEY}
-      
-      # Logging
-      LOG_LEVEL: INFO
-      LOG_FORMAT: json
-    volumes:
-      - ./services/ai/claims_automation/src:/app/src:ro
-      - ./services/ai/shared:/app/shared:ro
-      - ./keys:/run/secrets:ro
-    ports:
-      - "8003:8003"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-    networks:
-      - hiva_network
-    restart: unless-stopped
-    command: uvicorn src.main:app --host 0.0.0.0 --port 8003 --reload --reload-dir /app/src
 
   # Admin Chat Service (Port 8001)
   admin_chat:
@@ -290,14 +191,8 @@ services:
   # ============================================
   # Port 8000: Main RAG - Provider-only (state chatbots moved to platform)
   # Port 8400: Chatbot Platform - Multi-tenant state chatbots
-  # 
-  # Migration Notes:
-  # - State-specific chatbots (Osun, Zamfara, etc.) now run on :8400
-  # - Main RAG (:8000) handles Provider RAG + Clinical PPH only
-  # - Qdrant stores all vector data
-  # - Redis used for conversation persistence
 
-  # Main RAG Service - Provider RAG + Clinical PPH (Port 8000)
+  # Main RAG Service - Provider RAG (Port 8000)
   main_rag:
     build:
       context: ./services/ai
@@ -491,10 +386,6 @@ services:
       - "80:80"
       - "443:443"
     depends_on:
-      clinical_pph:
-        condition: service_healthy
-      claims_automation:
-        condition: service_healthy
       admin_chat:
         condition: service_healthy
       chatbot_platform:

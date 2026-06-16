@@ -18,17 +18,9 @@ class LLMClient:
     - Automatic provider switching on failure
     """
     
-    # Groq models to try in order of preference (verified available Jan 2026)
+    # Groq models to try in order of preference
     GROQ_MODELS = [
-        "meta-llama/llama-4-scout-17b-16e-instruct",    # Llama 4 - new, reliable
-        "meta-llama/llama-4-maverick-17b-128e-instruct", # Llama 4 variant
-        "moonshotai/kimi-k2-instruct",                   # Kimi K2
-        "groq/compound-mini",                            # Groq native
-        "qwen/qwen3-32b",                                # Qwen 3
-        "llama-3.3-70b-versatile",                       # May need activation
-        "llama-3.1-8b-instant",                          # May need activation
-        "openai/gpt-oss-20b",                            # Smaller, higher limits
-        "openai/gpt-oss-120b",                           # Very low TPM (8000)
+        "openai/gpt-oss-120b",  # Primary
     ]
     
     def __init__(self):
@@ -37,8 +29,8 @@ class LLMClient:
         self.runpod_base_url = settings.RUNPOD_BASE_URL
         self.runpod_model = settings.LLM_MODEL
         
-        self.groq_api_key = settings.GROQ_API_KEY
-        self.groq_base_url = settings.GROQ_BASE_URL
+        self.groq_api_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
+        self.groq_base_url = settings.OPENROUTER_BASE_URL
         
         # Start with RunPod if configured
         if self.runpod_base_url and self.runpod_api_key:

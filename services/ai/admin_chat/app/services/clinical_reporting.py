@@ -357,18 +357,21 @@ async def generate_weekly_summary() -> str:
 
 async def _call_groq(prompt: str) -> Optional[str]:
     """
-    Call Groq API with llama-3.1-8b-instant (cheapest available model).
-    Tries groq library first, falls back to httpx. Returns text or raises.
+    Call Groq API for clinical reporting summaries.
+    Falls back through env vars → settings. Returns text or raises.
     """
-    api_key = os.getenv("GROQ_API_KEY", "")
+    api_key = os.getenv("OPENROUTER_API_KEY", "") or os.getenv("GROQ_API_KEY", "")
     if not api_key:
         try:
             from app.core.config import settings as _s
-            api_key = getattr(_s, "GROQ_API_KEY", "")
+            api_key = getattr(_s, "OPENROUTER_API_KEY", "") or getattr(_s, "GROQ_API_KEY", "")
         except Exception:
             pass
     if not api_key:
-        raise RuntimeError("GROQ_API_KEY not configured")
+        raise RuntimeError("OPENROUTER_API_KEY not configured")
+
+    base_url = "https://api.groq.com/openai/v1"
+    model = "openai/gpt-oss-120b"
 
     messages = [
         {
@@ -378,30 +381,16 @@ async def _call_groq(prompt: str) -> Optional[str]:
         {"role": "user", "content": prompt},
     ]
 
-    # Prefer the groq SDK
-    try:
-        import groq as _groq_lib  # type: ignore
-        client = _groq_lib.AsyncGroq(api_key=api_key, timeout=30.0)
-        resp = await client.chat.completions.create(
-            model="llama-3.1-8b-instant",
-            messages=messages,
-            temperature=0.3,
-            max_tokens=600,
-        )
-        return resp.choices[0].message.content.strip()
-    except ImportError:
-        pass  # fall through to httpx
-
     import httpx
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
-            "https://api.groq.com/openai/v1/chat/completions",
+            f"{base_url}/chat/completions",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
             json={
-                "model": "llama-3.1-8b-instant",
+                "model": model,
                 "messages": messages,
                 "temperature": 0.3,
                 "max_tokens": 600,

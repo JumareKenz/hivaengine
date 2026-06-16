@@ -172,31 +172,6 @@ class TestBaseAgent:
         return MockAgent(kb_id="test", kb_name="Test KB")
 
 
-class TestClinicalPPHAgent:
-    """Test PPH Clinical Agent specific behavior."""
-
-    def test_clinical_has_stricter_thresholds(self):
-        """Clinical agent uses stricter evidence thresholds."""
-        from app.agents.clinical_pph_agent import PPHClinicalAgent
-
-        agent = PPHClinicalAgent()
-
-        # Clinical should have higher thresholds
-        assert agent.MIN_EVIDENCE_SCORE >= 0.4
-        assert agent.MIN_EVIDENCE_COUNT >= 2
-
-    def test_clinical_refusal_includes_safety_message(self):
-        """Clinical refusals must include healthcare professional advice."""
-        from app.agents.clinical_pph_agent import PPHClinicalAgent
-
-        agent = PPHClinicalAgent()
-        response = agent.create_refusal("test", "sess", "No evidence")
-
-        # Must include safety language
-        assert "healthcare professional" in response.answer.lower() or "medical" in response.answer.lower()
-        assert response.is_refusal is True
-
-
 class TestCustomerAgent:
     """Test Customer/State Agent behavior."""
 

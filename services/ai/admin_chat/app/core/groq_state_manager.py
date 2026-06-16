@@ -19,12 +19,12 @@ logger = logging.getLogger("hiva.groq_state")
 
 @dataclass
 class StateGroqConfig:
-    """Configuration for one state's Groq API access."""
+    """Configuration for one state's LLM API access."""
     state_code: str
     api_key: str
     monthly_budget_usd: float = 100.0
     requests_per_minute: int = 100
-    model: str = "openai/gpt-oss-20b"
+    model: str = "openai/gpt-oss-120b"
 
 
 @dataclass
@@ -66,7 +66,6 @@ class StateGroqClient:
     """Groq client bound to a single state with budget enforcement."""
 
     FALLBACK_MODELS = [
-        "openai/gpt-oss-20b",
         "openai/gpt-oss-120b",
     ]
 
@@ -160,7 +159,7 @@ class StateGroqClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        base_url = settings.GROQ_BASE_URL
+        base_url = settings.OPENROUTER_BASE_URL
         timeout = aiohttp.ClientTimeout(total=settings.LLM_TIMEOUT)
 
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -232,7 +231,7 @@ class StateGroqManager:
         except Exception:
             pass
 
-        shared_key = settings.GROQ_API_KEY
+        shared_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
         state_codes = state_config_manager.list_codes()
 
         for code in state_codes:
@@ -255,7 +254,7 @@ class StateGroqManager:
             # Load per-state config overrides
             budget = 100.0
             rpm = 100
-            model = settings.GROQ_PRIMARY_MODEL or "openai/gpt-oss-20b"
+            model = settings.GROQ_PRIMARY_MODEL or "openai/gpt-oss-120b"
             if state_configs and code in state_configs:
                 cfg = state_configs[code]
                 budget = cfg.get("budget", budget)

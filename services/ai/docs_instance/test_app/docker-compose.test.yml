@@ -1,0 +1,30 @@
+version: "3.9"
+
+services:
+  # Production instance (docs disabled)
+  hiva-prod:
+    build: .
+    container_name: hiva-prod-test
+    ports:
+      - "8001:8001"
+    environment:
+      - ENABLE_API_DOCS=false
+      - PORT=8001
+    networks:
+      - hiva-test-network
+
+  # Documentation instance (docs enabled)
+  hiva-docs:
+    build: .
+    container_name: hiva-docs-test
+    ports:
+      - "8002:8002"
+    environment:
+      - ENABLE_API_DOCS=true
+      - PORT=8002
+    networks:
+      - hiva-test-network
+
+networks:
+  hiva-test-network:
+    driver: bridge

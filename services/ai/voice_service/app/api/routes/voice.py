@@ -69,20 +69,15 @@ def _stt_configured() -> bool:
     """True if at least one cloud STT key is present."""
     settings = get_settings()
     return bool(
-        os.getenv("VOICE_GROQ_API_KEY") or os.getenv("GROQ_API_KEY") or settings.GROQ_API_KEY
+        os.getenv("VOICE_OPENROUTER_API_KEY") or os.getenv("OPENROUTER_API_KEY") or settings.OPENROUTER_API_KEY
+        or os.getenv("VOICE_GROQ_API_KEY") or os.getenv("GROQ_API_KEY") or settings.GROQ_API_KEY
         or os.getenv("VOICE_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY") or settings.OPENAI_API_KEY
     )
 
 
 def _tts_configured() -> bool:
-    """True if at least one cloud TTS credential is present."""
-    settings = get_settings()
-    return bool(
-        os.getenv("VOICE_ELEVENLABS_API_KEY") or os.getenv("ELEVENLABS_API_KEY")
-        or getattr(settings, "ELEVENLABS_API_KEY", "")
-        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON")
-    )
+    """gTTS requires no API key — always available."""
+    return True
 
 
 # ── WebSocket endpoint ────────────────────────────────────────────────────────
@@ -142,7 +137,7 @@ async def voice_stream(
 
     # JWT validation
     try:
-        user: VoiceUser = validate_websocket_token(token)
+        user: VoiceUser = await validate_websocket_token(token)
     except WebSocketException:
         await websocket.close(code=1008, reason="Invalid token")
         return
@@ -219,116 +214,35 @@ async def health_check(
     # ── Provider probes ───────────────────────────────────────────────────────
     providers: dict = {}
 
-    # Groq Whisper probe
-    t0 = time.monotonic()
-    groq_key = (
-        os.getenv("VOICE_GROQ_API_KEY", "") or os.getenv("GROQ_API_KEY", "")
-        or settings.GROQ_API_KEY
-    )
-    if groq_key:
+    # STT probe — OpenRouter (primary) → Groq → OpenAI; report the active one
+    _stt_candidates = [
+        ("openrouter_stt", os.getenv("VOICE_OPENROUTER_API_KEY", "") or os.getenv("OPENROUTER_API_KEY", "") or settings.OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/models"),
+        ("groq_stt",       os.getenv("VOICE_GROQ_API_KEY", "")       or os.getenv("GROQ_API_KEY", "")       or settings.GROQ_API_KEY,       "https://api.groq.com/openai/v1/models"),
+        ("openai_stt",     os.getenv("VOICE_OPENAI_API_KEY", "")      or os.getenv("OPENAI_API_KEY", "")      or settings.OPENAI_API_KEY,      "https://api.openai.com/v1/models"),
+    ]
+    stt_ok = False
+    for _label, _key, _url in _stt_candidates:
+        t0 = time.monotonic()
+        if not _key:
+            continue
         try:
             async with httpx.AsyncClient(timeout=3.0) as c:
-                r = await c.get(
-                    "https://api.groq.com/openai/v1/models",
-                    headers={"Authorization": f"Bearer {groq_key}"},
-                )
-            groq_ok, groq_detail = r.status_code < 500, f"HTTP {r.status_code}"
+                r = await c.get(_url, headers={"Authorization": f"Bearer {_key}"})
+            _ok, _detail = r.status_code < 500, f"HTTP {r.status_code}"
         except Exception as exc:
-            groq_ok, groq_detail = False, str(exc)
-    else:
-        groq_ok, groq_detail = False, "no api key"
-    providers["groq_stt"] = {
-        "ok": groq_ok,
-        "latency_ms": int((time.monotonic() - t0) * 1000),
-        "detail": groq_detail,
-    }
+            _ok, _detail = False, str(exc)
+        providers[_label] = {"ok": _ok, "latency_ms": int((time.monotonic() - t0) * 1000), "detail": _detail}
+        if _ok:
+            stt_ok = True
+            break  # report only the active provider
 
-    # OpenAI Whisper probe (only if Groq absent)
-    if not groq_key:
-        t0 = time.monotonic()
-        oai_key = (
-            os.getenv("VOICE_OPENAI_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
-            or settings.OPENAI_API_KEY
-        )
-        if oai_key:
-            try:
-                async with httpx.AsyncClient(timeout=3.0) as c:
-                    r = await c.get(
-                        "https://api.openai.com/v1/models",
-                        headers={"Authorization": f"Bearer {oai_key}"},
-                    )
-                oai_ok, oai_detail = r.status_code < 500, f"HTTP {r.status_code}"
-            except Exception as exc:
-                oai_ok, oai_detail = False, str(exc)
-        else:
-            oai_ok, oai_detail = False, "no api key"
-        providers["openai_stt"] = {
-            "ok": oai_ok,
-            "latency_ms": int((time.monotonic() - t0) * 1000),
-            "detail": oai_detail,
-        }
-
-    # ElevenLabs probe
-    t0 = time.monotonic()
-    el_key = (
-        os.getenv("VOICE_ELEVENLABS_API_KEY", "") or os.getenv("ELEVENLABS_API_KEY", "")
-        or getattr(settings, "ELEVENLABS_API_KEY", "")
-    )
-    if el_key:
-        try:
-            # Test actual synthesis permission (the only permission voice service needs)
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.post(
-                    "https://api.elevenlabs.io/v1/text-to-speech/cgSgspJ2msm6clMCkdW9/stream",
-                    headers={"xi-api-key": el_key, "Content-Type": "application/json"},
-                    json={
-                        "text": "Hi.",
-                        "model_id": "eleven_turbo_v2_5",
-                        "output_format": "pcm_22050",
-                        "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
-                    },
-                )
-            el_ok, el_detail = r.status_code == 200, f"HTTP {r.status_code}"
-        except Exception as exc:
-            el_ok, el_detail = False, str(exc)
-    else:
-        el_ok, el_detail = False, "no api key"
-    providers["elevenlabs_tts"] = {
-        "ok": el_ok,
-        "latency_ms": int((time.monotonic() - t0) * 1000),
-        "detail": el_detail,
-    }
-
-    # Google Cloud TTS probe
-    t0 = time.monotonic()
-    has_google = bool(
-        os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON")
-    )
-    google_ok, google_detail = False, "no credentials"
-    if has_google:
-        try:
-            from app.services.tts_service import _google_access_token
-            loop = asyncio.get_running_loop()
-            token = await loop.run_in_executor(None, _google_access_token)
-            google_ok     = token is not None
-            google_detail = "credentials valid" if google_ok else "auth failed"
-        except Exception as exc:
-            google_detail = str(exc)
-    providers["google_tts"] = {
-        "ok": google_ok,
-        "latency_ms": int((time.monotonic() - t0) * 1000),
-        "detail": google_detail,
-    }
+    providers["gtts"] = {"ok": True, "detail": "no key required"}
 
     # ── Determine overall status ──────────────────────────────────────────────
-    # Mark unhealthy (but still return 200) if critical providers are absent
     if not stt_ready or not tts_ready:
         overall = "not_ready"
-    elif not (groq_ok or providers.get("openai_stt", {}).get("ok")):
-        overall = "degraded"   # STT keys set but can't reach provider
-    elif not (el_ok or google_ok):
-        overall = "degraded"   # TTS keys set but can't reach any provider
+    elif not stt_ok:
+        overall = "degraded"   # STT keys set but can't reach any provider
     else:
         overall = "healthy"
 

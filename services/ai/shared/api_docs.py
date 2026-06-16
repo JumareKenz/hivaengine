@@ -46,12 +46,6 @@ SERVICES = [
         requires_auth=True
     ),
     ServiceEndpoint(
-        name="Clinical PPH",
-        url="http://clinical_pph:8002",
-        public_path="/api/v1/clinical",
-        requires_auth=True
-    ),
-    ServiceEndpoint(
         name="Claims Automation",
         url="http://claims_automation:8003",
         public_path="/api/v1/claims",

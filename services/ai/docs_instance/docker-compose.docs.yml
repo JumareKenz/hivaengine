@@ -1,0 +1,35 @@
+version: "3.9"
+
+services:
+  hiva-docs:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hiva-docs-instance
+    ports:
+      - "127.0.0.1:8002:8002"
+    environment:
+      - ENABLE_API_DOCS=true
+      - PORT=8002
+      - HOST=0.0.0.0
+      - API_ROOT_PATH=
+      - UVICORN_WORKERS=2
+      - LOG_LEVEL=info
+      # Use existing infrastructure
+      - PLATFORM_DB_URL=postgresql://hiva:hiva_dev_password@localhost:5432/hiva_shared
+      - REDIS_URL=redis://localhost:6379/1
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - ALLOWED_ORIGINS=https://docs.hiva.chat,https://hiva.chat,http://localhost:3000
+      - RATE_LIMIT_PER_MINUTE=60
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Optional: Redis for docs instance (shares host redis)
+  # Using host networking for existing redis

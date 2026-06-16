@@ -1,0 +1,162 @@
+{
+  "generated_at": "2026-05-02T17:36:21.233891",
+  "baseline_file": "unknown",
+  "current_file": "unknown",
+  "summary": {
+    "total_questions": 20,
+    "improvements_count": 2,
+    "regressions_count": 7,
+    "overall_baseline": 0.21726274946698815,
+    "overall_current": 0.13626234664212702,
+    "overall_delta": -0.08100040282486112
+  },
+  "metric_deltas": {
+    "faithfulness": {
+      "baseline": 0.3686274509803922,
+      "current": 0.23076923076923078,
+      "delta": -0.1378582202111614,
+      "delta_pct": -37.39770867430442,
+      "status": "\u2b07 DOWN"
+    },
+    "answer_relevancy": {
+      "baseline": 0.2339761784821327,
+      "current": 0.07898603816398314,
+      "delta": -0.15499014031814956,
+      "delta_pct": -66.2418462099915,
+      "status": "\u2b07 DOWN"
+    },
+    "context_precision": {
+      "baseline": 0.187499999984375,
+      "current": 0.14705882351764707,
+      "delta": -0.04044117646672793,
+      "delta_pct": -21.568627450718946,
+      "status": "\u2192 SAME"
+    },
+    "context_recall": {
+      "baseline": 0.07894736842105263,
+      "current": 0.08823529411764706,
+      "delta": 0.009287925696594437,
+      "delta_pct": 11.764705882352954,
+      "status": "\u2192 SAME"
+    }
+  },
+  "top_improvements": [
+    {
+      "question": "How do I access the offline mode in Claimify?",
+      "baseline_score": 0.25,
+      "current_score": 0.385,
+      "delta": 0.135,
+      "delta_pct": 54.0
+    },
+    {
+      "question": "What pharmacy benefits are covered under RIVCHPP?",
+      "baseline_score": 0.0,
+      "current_score": 0.125,
+      "delta": 0.125,
+      "delta_pct": 0
+    }
+  ],
+  "regressions": [
+    {
+      "question": "What happens when a child turns 18 and was a dependent under KGSHIA?",
+      "baseline_score": 0.705,
+      "current_score": 0.375,
+      "delta": -0.33,
+      "delta_pct": -46.8
+    },
+    {
+      "question": "If I am a dependent under NHIS through my spouse, do I still need to register un...",
+      "baseline_score": 0.25,
+      "current_score": 0.0,
+      "delta": -0.25,
+      "delta_pct": -100.0
+    },
+    {
+      "question": "How do I log out of Claimify?",
+      "baseline_score": 0.25,
+      "current_score": 0.0,
+      "delta": -0.25,
+      "delta_pct": -100.0
+    },
+    {
+      "question": "How do I access extra features in Claimify on computer?",
+      "baseline_score": 0.25,
+      "current_score": 0.0,
+      "delta": -0.25,
+      "delta_pct": -100.0
+    },
+    {
+      "question": "What should a pregnant woman do to prepare for childbirth?",
+      "baseline_score": 0.242,
+      "current_score": 0.0,
+      "delta": -0.242,
+      "delta_pct": -100.0
+    },
+    {
+      "question": "What is co-insurance under RIVCHPP?",
+      "baseline_score": 0.865,
+      "current_score": 0.667,
+      "delta": -0.198,
+      "delta_pct": -22.9
+    },
+    {
+      "question": "What is the KGSHIA benefit package?",
+      "baseline_score": 0.415,
+      "current_score": 0.25,
+      "delta": -0.165,
+      "delta_pct": -39.7
+    }
+  ],
+  "lowest_scoring_questions": [
+    {
+      "question": "What documents do I need to enroll in NHIS?",
+      "score": 0.0,
+      "faithfulness": 0.0,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.0,
+      "context_recall": 0.0
+    },
+    {
+      "question": "If I am a dependent under NHIS through my spouse, do I still need to register under KGSHIA?",
+      "score": 0.0,
+      "faithfulness": 0.0,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.0,
+      "context_recall": 0.0
+    },
+    {
+      "question": "What is RIVCHPP?",
+      "score": 0.0,
+      "faithfulness": 0.0,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.0,
+      "context_recall": 0.0
+    }
+  ],
+  "p2_embedding_test_cases": [
+    {
+      "question": "What documents do I need to enroll in NHIS?",
+      "score": 0.0,
+      "faithfulness": 0.0,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.0,
+      "context_recall": 0.0
+    },
+    {
+      "question": "If I am a dependent under NHIS through my spouse, do I still need to register under KGSHIA?",
+      "score": 0.0,
+      "faithfulness": 0.0,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.0,
+      "context_recall": 0.0
+    },
+    {
+      "question": "What is RIVCHPP?",
+      "score": 0.0,
+      "faithfulness": 0.0,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.0,
+      "context_recall": 0.0
+    }
+  ]
+}

@@ -35,14 +35,16 @@ from pathlib import Path
 from typing import Optional
 
 import jwt as pyjwt
-from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import Depends, HTTPException, Security, status
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import settings
 
 logger = logging.getLogger("hiva.agency_auth")
 
-_bearer = HTTPBearer(auto_error=True)
+# auto_error=False on both so we can give a clean 401 when neither is supplied
+_bearer = HTTPBearer(auto_error=False)
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 # ---------------------------------------------------------------------------
@@ -84,52 +86,158 @@ class OrgUser:
 # ---------------------------------------------------------------------------
 
 async def get_current_org_user(
-    credentials: HTTPAuthorizationCredentials = Depends(_bearer),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    api_key: Optional[str] = Security(_api_key_header),
 ) -> OrgUser:
     """
-    Decode and validate the RS256 Bearer token issued by Port 8400.
-    Raises HTTP 401 on invalid/expired token.
-    Raises HTTP 503 if the public key was not loaded at startup.
+    Accept either an X-API-Key org key (DB lookup) or an RS256 Bearer JWT.
+
+    Priority:
+    1. X-API-Key header → hash and look up in org_api_keys table
+    2. Authorization: Bearer <RS256 JWT> → verify with public key
     """
-    if not _PUBLIC_KEY_PEM:
+    # ── Path 1: org API key ───────────────────────────────────────────────────
+    if api_key:
+        user = await _validate_org_api_key(api_key)
+        if user:
+            return user
+        # Key provided but not valid — fail fast, don't fall through to JWT
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or revoked API key",
+        )
+
+    # ── Path 2: RS256 Bearer JWT ──────────────────────────────────────────────
+    if credentials:
+        return _validate_jwt(credentials.credentials)
+
+    # ── Neither provided ──────────────────────────────────────────────────────
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required. Provide X-API-Key or Authorization: Bearer <token>.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def _validate_org_api_key(raw_key: str) -> Optional[OrgUser]:
+    """
+    Hash the raw key and look it up in the platform DB.
+    Returns an OrgUser on success, None if key not found.
+    Platform DB unavailability is treated as key-not-found (JWT path still works).
+    """
+    from app.repositories.org_api_key_repo import OrgApiKeyRepository, hash_key
+
+    try:
+        from app.core.platform_db import get_platform_db, is_platform_db_available
+        if not is_platform_db_available():
+            return None
+        pool = get_platform_db()
+    except Exception:
+        return None
+
+    repo = OrgApiKeyRepository(pool)
+    try:
+        row = await repo.get_by_hash(hash_key(raw_key))
+    except Exception as exc:
+        logger.warning("org_api_key DB lookup failed: %s", exc)
+        return None
+
+    if not row:
+        return None
+
+    # Fire-and-forget last_used_at — don't block the request
+    import asyncio
+    asyncio.ensure_future(repo.touch_last_used(row["id"]))
+
+    return OrgUser(
+        user_id=row["id"],
+        org_id=row["org_id"],
+        org_role=row["org_role"],
+    )
+
+
+def _validate_jwt(token: str) -> OrgUser:
+    """
+    Validate a Bearer JWT.  Tries RS256 (issued by port 8400) first; if that
+    fails falls through to HS256 for portal-user tokens (iss=hiva-portal,
+    type=portal_user).  Raises HTTP 401/503 on failure.
+    """
+    # ── Path 1: RS256 (port 8400 org tokens) ─────────────────────────────────
+    if _PUBLIC_KEY_PEM:
+        try:
+            payload = pyjwt.decode(
+                token,
+                _PUBLIC_KEY_PEM,
+                algorithms=["RS256"],
+                options={"require": ["sub", "org_id", "org_role", "exp"]},
+            )
+            org_id = payload.get("org_id", "")
+            org_role = payload.get("org_role", "")
+            if not org_id or not org_role:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token is missing org_id or org_role claims",
+                )
+            return OrgUser(
+                user_id=payload.get("sub", ""),
+                org_id=org_id,
+                org_role=org_role,
+            )
+        except pyjwt.ExpiredSignatureError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has expired",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        except pyjwt.InvalidTokenError:
+            pass  # fall through to HS256
+
+    # ── Path 2: HS256 portal-user tokens (issued by this service) ────────────
+    from app.core.config import settings as _settings
+    secret = _settings.PORTAL_JWT_SECRET
+    if secret:
+        try:
+            payload = pyjwt.decode(
+                token,
+                secret,
+                algorithms=["HS256"],
+                options={"require": ["sub", "org_id", "org_role", "exp"]},
+            )
+            # Only accept tokens explicitly issued by the portal user system
+            if payload.get("iss") != "hiva-portal" or payload.get("type") != "portal_user":
+                raise pyjwt.InvalidTokenError("not a portal_user token")
+            org_id = payload.get("org_id", "")
+            org_role = payload.get("org_role", "")
+            if not org_id or not org_role:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token is missing org_id or org_role claims",
+                )
+            return OrgUser(
+                user_id=payload.get("sub", ""),
+                org_id=org_id,
+                org_role=org_role,
+            )
+        except pyjwt.ExpiredSignatureError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has expired",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        except pyjwt.InvalidTokenError:
+            pass  # fall through to final error
+
+    if not _PUBLIC_KEY_PEM and not secret:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication service is not configured: RS256 public key missing.",
+            detail="Authentication service is not configured: no signing key available.",
         )
 
-    token = credentials.credentials
-    try:
-        payload = pyjwt.decode(
-            token,
-            _PUBLIC_KEY_PEM,
-            algorithms=["RS256"],
-            options={"require": ["sub", "org_id", "org_role", "exp"]},
-        )
-    except pyjwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token has expired",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    except pyjwt.InvalidTokenError as exc:
-        logger.debug("Invalid token: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    org_id = payload.get("org_id", "")
-    org_role = payload.get("org_role", "")
-    user_id = payload.get("sub", "")
-
-    if not org_id or not org_role:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token is missing org_id or org_role claims",
-        )
-
-    return OrgUser(user_id=user_id, org_id=org_id, org_role=org_role)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid authentication token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 # ---------------------------------------------------------------------------

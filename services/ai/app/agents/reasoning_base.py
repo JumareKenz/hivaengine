@@ -25,7 +25,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from app.agents.base import BaseAgent
 from app.agents.schemas import AgentResponse, RetrievedChunk, ConfidenceLevel
 from app.agents.clinical_disambiguator import disambiguator, DisambiguationResult
-from app.services.llm_client import get_ollama_client
+from app.services.llm_client import get_llm_client
 from app.services.long_term_memory import ltm
 from app.services.user_profile import profile_manager
 
@@ -201,7 +201,7 @@ class ReActAgent(BaseAgent):
         
         # Generate plan using LLM
         try:
-            llm = await get_ollama_client()
+            llm = await get_llm_client()
             plan_prompt = f"""Break down this healthcare query into 2-4 specific investigation steps:
 
 Query: {state['query']}

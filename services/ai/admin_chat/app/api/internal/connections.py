@@ -161,3 +161,91 @@ async def list_synced_connections(
         rows = await repo.list_pending_crawls()
 
     return rows
+
+
+# ── POST /internal/connections/resync-all ─────────────────────────────────────
+
+@router.post(
+    "/connections/resync-all",
+    summary="[INTERNAL] Re-sync all connections from Port 8400",
+    include_in_schema=False,
+)
+async def resync_all_connections(request: Request) -> dict:
+    """
+    Pull the full non-revoked connection list from Port 8400 and upsert each
+    into the synced_connections registry.  Recovers missed sync events that
+    occurred while Port 8001 was down.
+
+    Safe to call repeatedly — handle_sync_event() upserts are idempotent.
+    No schema crawl is dispatched here unless the connection's new_status is
+    'active' and the schema has not yet been crawled (handled inside
+    handle_sync_event).
+    """
+    import httpx as _httpx
+
+    _require_internal(request)
+
+    if not is_platform_db_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Platform database not available.",
+        )
+
+    if not settings.INTERNAL_BRIDGE_SECRET:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="INTERNAL_BRIDGE_SECRET not configured.",
+        )
+
+    platform_pool = get_platform_db()
+    list_url = f"{settings.PLATFORM_8400_INTERNAL_URL}/internal/connections/list"
+
+    try:
+        async with _httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                list_url,
+                headers={"X-Internal-Secret": settings.INTERNAL_BRIDGE_SECRET},
+            )
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Port 8400 /internal/connections/list returned {resp.status_code}.",
+            )
+        connections = resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not reach Port 8400: {type(exc).__name__}",
+        )
+
+    synced = 0
+    skipped = 0
+    errors: list = []
+
+    for conn in connections:
+        connection_id = conn.get("connection_id")
+        if not connection_id:
+            skipped += 1
+            continue
+        try:
+            event = {
+                "org_id": conn["org_id"],
+                "connection_id": connection_id,
+                "action": "created",
+                "db_type": conn["db_type"],
+                "new_status": conn.get("status", "active"),
+                "display_name": conn.get("display_name", ""),
+                "is_primary": conn.get("is_primary", False),
+            }
+            await handle_sync_event(event, platform_pool)
+            synced += 1
+        except Exception as exc:
+            errors.append({"connection_id": connection_id, "error": str(exc)})
+
+    logger.info(
+        "resync-all complete: synced=%d skipped=%d errors=%d",
+        synced, skipped, len(errors),
+    )
+    return {"synced": synced, "skipped": skipped, "errors": errors}

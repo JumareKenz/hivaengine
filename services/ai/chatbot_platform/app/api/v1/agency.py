@@ -12,6 +12,7 @@ import bcrypt
 import jwt as pyjwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -269,6 +270,76 @@ async def agency_login(
     return AgencyUserResponse(
         access_token=access_token,
         refresh_token=refresh_token,
+        org_id=org.id,
+        org_name=org.name,
+        state_code=org.state_code,
+        role=org.org_role,
+        expires_in=3600,
+    )
+
+
+class _RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+@router.post("/auth/refresh", response_model=AgencyUserResponse, summary="Redeem a refresh token for a new access token")
+async def agency_token_refresh(
+    data: _RefreshRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Exchange a valid refresh token for a new access + refresh token pair.
+
+    Validates the RS256 signature and expiry, then re-issues full tokens for
+    the associated org.  Returns the same shape as /auth/login.
+    On invalid or expired token: 401.
+    """
+    if not _PUBLIC_KEY_PEM:
+        raise HTTPException(status_code=503, detail="JWT public key not configured — cannot verify refresh token.")
+
+    # 1. Verify the refresh token signature + expiry
+    try:
+        payload = pyjwt.decode(
+            data.refresh_token,
+            _PUBLIC_KEY_PEM,
+            algorithms=["RS256"],
+            options={"require": ["sub", "exp", "type"]},
+        )
+    except pyjwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Refresh token has expired. Please log in again.")
+    except pyjwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=401, detail=f"Invalid refresh token: {exc}")
+
+    # 2. Confirm it is actually a refresh token
+    if payload.get("type") != "refresh":
+        raise HTTPException(status_code=401, detail="Token is not a refresh token.")
+
+    # 3. Look up org
+    org_id = payload["sub"]
+    result = await db.execute(select(Organization).where(Organization.id == org_id))
+    org = result.scalars().first()
+    if not org or not org.is_active:
+        raise HTTPException(status_code=401, detail="Organisation not found or inactive.")
+
+    # 4. Re-issue tokens via Vault Transit signer
+    try:
+        from shared.auth.vault_transit_signer import get_vault_signer
+        signer = get_vault_signer()
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Token signing service not available.")
+
+    new_access_token = signer.create_access_token(
+        user_id=str(org.id),
+        org_id=str(org.id),
+        org_role=org.org_role,
+        org_name=org.name,
+        state_code=org.state_code,
+    )
+    new_refresh_token = signer.create_refresh_token(user_id=str(org.id))
+
+    return AgencyUserResponse(
+        access_token=new_access_token,
+        refresh_token=new_refresh_token,
         org_id=org.id,
         org_name=org.name,
         state_code=org.state_code,

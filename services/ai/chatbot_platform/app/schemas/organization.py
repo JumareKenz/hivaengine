@@ -19,6 +19,7 @@ class OrganizationUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=255)
     contact_email: Optional[EmailStr] = None
     is_active: Optional[bool] = None
+    is_public_facing: Optional[bool] = None
     max_chatbots: Optional[int] = Field(None, ge=1, le=100)
     plan_id: Optional[UUID] = None
 
@@ -30,10 +31,11 @@ class OrganizationResponse(BaseModel):
     state_code: str
     contact_email: str
     is_active: bool
+    is_public_facing: bool = False
     max_chatbots: int
     plan_id: Optional[UUID]
-    created_at: datetime
-    updated_at: datetime
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 

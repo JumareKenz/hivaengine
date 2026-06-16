@@ -40,9 +40,10 @@ def _get_translation_mw():
         try:
             from shared.middleware.translation import TranslationMiddleware
             from app.core.config import settings
-            if settings.GROQ_API_KEY:
+            llm_key = settings.effective_llm_api_key
+            if llm_key:
                 _translation_mw = TranslationMiddleware(
-                    groq_api_key=settings.GROQ_API_KEY,
+                    groq_api_key=llm_key,
                     redis_client=None,  # app/ service has no session Redis
                 )
         except Exception as exc:

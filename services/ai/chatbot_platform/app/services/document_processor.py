@@ -1,14 +1,16 @@
 """
 Document processor: parse → chunk → embed → store in pgvector + Qdrant.
 Handles PDF, DOCX, TXT, CSV, and HTML files.
+Includes FAQ/JSON-aware extraction for Q&A structured content.
 """
 
 import hashlib
 import io
+import json
 import logging
 import re
 import time
-from typing import List, Tuple
+from typing import List, Tuple, Optional, Dict, Any
 
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,9 +39,14 @@ except ImportError:
 SUPPORTED_TYPES = {
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/msword": "docx",
     "text/plain": "txt",
     "text/csv": "csv",
     "text/html": "html",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.ms-excel": "xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "application/vnd.ms-powerpoint": "pptx",
 }
 
 
@@ -111,10 +118,51 @@ def extract_text_from_pdf(content: bytes) -> Tuple[str, int]:
 
 
 def extract_text_from_docx(content: bytes) -> Tuple[str, int]:
+    """Extract paragraphs AND table cells from DOCX (F10: tables were silently dropped)."""
     from docx import Document as DocxDocument
     doc = DocxDocument(io.BytesIO(content))
-    paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-    return "\n\n".join(paragraphs), len(paragraphs) // 10 or 1
+    parts: List[str] = [p.text for p in doc.paragraphs if p.text.strip()]
+    for table in doc.tables:
+        for row in table.rows:
+            row_cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+            if row_cells:
+                parts.append(" | ".join(row_cells))
+    return "\n\n".join(parts), max(len(parts) // 10, 1)
+
+
+def extract_text_from_xlsx(content: bytes) -> Tuple[str, int]:
+    """Extract cell values from all sheets of an XLSX workbook."""
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    parts: List[str] = []
+    for sheet in wb.worksheets:
+        rows = []
+        for row in sheet.iter_rows(values_only=True):
+            cells = [str(c) for c in row if c is not None and str(c).strip()]
+            if cells:
+                rows.append(" | ".join(cells))
+        if rows:
+            parts.append(f"Sheet: {sheet.title}\n" + "\n".join(rows))
+    wb.close()
+    return "\n\n".join(parts), len(wb.sheetnames)
+
+
+def extract_text_from_pptx(content: bytes) -> Tuple[str, int]:
+    """Extract text from all slides in a PPTX presentation."""
+    from pptx import Presentation
+    prs = Presentation(io.BytesIO(content))
+    slides: List[str] = []
+    for i, slide in enumerate(prs.slides, 1):
+        texts = []
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                for para in shape.text_frame.paragraphs:
+                    line = "".join(run.text for run in para.runs).strip()
+                    if line:
+                        texts.append(line)
+        if texts:
+            slides.append(f"Slide {i}:\n" + "\n".join(texts))
+    return "\n\n".join(slides), len(prs.slides)
 
 
 def extract_text_from_txt(content: bytes) -> Tuple[str, int]:
@@ -143,6 +191,10 @@ def extract_text(content: bytes, content_type: str) -> Tuple[str, int]:
         return extract_text_from_txt(content)
     elif fmt == "html":
         return extract_text_from_html(content)
+    elif fmt == "xlsx":
+        return extract_text_from_xlsx(content)
+    elif fmt == "pptx":
+        return extract_text_from_pptx(content)
     else:
         raise ValueError(f"Unsupported content type: {content_type}")
 
@@ -238,15 +290,489 @@ def strip_front_matter(text: str, filename: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Chunker (Fix 3A values come from settings.CHUNK_SIZE / CHUNK_OVERLAP)
+# FAQ/JSON-aware extraction preprocessor (Priority 6)
 # ---------------------------------------------------------------------------
+
+# FAQ pattern detection regexes
+_QA_PATTERN_1 = re.compile(
+    r'^[\s]*Q[:\.]\s*(.+?)\s*[\n\r]+[\s]*A[:\.]\s*(.+?)(?=(?:^[\s]*Q[:\.]\s*)|\Z)',
+    re.MULTILINE | re.DOTALL | re.IGNORECASE
+)
+
+_QA_PATTERN_2 = re.compile(
+    r'^[\s]*Question[:\.]?\s*(.+?)\s*[\n\r]+[\s]*Answer[:\.]?\s*(.+?)(?=(?:^[\s]*Question[:\.]?\s*)|\Z)',
+    re.MULTILINE | re.DOTALL | re.IGNORECASE
+)
+
+_QA_PATTERN_3 = re.compile(
+    r'^[\s]*\d+[\.\)]\s*[\s]*Q[:\.]?\s*(.+?)\s*[\n\r]+[\s]*A[:\.]?\s*(.+?)(?=(?:^[\s]*\d+[\.\)]\s*[\s]*Q[:\.]?\s*)|\Z)',
+    re.MULTILINE | re.DOTALL | re.IGNORECASE
+)
+
+_FAQ_HEADER_INDICATORS = re.compile(
+    r'\b(FAQ|Frequently Asked Questions|Common Questions|Q&A|Questions and Answers)\b',
+    re.IGNORECASE
+)
+
+
+def _is_json_content(text: str) -> bool:
+    """Check if text appears to be JSON content."""
+    text = text.strip()
+    if not text:
+        return False
+    # Look for JSON array or object patterns
+    return text.startswith('[') or text.startswith('{')
+
+
+def _detect_faq_structure(text: str) -> Tuple[bool, float]:
+    """
+    Detect if text has FAQ/Q&A structure.
+    Returns (is_faq, confidence_score).
+    """
+    if not text or len(text) < 100:
+        return False, 0.0
+    
+    score = 0.0
+    indicators = 0
+    
+    # Check for explicit FAQ headers
+    if _FAQ_HEADER_INDICATORS.search(text[:500]):
+        score += 0.3
+        indicators += 1
+    
+    # Count Q:A: patterns
+    qa_matches = len(_QA_PATTERN_1.findall(text))
+    qa_matches += len(_QA_PATTERN_2.findall(text))
+    qa_matches += len(_QA_PATTERN_3.findall(text))
+    
+    if qa_matches >= 3:
+        score += 0.4
+        indicators += 1
+    elif qa_matches >= 1:
+        score += 0.2
+        indicators += 1
+    
+    # Check for numbered Q&A lists
+    numbered_qa = len(re.findall(r'^\s*\d+[\.\)]\s*[Qq][\s]*[:\.]', text, re.MULTILINE))
+    if numbered_qa >= 3:
+        score += 0.3
+        indicators += 1
+    
+    return indicators >= 2 and score >= 0.5, score
+
+
+def _extract_faq_pairs_text(text: str) -> List[Dict[str, str]]:
+    """
+    Extract Q&A pairs from text using regex patterns.
+    Returns list of dicts with 'question' and 'answer' keys.
+    """
+    pairs = []
+    
+    # Try different patterns
+    patterns = [_QA_PATTERN_1, _QA_PATTERN_2, _QA_PATTERN_3]
+    
+    for pattern in patterns:
+        matches = pattern.findall(text)
+        for match in matches:
+            if isinstance(match, tuple) and len(match) >= 2:
+                question = match[0].strip()
+                answer = match[1].strip()
+                # Clean up the answer - truncate at next Q marker if present
+                answer = re.split(r'\n\s*Q[:\.]', answer, flags=re.IGNORECASE)[0].strip()
+                if question and answer and len(question) > 5 and len(answer) > 10:
+                    pairs.append({
+                        'question': question,
+                        'answer': answer,
+                        'source': 'text_pattern'
+                    })
+    
+    return pairs
+
+
+def _extract_faq_pairs_json(text: str) -> List[Dict[str, str]]:
+    """
+    Extract Q&A pairs from JSON content.
+    Supports various JSON structures:
+    - [{"question": "...", "answer": "..."}]
+    - [{"q": "...", "a": "..."}]
+    - [{"label": "...", "value": "..."}]
+    - [{"title": "...", "content": "..."}]
+    """
+    pairs = []
+    
+    try:
+        data = json.loads(text)
+        
+        # Handle both array and object-wrapped-in-array
+        if isinstance(data, dict):
+            # Try to find array inside object (e.g., {"faqs": [...]})
+            for key in ['faqs', 'questions', 'data', 'items', 'qa', 'faq']:
+                if key in data and isinstance(data[key], list):
+                    data = data[key]
+                    break
+        
+        if not isinstance(data, list):
+            return pairs
+        
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            
+            question = None
+            answer = None
+            
+            # Try various key combinations
+            if 'question' in item:
+                question = str(item['question']).strip()
+            elif 'q' in item:
+                question = str(item['q']).strip()
+            elif 'label' in item:
+                question = str(item['label']).strip()
+            elif 'title' in item:
+                question = str(item['title']).strip()
+            elif 'query' in item:
+                question = str(item['query']).strip()
+            
+            if 'answer' in item:
+                answer = str(item['answer']).strip()
+            elif 'a' in item:
+                answer = str(item['a']).strip()
+            elif 'value' in item:
+                answer = str(item['value']).strip()
+            elif 'content' in item:
+                answer = str(item['content']).strip()
+            elif 'response' in item:
+                answer = str(item['response']).strip()
+            elif 'description' in item:
+                answer = str(item['description']).strip()
+            elif 'body' in item:
+                answer = str(item['body']).strip()
+            
+            # Also check for nested structures
+            if not question and 'metadata' in item and isinstance(item['metadata'], dict):
+                if 'question' in item['metadata']:
+                    question = str(item['metadata']['question']).strip()
+            
+            if not answer and 'content' in item and isinstance(item['content'], dict):
+                if 'text' in item['content']:
+                    answer = str(item['content']['text']).strip()
+            
+            if question and answer and len(question) > 3 and len(answer) > 5:
+                pairs.append({
+                    'question': question,
+                    'answer': answer,
+                    'source': 'json_extract'
+                })
+    
+    except json.JSONDecodeError:
+        pass
+    except Exception as exc:
+        logger.warning("JSON FAQ extraction failed: %s", exc)
+    
+    return pairs
+
+
+def _flatten_faq_to_chunks(pairs: List[Dict[str, str]], base_chunk_index: int = 0) -> List[Dict[str, Any]]:
+    """
+    Convert Q&A pairs to standalone chunks with embedded question text.
+    Format: "Question: [Q] Answer: [A]"
+    """
+    chunks = []
+    
+    for idx, pair in enumerate(pairs):
+        question = pair['question'].strip()
+        answer = pair['answer'].strip()
+        
+        # Create searchable chunk with question embedded
+        content = f"Question: {question}\n\nAnswer: {answer}"
+        
+        chunks.append({
+            'content': content,
+            'section_heading': f"FAQ: {question[:80]}{'...' if len(question) > 80 else ''}",
+            'chunk_index': base_chunk_index + idx,
+            'faq_data': {
+                'question': question,
+                'answer': answer,
+                'source': pair.get('source', 'unknown')
+            }
+        })
+    
+    return chunks
+
+
+def extract_faq_content(text: str, dry_run: bool = False) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Main entry point for FAQ extraction.
+    
+    Args:
+        text: Raw document text
+        dry_run: If True, only analyze and return what would be extracted
+    
+    Returns:
+        Tuple of (chunks, metadata)
+        - chunks: List of FAQ chunks (empty if no FAQ detected)
+        - metadata: Dict with detection info, stats, etc.
+    """
+    metadata = {
+        'is_faq': False,
+        'confidence': 0.0,
+        'detection_method': None,
+        'pairs_found': 0,
+        'text_patterns_found': 0,
+        'json_pairs_found': 0,
+        'dry_run': dry_run
+    }
+    
+    if not text or len(text) < 50:
+        return [], metadata
+    
+    chunks = []
+    all_pairs = []
+    
+    # Try JSON extraction first
+    if _is_json_content(text):
+        json_pairs = _extract_faq_pairs_json(text)
+        if json_pairs:
+            all_pairs.extend(json_pairs)
+            metadata['detection_method'] = 'json'
+            metadata['json_pairs_found'] = len(json_pairs)
+            logger.info("FAQ JSON extraction: %d pairs found", len(json_pairs))
+    
+    # Also try text patterns (works for mixed content)
+    text_pairs = _extract_faq_structure(text)
+    if text_pairs:
+        metadata['text_patterns_found'] = len(text_pairs)
+        # Avoid duplicates by checking question similarity
+        existing_questions = {p['question'].lower().strip() for p in all_pairs}
+        for pair in text_pairs:
+            q_normalized = pair['question'].lower().strip()
+            if q_normalized not in existing_questions:
+                all_pairs.append(pair)
+                existing_questions.add(q_normalized)
+        
+        if not metadata['detection_method']:
+            metadata['detection_method'] = 'text_pattern'
+    
+    # Detect FAQ structure even if extraction found nothing
+    is_faq, confidence = _detect_faq_structure(text)
+    metadata['is_faq'] = is_faq or len(all_pairs) > 0
+    metadata['confidence'] = max(confidence, 0.8 if all_pairs else 0.0)
+    metadata['pairs_found'] = len(all_pairs)
+    
+    if all_pairs:
+        if not dry_run:
+            chunks = _flatten_faq_to_chunks(all_pairs)
+            logger.info(
+                "FAQ extraction complete: %d pairs → %d chunks",
+                len(all_pairs), len(chunks)
+            )
+        else:
+            # In dry run, return metadata about what would be created
+            chunks = [{'preview': f"Q: {p['question'][:100]}... A: {p['answer'][:100]}..."} for p in all_pairs]
+            logger.info(
+                "FAQ extraction (DRY RUN): %d pairs would create %d chunks",
+                len(all_pairs), len(all_pairs)
+            )
+    
+    return chunks, metadata
+
+
+def _extract_faq_structure(text: str) -> List[Dict[str, str]]:
+    """Alias for _extract_faq_pairs_text for clarity."""
+    return _extract_faq_pairs_text(text)
+
+
+# ---------------------------------------------------------------------------
+# Chunking: Semantic-aware with intelligent boundary detection (Priority 4)
+# ---------------------------------------------------------------------------
+
+import numpy as np
+
+
+def _estimate_tokens(text: str) -> int:
+    """Rough token estimation (1 token ≈ 4 characters for English)."""
+    return len(text) // 4
+
+
+def _split_into_sentences(text: str) -> List[str]:
+    """Split text into sentences using regex, preserving abbreviations."""
+    # Handle common abbreviations
+    text = re.sub(r'(?i)(mr|mrs|dr|prof|inc|llc|ltd|et al|e\.g|i\.e|vs|vol|fig|etc)\.', r'\1<ABBR>', text)
+
+    # Split on sentence boundaries
+    sentence_endings = r'(?<=[.!?])\s+(?=[A-Z"\'])|(?<=[.!?])\s*\n+|\n{2,}'
+    sentences = re.split(sentence_endings, text)
+
+    # Restore abbreviations and clean
+    sentences = [s.replace('<ABBR>', '.').strip() for s in sentences if s.strip()]
+
+    return sentences
+
+
+def _semantic_chunk_text(
+    full_text: str,
+    target_tokens: int = settings.SEMANTIC_CHUNK_TARGET_TOKENS,
+    max_tokens: int = settings.SEMANTIC_CHUNK_MAX_TOKENS,
+    similarity_threshold: float = settings.SEMANTIC_SIMILARITY_THRESHOLD,
+) -> List[dict]:
+    """
+    Semantic chunking with topic boundary detection.
+
+    F13 fix: all sentences are embedded in ONE batched call upfront; similarity
+    comparisons use the cached matrix — no per-sentence embedding calls.
+    """
+    if not full_text.strip():
+        return []
+
+    # Extract section headings
+    lines = full_text.split('\n')
+    current_heading = None
+    sections = []
+    current_section_text: List[str] = []
+
+    for line in lines:
+        line = line.strip()
+        if len(line) < 100 and (line.isupper() or line.endswith(":") or re.match(r"^#{1,3}\s", line)):
+            if current_section_text:
+                sections.append((current_heading, '\n'.join(current_section_text)))
+            current_heading = line.lstrip("#").strip().rstrip(":")
+            current_section_text = []
+        else:
+            current_section_text.append(line)
+
+    if current_section_text:
+        sections.append((current_heading, '\n'.join(current_section_text)))
+    if not sections:
+        sections = [(None, full_text)]
+
+    # --- Batch-embed ALL sentences once (F13) ---
+    all_sentences: List[str] = []
+    sentence_meta: List[Tuple[Optional[str], int]] = []  # (section_heading, para_idx)
+    for sec_heading, sec_text in sections:
+        paragraphs = [p.strip() for p in sec_text.split('\n\n') if p.strip()]
+        for para_idx, paragraph in enumerate(paragraphs):
+            for sent in _split_into_sentences(paragraph):
+                all_sentences.append(sent)
+                sentence_meta.append((sec_heading, para_idx))
+
+    # Batch embed
+    sent_embeddings: Optional[np.ndarray] = None
+    if settings.ENABLE_SEMANTIC_CHUNKING and all_sentences:
+        try:
+            from app.services.embedding_service import embed_texts as _embed
+            sent_embeddings = _embed(all_sentences)  # shape: (N, D) — one call
+        except Exception as exc:
+            logger.warning("Batch sentence embedding failed: %s — using token-only chunking", exc)
+            sent_embeddings = None
+
+    all_chunks: List[dict] = []
+    chunk_idx = 0
+    current_sentences: List[str] = []
+    current_heading_active: Optional[str] = None
+    current_tokens = 0
+
+    for i, (sentence, (sec_heading, _para_idx)) in enumerate(zip(all_sentences, sentence_meta)):
+        sent_tokens = _estimate_tokens(sentence)
+
+        # Section boundary → flush current chunk
+        if sec_heading != current_heading_active and current_sentences:
+            all_chunks.append({
+                "content": ' '.join(current_sentences),
+                "section_heading": current_heading_active,
+                "chunk_index": chunk_idx,
+            })
+            chunk_idx += 1
+            current_sentences = []
+            current_tokens = 0
+        current_heading_active = sec_heading
+
+        # Hard token cap → flush with sentence overlap
+        if current_tokens + sent_tokens > max_tokens and current_sentences:
+            all_chunks.append({
+                "content": ' '.join(current_sentences),
+                "section_heading": current_heading_active,
+                "chunk_index": chunk_idx,
+            })
+            chunk_idx += 1
+            overlap = current_sentences[-2:] if len(current_sentences) > 2 else current_sentences[-1:]
+            current_sentences = overlap + [sentence]
+            current_tokens = sum(_estimate_tokens(s) for s in current_sentences)
+            continue
+
+        # Semantic topic-break check using cached embeddings
+        if (
+            sent_embeddings is not None
+            and len(current_sentences) >= 3
+            and current_tokens >= target_tokens * 0.5
+        ):
+            # Compare current sentence to the previous two (window-2 context)
+            prev_idx = i - 1
+            if prev_idx >= 0:
+                similarity = float(np.dot(sent_embeddings[prev_idx], sent_embeddings[i]))
+                if similarity < similarity_threshold:
+                    all_chunks.append({
+                        "content": ' '.join(current_sentences),
+                        "section_heading": current_heading_active,
+                        "chunk_index": chunk_idx,
+                    })
+                    chunk_idx += 1
+                    current_sentences = [sentence]
+                    current_tokens = sent_tokens
+                    continue
+
+        current_sentences.append(sentence)
+        current_tokens += sent_tokens
+
+        # Soft paragraph boundary flush
+        if current_tokens >= target_tokens * 0.8 and i + 1 < len(sentence_meta):
+            next_para = sentence_meta[i + 1][1]
+            if next_para != _para_idx:
+                all_chunks.append({
+                    "content": ' '.join(current_sentences),
+                    "section_heading": current_heading_active,
+                    "chunk_index": chunk_idx,
+                })
+                chunk_idx += 1
+                current_sentences = []
+                current_tokens = 0
+
+    if current_sentences:
+        all_chunks.append({
+            "content": ' '.join(current_sentences),
+            "section_heading": current_heading_active,
+            "chunk_index": chunk_idx,
+        })
+
+    for i, chunk in enumerate(all_chunks):
+        chunk["chunk_index"] = i
+
+    logger.info(
+        "semantic_chunking sentences=%d chunks=%d",
+        len(all_sentences), len(all_chunks),
+    )
+    return all_chunks
+
 
 def chunk_text(
     full_text: str,
     chunk_size: int = settings.CHUNK_SIZE,
     chunk_overlap: int = settings.CHUNK_OVERLAP,
 ) -> List[dict]:
-    """Split text into overlapping chunks, preserving section headings."""
+    """
+    Split text into overlapping chunks with semantic boundary awareness.
+
+    If ENABLE_SEMANTIC_CHUNKING is True, uses intelligent boundary detection.
+    Otherwise falls back to paragraph-aware mechanical chunking.
+    """
+    if settings.ENABLE_SEMANTIC_CHUNKING:
+        try:
+            semantic_chunks = _semantic_chunk_text(full_text)
+            if semantic_chunks:
+                return semantic_chunks
+        except Exception as exc:
+            logger.warning("Semantic chunking failed (falling back to legacy): %s", exc)
+
+    # Legacy chunking (mechanical, paragraph-aware)
     chunks = []
     current_heading = None
 
@@ -307,7 +833,7 @@ async def _write_to_qdrant(
     from qdrant_client import QdrantClient
     from qdrant_client.models import Distance, PointStruct, VectorParams
 
-    client = QdrantClient(host=settings.QDRANT_HOST, port=settings.QDRANT_PORT)
+    client = QdrantClient(host=settings.QDRANT_HOST, port=settings.QDRANT_PORT, check_compatibility=False)
     collection_name = f"state_{org_id}"
 
     try:
@@ -323,9 +849,11 @@ async def _write_to_qdrant(
 
     points = []
     for chunk_data, embedding in zip(chunks, embeddings):
-        point_id = hashlib.md5(
+        # SHA-256 first 32 hex chars → format as UUID (stable across processes, no MD5)
+        raw = hashlib.sha256(
             f"{document_id}:{chunk_data['chunk_index']}".encode()
-        ).hexdigest()
+        ).hexdigest()[:32]
+        point_id = f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
         points.append(
             PointStruct(
                 id=point_id,
@@ -355,12 +883,35 @@ async def _write_to_qdrant(
 # Main ingestion entry-point
 # ---------------------------------------------------------------------------
 
-async def process_document(document_id: str, file_content: bytes) -> None:
+async def process_document(
+    document_id: str, 
+    file_content: bytes,
+    dry_run: bool = False
+) -> Dict[str, Any]:
     """
     Full document processing pipeline (called from API and Celery).
-    Parse → strip front-matter → chunk → embed → pgvector → Qdrant.
+    Parse → strip front-matter → FAQ extraction (new) → chunk → embed → pgvector → Qdrant.
+    
+    Args:
+        document_id: UUID of the document to process
+        file_content: Raw file bytes
+        dry_run: If True, analyze content and return what would change without writing to DB
+    
+    Returns:
+        Dict with processing results and metadata (especially in dry_run mode)
     """
     start_time = time.time()
+    result = {
+        'document_id': document_id,
+        'dry_run': dry_run,
+        'status': 'pending',
+        'faq_detected': False,
+        'faq_pairs': 0,
+        'chunks_created': 0,
+        'faq_chunks': 0,
+        'regular_chunks': 0,
+        'preview': []
+    }
 
     async with async_session() as db:
         try:
@@ -374,17 +925,17 @@ async def process_document(document_id: str, file_content: bytes) -> None:
 
             # Load document record
             from sqlalchemy import select
-            result = await db.execute(
+            _doc_row = await db.execute(
                 select(Document).where(Document.id == document_id)
             )
-            doc = result.scalar_one()
+            doc = _doc_row.scalar_one()
 
             # Resolve org_id for Qdrant collection (Fix 4)
             from app.models.chatbot import Chatbot
-            chatbot_row = await db.execute(
+            _chatbot_row = await db.execute(
                 select(Chatbot.organization_id).where(Chatbot.id == doc.chatbot_id)
             )
-            org_id = str(chatbot_row.scalar_one())
+            org_id = str(_chatbot_row.scalar_one())
 
             # Extract text
             full_text, page_count = extract_text(file_content, doc.content_type)
@@ -398,10 +949,66 @@ async def process_document(document_id: str, file_content: bytes) -> None:
                     "No text content remained after front-matter filtering"
                 )
 
-            # Chunk
-            chunks = chunk_text(full_text)
+            # FAQ/JSON-aware extraction (NEW)
+            faq_chunks, faq_metadata = extract_faq_content(full_text, dry_run=dry_run)
+            result['faq_detected'] = faq_metadata['is_faq']
+            result['faq_pairs'] = faq_metadata['pairs_found']
+            result['faq_confidence'] = faq_metadata['confidence']
+            result['faq_detection_method'] = faq_metadata['detection_method']
+            
+            if dry_run and faq_chunks:
+                # In dry run mode, just return preview of what would be created
+                result['preview'] = [c.get('preview', c.get('content', ''))[:200] for c in faq_chunks[:5]]
+                result['status'] = 'dry_run_complete'
+                result['message'] = f"FAQ content detected: {faq_metadata['pairs_found']} pairs would create {len(faq_chunks)} chunks"
+                logger.info(
+                    "Document %s dry run: FAQ=%s, pairs=%d, method=%s",
+                    document_id,
+                    faq_metadata['is_faq'],
+                    faq_metadata['pairs_found'],
+                    faq_metadata['detection_method']
+                )
+                return result
+            
+            # Chunk remaining content (if FAQ extraction didn't consume everything)
+            if faq_metadata['is_faq'] and faq_metadata['pairs_found'] > 0:
+                # Remove extracted Q+A pairs (both question AND answer) from remaining
+                # text to prevent double-indexing. (F17: previously only removed question.)
+                remaining_text = full_text
+                for pair in faq_chunks:
+                    if 'faq_data' in pair:
+                        q_text = re.escape(pair['faq_data']['question'].strip())
+                        a_text = re.escape(pair['faq_data']['answer'].strip()[:200])
+                        # Remove question occurrence
+                        remaining_text = re.sub(q_text, '', remaining_text, count=1)
+                        # Remove answer occurrence (first 200 chars is sufficient anchor)
+                        remaining_text = re.sub(a_text, '', remaining_text, count=1)
+                
+                # Get regular chunks from remaining content
+                regular_chunks = chunk_text(remaining_text) if remaining_text.strip() else []
+                
+                # Combine: FAQ chunks first, then regular chunks
+                all_chunks = faq_chunks + regular_chunks
+                # Re-index
+                for i, chunk in enumerate(all_chunks):
+                    chunk['chunk_index'] = i
+                
+                chunks = all_chunks
+                result['faq_chunks'] = len(faq_chunks)
+                result['regular_chunks'] = len(regular_chunks)
+                logger.info(
+                    "Document %s: %d FAQ chunks + %d regular chunks",
+                    document_id, len(faq_chunks), len(regular_chunks)
+                )
+            else:
+                # Standard chunking for non-FAQ documents
+                chunks = chunk_text(full_text)
+                result['regular_chunks'] = len(chunks)
+            
             if not chunks:
                 raise ValueError("No chunks generated from document text")
+            
+            result['chunks_created'] = len(chunks)
 
             # Embed all chunks
             chunk_texts_list = [c["content"] for c in chunks]
@@ -431,7 +1038,8 @@ async def process_document(document_id: str, file_content: bytes) -> None:
                 {"doc_id": str(document_id)},
             )
 
-            # Write to Qdrant (Fix 4) — failure is logged but never fatal
+            # Write to Qdrant — failure sets INDEXING_PARTIAL, not READY (F9)
+            qdrant_ok = False
             try:
                 await _write_to_qdrant(
                     org_id=org_id,
@@ -440,45 +1048,192 @@ async def process_document(document_id: str, file_content: bytes) -> None:
                     chunks=chunks,
                     embeddings=embeddings,
                 )
+                qdrant_ok = True
             except Exception as qdrant_err:
                 logger.error(
-                    "Qdrant write failed for %d chunks to collection state_%s: %s",
-                    len(chunks),
-                    org_id,
-                    qdrant_err,
+                    "qdrant_write_failed chunks=%d collection=state_%s error=%s",
+                    len(chunks), org_id, qdrant_err,
                 )
 
             # Update document status
             processing_time_ms = int((time.time() - start_time) * 1000)
+            final_status = DocumentStatus.READY if qdrant_ok else DocumentStatus.INDEXING_PARTIAL
             await db.execute(
                 update(Document)
                 .where(Document.id == document_id)
                 .values(
-                    status=DocumentStatus.READY,
+                    status=final_status,
                     chunk_count=len(chunks),
                     page_count=page_count,
                     processing_time_ms=processing_time_ms,
                 )
             )
             await db.commit()
+            
+            result['status'] = 'completed'
+            result['processing_time_ms'] = processing_time_ms
+            result['chunk_count'] = len(chunks)
+            
             logger.info(
-                "Document %s processed: %d chunks in %dms",
+                "Document %s processed: %d chunks in %dms (FAQ: %s)",
                 document_id,
                 len(chunks),
                 processing_time_ms,
+                faq_metadata.get('is_faq', False)
             )
+            
+            return result
 
         except Exception as e:
             logger.error("Document processing failed for %s: %s", document_id, e)
             await db.rollback()
-            async with async_session() as db2:
-                await db2.execute(
-                    update(Document)
-                    .where(Document.id == document_id)
-                    .values(
-                        status=DocumentStatus.FAILED,
-                        error_message=str(e)[:1000],
+            
+            result['status'] = 'failed'
+            result['error'] = str(e)
+            
+            if not dry_run:
+                async with async_session() as db2:
+                    await db2.execute(
+                        update(Document)
+                        .where(Document.id == document_id)
+                        .values(
+                            status=DocumentStatus.FAILED,
+                            error_message=str(e)[:1000],
+                        )
                     )
-                )
-                await db2.commit()
+                    await db2.commit()
+            
+            if dry_run:
+                return result
             raise
+
+
+# ---------------------------------------------------------------------------
+# Reprocessing helper for FAQ extraction on existing documents
+# ---------------------------------------------------------------------------
+
+async def reprocess_document_for_faq(
+    document_id: str,
+    db: AsyncSession,
+    dry_run: bool = True
+) -> Dict[str, Any]:
+    """
+    Reprocess an existing document to apply FAQ extraction.
+    
+    This is useful for existing documents that were processed before
+    FAQ extraction was enabled.
+    
+    Args:
+        document_id: UUID of the document to reprocess
+        db: Database session
+        dry_run: If True, show what would change without modifying DB
+    
+    Returns:
+        Dict with reprocessing results
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import joinedload
+    
+    result = {
+        'document_id': document_id,
+        'dry_run': dry_run,
+        'status': 'pending',
+        'action_taken': None
+    }
+    
+    try:
+        # Load document with its current chunks
+        doc_result = await db.execute(
+            select(Document)
+            .options(joinedload(Document.chunks))
+            .where(Document.id == document_id)
+        )
+        doc = doc_result.unique().scalar_one_or_none()
+        
+        if not doc:
+            result['status'] = 'error'
+            result['error'] = 'Document not found'
+            return result
+        
+        result['current_chunk_count'] = len(doc.chunks) if doc.chunks else 0
+        result['filename'] = doc.filename
+        
+        # Check if document content is accessible
+        if doc.file_path:
+            # Try to read from file path
+            try:
+                with open(doc.file_path, 'rb') as f:
+                    file_content = f.read()
+            except Exception as e:
+                result['status'] = 'error'
+                result['error'] = f'Cannot read file: {str(e)}'
+                return result
+        else:
+            result['status'] = 'error'
+            result['error'] = 'Document file not accessible (no file_path)'
+            return result
+        
+        # Extract and analyze
+        full_text, page_count = extract_text(file_content, doc.content_type)
+        if not full_text.strip():
+            result['status'] = 'error'
+            result['error'] = 'No text content extracted'
+            return result
+        
+        # Run FAQ extraction
+        faq_chunks, faq_metadata = extract_faq_content(full_text, dry_run=dry_run)
+        
+        result['faq_detected'] = faq_metadata['is_faq']
+        result['faq_pairs'] = faq_metadata['pairs_found']
+        result['faq_confidence'] = faq_metadata['confidence']
+        result['faq_detection_method'] = faq_metadata['detection_method']
+        result['new_chunk_count'] = len(faq_chunks)
+        
+        if not faq_metadata['is_faq'] or faq_metadata['pairs_found'] == 0:
+            result['status'] = 'complete'
+            result['action_taken'] = 'no_faq_detected'
+            result['message'] = 'No FAQ structure detected in document'
+            return result
+        
+        if dry_run:
+            result['status'] = 'dry_run_complete'
+            result['action_taken'] = 'would_reprocess'
+            result['preview'] = [
+                {
+                    'question': c.get('faq_data', {}).get('question', '')[:100],
+                    'answer_preview': c.get('faq_data', {}).get('answer', '')[:150] + '...'
+                }
+                for c in faq_chunks[:3]
+            ]
+            result['message'] = (
+                f"DRY RUN: Would replace {result['current_chunk_count']} chunks "
+                f"with {len(faq_chunks)} FAQ-aware chunks"
+            )
+            return result
+        
+        # Actually reprocess (not in dry run mode)
+        # Delete old chunks
+        if doc.chunks:
+            for chunk in doc.chunks:
+                await db.delete(chunk)
+            await db.flush()
+        
+        # Process with FAQ extraction enabled
+        process_result = await process_document(
+            document_id=document_id,
+            file_content=file_content,
+            dry_run=False
+        )
+        
+        result['status'] = 'reprocessed'
+        result['action_taken'] = 'replaced_with_faq_chunks'
+        result['final_chunk_count'] = process_result.get('chunk_count', 0)
+        result['message'] = 'Document reprocessed with FAQ extraction'
+        
+    except Exception as e:
+        logger.error("FAQ reprocessing failed for %s: %s", document_id, e)
+        result['status'] = 'error'
+        result['error'] = str(e)
+        await db.rollback()
+    
+    return result
