@@ -164,6 +164,9 @@ Cite specific indicator names and org unit names when referencing data points.""
                 org_units=", ".join([metadata.get("items", {}).get(ou, {}).get("name", ou) for ou in body.org_units[:3]]),
                 periods=", ".join(body.periods[:3]),
                 narrative=narrative,
+                rows=rows,
+                headers=result.get("headers", []),
+                metadata=metadata,
             )
         else:
             output_path = output_dir / f"{filename_base}.xlsx"

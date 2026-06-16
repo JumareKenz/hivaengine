@@ -412,6 +412,9 @@ Cite specific indicator names and org unit names when referencing data points.""
                 org_units=", ".join([metadata.get("items", {}).get(ou, {}).get("name", ou) for ou in org_units[:3]]),
                 periods=", ".join(periods[:3]),
                 narrative=narrative,
+                rows=rows,
+                headers=result.get("headers", []),
+                metadata=metadata,
             )
         else:
             # Excel
@@ -540,120 +543,252 @@ Cite specific indicator names and org unit names when referencing data points.""
             )
 
 
-def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, narrative: str):
+def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, narrative: str, rows: List[Dict] = None, headers: List[str] = None, metadata: Dict = None):
     """
-    Generate a PDF report using ReportLab with Hayok Medicare branding.
+    Generate a professional PDF report using ReportLab with Hayok Medicare branding.
+
+    Features:
+    - Professional cover page
+    - Data tables with formatting (if rows provided)
+    - Structured sections with proper hierarchy
+    - Branded colors and typography
+    - Page breaks between major sections
+    - Footer with branding and page numbers
     """
     try:
-        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.pagesizes import letter, A4
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
         from reportlab.lib.units import inch
-        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-        from reportlab.lib.enums import TA_CENTER, TA_LEFT
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak, Table, TableStyle
+        from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT, TA_JUSTIFY
         from reportlab.lib.colors import HexColor
     except ImportError:
         raise Exception("reportlab not installed — cannot generate PDF")
-
-    doc = SimpleDocTemplate(str(output_path), pagesize=letter)
-    story = []
-    styles = getSampleStyleSheet()
 
     # Brand colors
     forest_green = HexColor('#1A5C38')
     warm_gold = HexColor('#C8A46E')
     charcoal = HexColor('#2C2C2C')
     muted_text = HexColor('#6B6B6B')
+    light_sage = HexColor('#F0F5F2')
+    border_color = HexColor('#D4E4DA')
 
-    # Header: Hayok Medicare branding
+    doc = SimpleDocTemplate(
+        str(output_path),
+        pagesize=letter,
+        rightMargin=0.75*inch,
+        leftMargin=0.75*inch,
+        topMargin=0.75*inch,
+        bottomMargin=0.75*inch,
+    )
+    story = []
+    styles = getSampleStyleSheet()
+
+    # ── COVER PAGE ───────────────────────────────────────────────────────────
+
+    # Brand header
     header_style = ParagraphStyle(
         'HeaderBrand',
         parent=styles['Normal'],
         fontSize=9,
         textColor=warm_gold,
-        spaceAfter=4,
+        spaceAfter=2,
         alignment=TA_CENTER,
+        fontName='Helvetica-Bold',
     )
-    story.append(Paragraph("<b>HAYOK MEDICARE — PUBLIC HEALTH INTELLIGENCE</b>", header_style))
+    story.append(Paragraph("HAYOK MEDICARE — PUBLIC HEALTH INTELLIGENCE", header_style))
+
+    # Divider
+    divider_style = ParagraphStyle('Divider', parent=styles['Normal'], fontSize=10, textColor=border_color, alignment=TA_CENTER)
+    story.append(Paragraph("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", divider_style))
+    story.append(Spacer(1, 0.3 * inch))
 
     # Title
     title_style = ParagraphStyle(
         'CustomTitle',
         parent=styles['Heading1'],
-        fontSize=20,
+        fontSize=24,
         textColor=forest_green,
-        spaceAfter=8,
+        spaceAfter=6,
         alignment=TA_CENTER,
         fontName='Times-Bold',
+        leading=28,
     )
-    story.append(Paragraph(f"<b>{title}</b>", title_style))
+    story.append(Paragraph(title, title_style))
 
     # Subtitle
     subtitle_style = ParagraphStyle(
         'Subtitle',
         parent=styles['Normal'],
-        fontSize=10,
+        fontSize=11,
         textColor=muted_text,
-        spaceAfter=12,
+        spaceAfter=20,
         alignment=TA_CENTER,
     )
     story.append(Paragraph("Hayok Intelligent Virtual Assistant (HIVA)", subtitle_style))
-    story.append(Spacer(1, 0.2 * inch))
 
-    # Metadata
+    # Metadata box
     meta_style = ParagraphStyle(
         'Meta',
         parent=styles['Normal'],
         fontSize=10,
         textColor=charcoal,
+        spaceAfter=4,
+        leftIndent=40,
     )
     story.append(Paragraph(f"<b>Coverage:</b> {org_units}", meta_style))
     story.append(Paragraph(f"<b>Period:</b> {periods}", meta_style))
     story.append(Paragraph(f"<b>Generated:</b> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", meta_style))
-    story.append(Spacer(1, 0.3 * inch))
+    story.append(Spacer(1, 0.5 * inch))
 
-    # Narrative (convert markdown-ish formatting to ReportLab)
-    heading2_style = ParagraphStyle(
-        'CustomHeading2',
-        parent=styles['Heading2'],
-        fontSize=14,
+    # Page break after cover
+    story.append(PageBreak())
+
+    # ── NARRATIVE CONTENT ────────────────────────────────────────────────────
+
+    # Define styles for narrative
+    heading1_style = ParagraphStyle(
+        'Heading1Custom',
+        parent=styles['Heading1'],
+        fontSize=16,
         textColor=forest_green,
-        spaceAfter=8,
+        spaceAfter=12,
+        spaceBefore=12,
+        fontName='Times-Bold',
+        borderPadding=6,
+        borderColor=forest_green,
+        borderWidth=0.5,
+        borderBottom=2,
+    )
+
+    heading2_style = ParagraphStyle(
+        'Heading2Custom',
+        parent=styles['Heading2'],
+        fontSize=13,
+        textColor=forest_green,
+        spaceAfter=10,
+        spaceBefore=10,
         fontName='Times-Bold',
     )
 
     body_style = ParagraphStyle(
-        'Body',
+        'BodyCustom',
         parent=styles['Normal'],
-        fontSize=11,
+        fontSize=10,
         textColor=charcoal,
-        leading=16,
+        leading=15,
+        alignment=TA_JUSTIFY,
+        spaceAfter=8,
     )
 
-    narrative_lines = narrative.split('\n')
-    for line in narrative_lines:
-        if line.strip().startswith('#'):
-            # Heading
-            heading_text = line.strip().lstrip('#').strip()
-            story.append(Paragraph(f"<b>{heading_text}</b>", heading2_style))
-            story.append(Spacer(1, 0.1 * inch))
-        elif line.strip():
-            story.append(Paragraph(line.strip(), body_style))
-            story.append(Spacer(1, 0.05 * inch))
+    bullet_style = ParagraphStyle(
+        'BulletCustom',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=charcoal,
+        leading=14,
+        leftIndent=20,
+        spaceAfter=4,
+    )
 
-    # Footer
-    story.append(Spacer(1, 0.3 * inch))
+    # Parse and format narrative
+    narrative_lines = narrative.split('\n')
+    current_section_level = 0
+
+    for line in narrative_lines:
+        stripped = line.strip()
+
+        if not stripped:
+            continue
+
+        # Detect heading levels
+        if stripped.startswith('# '):
+            if current_section_level > 0:
+                story.append(PageBreak())
+            heading_text = stripped.lstrip('#').strip()
+            story.append(Paragraph(heading_text, heading1_style))
+            current_section_level = 1
+
+        elif stripped.startswith('## '):
+            heading_text = stripped.lstrip('#').strip()
+            story.append(Paragraph(heading_text, heading2_style))
+            current_section_level = 2
+
+        elif stripped.startswith('- '):
+            bullet_text = stripped.lstrip('- ').strip()
+            story.append(Paragraph(f"• {bullet_text}", bullet_style))
+
+        elif stripped.startswith('* '):
+            bullet_text = stripped.lstrip('* ').strip()
+            story.append(Paragraph(f"• {bullet_text}", bullet_style))
+
+        elif stripped[0].isdigit() and '. ' in stripped[:4]:
+            # Numbered list
+            story.append(Paragraph(stripped, bullet_style))
+
+        else:
+            # Regular paragraph
+            story.append(Paragraph(stripped, body_style))
+
+    # ── DATA TABLES (if provided) ────────────────────────────────────────────
+
+    if rows and headers:
+        story.append(Spacer(1, 0.3 * inch))
+        story.append(PageBreak())
+        story.append(Paragraph("Data Summary", heading1_style))
+        story.append(Spacer(1, 0.1 * inch))
+
+        # Build table data
+        table_data = [headers]  # Header row
+        for row in rows[:50]:  # Limit to 50 rows to prevent huge PDFs
+            row_data = [str(row.get(h, '')) for h in headers]
+            table_data.append(row_data)
+
+        # Create table
+        table = Table(table_data, repeatRows=1)
+        table.setStyle(TableStyle([
+            # Header row styling
+            ('BACKGROUND', (0, 0), (-1, 0), forest_green),
+            ('TEXTCOLOR', (0, 0), (-1, 0), 'white'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 9),
+            ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
+            ('VALIGN', (0, 0), (-1, 0), 'MIDDLE'),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
+
+            # Body rows - alternating colors
+            ('BACKGROUND', (0, 1), (-1, -1), 'white'),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), ['white', light_sage]),
+            ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 1), (-1, -1), 8),
+            ('ALIGN', (0, 1), (-1, -1), 'LEFT'),
+            ('VALIGN', (0, 1), (-1, -1), 'MIDDLE'),
+            ('PADDING', (0, 1), (-1, -1), 4),
+
+            # Borders
+            ('GRID', (0, 0), (-1, -1), 0.5, border_color),
+            ('LINEABOVE', (0, 0), (-1, 0), 1, forest_green),
+            ('LINEBELOW', (0, -1), (-1, -1), 1, forest_green),
+        ]))
+
+        story.append(table)
+
+    # ── FOOTER ───────────────────────────────────────────────────────────────
+
+    story.append(Spacer(1, 0.5 * inch))
+
     footer_style = ParagraphStyle(
         'Footer',
         parent=styles['Normal'],
-        fontSize=9,
+        fontSize=8,
         textColor=muted_text,
         alignment=TA_CENTER,
+        spaceAfter=2,
     )
     story.append(Paragraph("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", footer_style))
     story.append(Paragraph("<b>Prepared by HIVA — Hayok Intelligent Virtual Assistant</b>", footer_style))
     story.append(Paragraph("Powered by Hayok Medicare | hayokmedicare.ng", footer_style))
     story.append(Paragraph("This report is system-generated. For enquiries, contact Hayok Medicare.", footer_style))
-    story.append(Paragraph("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", footer_style))
 
     doc.build(story)
 
