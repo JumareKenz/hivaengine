@@ -26,14 +26,15 @@ class AdminSettings(BaseSettings):
     
     ALLOWED_ORIGINS: list = [
         "https://hiva.chat",
+        "https://portal.hiva.chat",  # Portal/DHIS2 frontend
         "https://admin.hiva.chat",
         "https://api.hiva.chat",
         "https://admin-api.hiva.chat",
-        "https://ai.hiva.chat",  # AI Frontend
+        "https://ai.hiva.chat",
+        "https://hiva-two.vercel.app",
         "http://localhost:3000",
         "http://localhost:3001",
-        "http://localhost:5173",
-        "https://hiva-two.vercel.app",
+        "http://127.0.0.1:3000",
     ]
     
     # RunPod GPU LLM Configuration (Primary - for admin/vanna LLM)
@@ -44,16 +45,20 @@ class AdminSettings(BaseSettings):
     DEFAULT_NUM_PREDICT: int = 2000  # Higher for SQL generation
     TEMPERATURE: float = 0.1  # Lower for SQL accuracy
     
-    # Groq API Configuration (Fallback - if RunPod is not available)
-    GROQ_API_KEY: Optional[str] = None  # Set in .env file
-    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"  # Groq API endpoint
+    # Groq LLM Configuration (primary — replaces OpenRouter)
+    OPENROUTER_API_KEY: Optional[str] = None  # Set in .env
+    OPENROUTER_BASE_URL: str = "https://api.groq.com/openai/v1"
+
+    # Deprecated: Groq legacy alias — kept as fallback until fully removed
+    GROQ_API_KEY: Optional[str] = None  # Deprecated: use OPENROUTER_API_KEY
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"  # Deprecated alias
     
     # Admin Authentication
     ADMIN_API_KEY: Optional[str] = None  # Set in .env for admin authentication
     
     # Analytics Database Configuration (PHI Data - Read-Only)
     ANALYTICS_DB_TYPE: str = "mysql"  # postgresql or mysql
-    ANALYTICS_DB_HOST: Optional[str] = "claimify-api.hayokmedicare.ng"  # Database host (without https:// or /adminer)
+    ANALYTICS_DB_HOST: Optional[str] = None  # Database host — must be set in .env; no default to prevent accidental HIP DB exposure
     ANALYTICS_DB_PORT: Optional[str] = "3306"  # MySQL default port
     ANALYTICS_DB_NAME: Optional[str] = None  # Database name (set in .env)
     ANALYTICS_DB_USER: Optional[str] = None  # Database username (set in .env)
@@ -116,6 +121,10 @@ class AdminSettings(BaseSettings):
     # transit is unavailable. Generate with: python -c "import os,base64; print(base64.b64encode(os.urandom(32)).decode())"
     MASTER_ENCRYPTION_KEY: Optional[str] = None
 
+    # Platform master key — used ONLY for org registration via /api/v2/platform/orgs.
+    # Never usable as a query API key. SHA-256 hashed before comparison.
+    PLATFORM_MASTER_KEY: Optional[str] = None
+
     # Vault transit mount for DEK wrapping (requires VAULT_ENABLED=True)
     VAULT_TRANSIT_MOUNT: str = "transit"
 
@@ -154,6 +163,19 @@ class AdminSettings(BaseSettings):
     # ── Intent classification for large schemas ────────────────────────────────
     # Maximum tables to include in the system prompt after intent filtering.
     INTENT_SCHEMA_MAX_TABLES: int = 12
+
+    # ── Portal user auth (HS256 JWTs for self-registered users) ───────────────
+    # Generate with: python -c "import secrets; print(secrets.token_hex(32))"
+    PORTAL_JWT_SECRET: Optional[str] = None
+    PORTAL_JWT_EXPIRE_MINUTES: int = 1440  # 24 hours
+
+    # ── Email service (for report notifications) ──────────────────────────────
+    SMTP_HOST: Optional[str] = None  # e.g., "smtp.gmail.com" or "smtp.office365.com"
+    SMTP_PORT: int = 587  # 587 for TLS, 465 for SSL
+    SMTP_USER: Optional[str] = None  # Your email address
+    SMTP_PASSWORD: Optional[str] = None  # App password (not regular password!)
+    EMAIL_FROM_ADDRESS: Optional[str] = None  # Defaults to SMTP_USER
+    EMAIL_FROM_NAME: str = "HIVA Reports"
 
     # ── Integration bridge (Port 8400 ↔ Port 8001) ─────────────────────────────
     # Must match INTERNAL_BRIDGE_SECRET in chatbot_platform .env.

@@ -450,15 +450,36 @@ Cite specific indicator names and org unit names when referencing data points.""
 
         # ── Step 8: Send notifications ────────────────────────────────────────────
 
-        channels = job["notification_channels"]
+        channels = json.loads(job["notification_channels"]) if isinstance(job["notification_channels"], str) else job["notification_channels"]
+        recipients_list = json.loads(job["recipients"]) if isinstance(job["recipients"], str) else job["recipients"]
+
         if "in_app" in channels:
             # TODO: Integrate with in-app notification system (log for now)
             logger.info(f"In-app notification: Report '{job['name']}' is ready")
 
-        if "email" in channels:
-            # TODO: Integrate with email service (log for now)
-            recipients = job["recipients"]
-            logger.info(f"Email notification to {recipients}: Report '{job['name']}' is ready")
+        if "email" in channels and recipients_list:
+            try:
+                from app.services.email_service import get_email_service
+                email_service = get_email_service()
+
+                # Extract summary from narrative (first 200 chars)
+                summary = narrative[:200].strip() + "..." if len(narrative) > 200 else narrative.strip()
+
+                success = email_service.send_report_email(
+                    recipients=recipients_list,
+                    report_name=job["name"],
+                    file_path=output_path,
+                    org_units=", ".join([metadata.get("items", {}).get(ou, {}).get("name", ou) for ou in org_units[:3]]),
+                    periods=", ".join(periods[:3]),
+                    summary=summary,
+                )
+
+                if success:
+                    logger.info(f"Report email sent successfully to {recipients_list}")
+                else:
+                    logger.warning(f"Failed to send report email to {recipients_list}")
+            except Exception as email_exc:
+                logger.error(f"Email notification failed: {email_exc}")
 
     except Exception as exc:
         logger.error(f"Report job {job_id} failed (run {run_id}): {exc}")
