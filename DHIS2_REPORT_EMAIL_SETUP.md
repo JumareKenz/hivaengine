@@ -23,11 +23,38 @@
 
 ## 🔧 Setup Instructions
 
-### Step 1: Configure SMTP Credentials
+### Step 1: Configure Email Service
 
-Add these to `/opt/hiva/services/ai/admin_chat/.env`:
+#### Option A: Resend (Recommended) ⭐
 
-#### Option A: Gmail (Recommended for Testing)
+**Why Resend?**
+- Simple REST API (no SMTP)
+- 100 emails/day free tier
+- 3,000 emails/month for $20
+- Better deliverability than Gmail
+- Delivery tracking dashboard
+- No app passwords or 2FA issues
+
+**Quick setup:**
+```bash
+/opt/hiva/scripts/configure_resend.sh
+```
+
+**Manual setup:**
+Add to `/opt/hiva/services/ai/admin_chat/.env`:
+```bash
+# Get API key from https://resend.com/api-keys
+RESEND_API_KEY=re_your_api_key_here
+EMAIL_FROM_ADDRESS=reports@hiva.chat
+EMAIL_FROM_NAME=HIVA Reports
+```
+
+**Important:**
+- For testing: Use Resend's test domain (you@resend.dev)
+- For production: Verify your domain (hiva.chat) in Resend dashboard
+- Test domain can only send to verified email addresses
+
+#### Option B: Gmail (SMTP Fallback)
 
 ```bash
 # Gmail SMTP configuration
@@ -45,7 +72,7 @@ EMAIL_FROM_NAME=HIVA Reports
 3. Generate password (16-character code)
 4. Copy that password to `SMTP_PASSWORD` above
 
-#### Option B: Outlook/Office365
+#### Option C: Outlook/Office365 (SMTP)
 
 ```bash
 SMTP_HOST=smtp.office365.com

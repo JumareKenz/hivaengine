@@ -2,7 +2,7 @@
 Professional Email Service for HIVA Reports
 
 Sends beautifully formatted HTML emails with report attachments.
-Supports both SMTP and SendGrid backends.
+Supports Resend API (recommended) and SMTP fallback.
 """
 from __future__ import annotations
 
@@ -22,14 +22,16 @@ class EmailService:
     Professional email service for sending HIVA reports.
 
     Supports:
+    - Resend API (recommended - https://resend.com)
+    - SMTP fallback (Gmail, Outlook, custom)
     - Beautiful HTML email templates
     - PDF/Excel attachments
-    - SMTP (Gmail, Outlook, custom) or SendGrid
     - Professional HIVA branding
     """
 
     def __init__(
         self,
+        resend_api_key: Optional[str] = None,
         smtp_host: Optional[str] = None,
         smtp_port: int = 587,
         smtp_user: Optional[str] = None,
@@ -40,33 +42,47 @@ class EmailService:
         """
         Initialize email service.
 
-        For SMTP (Gmail/Outlook/custom SMTP server):
+        Resend (recommended):
+            resend_api_key: API key from https://resend.com/api-keys
+            from_email: verified domain email (e.g., reports@hiva.chat)
+
+        SMTP fallback (Gmail/Outlook/custom):
             smtp_host: "smtp.gmail.com" or "smtp.office365.com"
             smtp_port: 587 (TLS) or 465 (SSL)
             smtp_user: your email address
             smtp_password: app password (not regular password!)
-            from_email: sender email (defaults to smtp_user)
 
         Environment variables (fallback):
+            RESEND_API_KEY, EMAIL_FROM_ADDRESS, EMAIL_FROM_NAME
             SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD
-            EMAIL_FROM_ADDRESS, EMAIL_FROM_NAME
         """
         from app.core.config import settings
 
+        # Resend configuration (priority)
+        self.resend_api_key = resend_api_key or settings.__dict__.get("RESEND_API_KEY")
+        self.use_resend = bool(self.resend_api_key)
+
+        # SMTP configuration (fallback)
         self.smtp_host = smtp_host or settings.__dict__.get("SMTP_HOST")
         self.smtp_port = smtp_port or settings.__dict__.get("SMTP_PORT", 587)
         self.smtp_user = smtp_user or settings.__dict__.get("SMTP_USER")
         self.smtp_password = smtp_password or settings.__dict__.get("SMTP_PASSWORD")
-        self.from_email = from_email or settings.__dict__.get("EMAIL_FROM_ADDRESS") or self.smtp_user
+
+        # From address
+        self.from_email = from_email or settings.__dict__.get("EMAIL_FROM_ADDRESS") or self.smtp_user or "reports@hiva.chat"
         self.from_name = from_name or settings.__dict__.get("EMAIL_FROM_NAME", "HIVA Reports")
 
-        self.enabled = bool(self.smtp_host and self.smtp_user and self.smtp_password)
+        # Check if at least one backend is configured
+        self.enabled = self.use_resend or bool(self.smtp_host and self.smtp_user and self.smtp_password)
 
         if not self.enabled:
             logger.warning(
-                "Email service not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASSWORD "
-                "environment variables to enable email notifications."
+                "Email service not configured. Set RESEND_API_KEY (recommended) or "
+                "SMTP_HOST, SMTP_USER, SMTP_PASSWORD environment variables."
             )
+        else:
+            backend = "Resend API" if self.use_resend else f"SMTP ({self.smtp_host})"
+            logger.info(f"Email service initialized: {backend}")
 
     def send_report_email(
         self,
@@ -95,48 +111,144 @@ class EmailService:
             logger.warning(f"Email service disabled — cannot send to {recipients}")
             return False
 
-        try:
-            # Create message
-            msg = MIMEMultipart("alternative")
-            msg["Subject"] = f"HIVA Report: {report_name}"
-            msg["From"] = f"{self.from_name} <{self.from_email}>"
-            msg["To"] = ", ".join(recipients)
+        # Try Resend first, fall back to SMTP
+        if self.use_resend:
+            try:
+                return self._send_via_resend(
+                    recipients=recipients,
+                    report_name=report_name,
+                    file_path=file_path,
+                    org_units=org_units,
+                    periods=periods,
+                    summary=summary,
+                )
+            except Exception as exc:
+                logger.error(f"Resend API failed: {exc}")
+                # Fall through to SMTP fallback if configured
+                if not (self.smtp_host and self.smtp_user and self.smtp_password):
+                    return False
+                logger.info("Falling back to SMTP...")
 
-            # Generate HTML email body
-            html_body = self._generate_html_template(
+        # SMTP fallback or primary
+        try:
+            return self._send_via_smtp(
+                recipients=recipients,
                 report_name=report_name,
+                file_path=file_path,
                 org_units=org_units,
                 periods=periods,
                 summary=summary,
-                filename=file_path.name,
             )
-
-            # Attach HTML body
-            html_part = MIMEText(html_body, "html", "utf-8")
-            msg.attach(html_part)
-
-            # Attach report file
-            with open(file_path, "rb") as f:
-                attachment = MIMEApplication(f.read(), _subtype=file_path.suffix[1:])
-                attachment.add_header(
-                    "Content-Disposition",
-                    "attachment",
-                    filename=file_path.name,
-                )
-                msg.attach(attachment)
-
-            # Send via SMTP
-            with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
-                server.starttls()
-                server.login(self.smtp_user, self.smtp_password)
-                server.send_message(msg)
-
-            logger.info(f"Report email sent to {recipients}: {report_name}")
-            return True
-
         except Exception as exc:
             logger.error(f"Failed to send report email: {exc}")
             return False
+
+    def _send_via_resend(
+        self,
+        recipients: List[str],
+        report_name: str,
+        file_path: Path,
+        org_units: str,
+        periods: str,
+        summary: Optional[str],
+    ) -> bool:
+        """Send email via Resend API."""
+        import httpx
+        import base64
+
+        # Generate HTML body
+        html_body = self._generate_html_template(
+            report_name=report_name,
+            org_units=org_units,
+            periods=periods,
+            summary=summary,
+            filename=file_path.name,
+        )
+
+        # Read and encode attachment
+        with open(file_path, "rb") as f:
+            file_content = base64.b64encode(f.read()).decode()
+
+        # Prepare Resend payload
+        payload = {
+            "from": f"{self.from_name} <{self.from_email}>",
+            "to": recipients,
+            "subject": f"HIVA Report: {report_name}",
+            "html": html_body,
+            "attachments": [
+                {
+                    "filename": file_path.name,
+                    "content": file_content,
+                }
+            ],
+        }
+
+        # Send via Resend API
+        response = httpx.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {self.resend_api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=30.0,
+        )
+
+        if response.status_code in (200, 201):
+            email_id = response.json().get("id", "unknown")
+            logger.info(f"Report email sent via Resend to {recipients}: {report_name} (id: {email_id})")
+            return True
+        else:
+            logger.error(f"Resend API error {response.status_code}: {response.text}")
+            raise Exception(f"Resend API returned {response.status_code}")
+
+    def _send_via_smtp(
+        self,
+        recipients: List[str],
+        report_name: str,
+        file_path: Path,
+        org_units: str,
+        periods: str,
+        summary: Optional[str],
+    ) -> bool:
+        """Send email via SMTP."""
+        # Create message
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = f"HIVA Report: {report_name}"
+        msg["From"] = f"{self.from_name} <{self.from_email}>"
+        msg["To"] = ", ".join(recipients)
+
+        # Generate HTML email body
+        html_body = self._generate_html_template(
+            report_name=report_name,
+            org_units=org_units,
+            periods=periods,
+            summary=summary,
+            filename=file_path.name,
+        )
+
+        # Attach HTML body
+        html_part = MIMEText(html_body, "html", "utf-8")
+        msg.attach(html_part)
+
+        # Attach report file
+        with open(file_path, "rb") as f:
+            attachment = MIMEApplication(f.read(), _subtype=file_path.suffix[1:])
+            attachment.add_header(
+                "Content-Disposition",
+                "attachment",
+                filename=file_path.name,
+            )
+            msg.attach(attachment)
+
+        # Send via SMTP
+        with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
+            server.starttls()
+            server.login(self.smtp_user, self.smtp_password)
+            server.send_message(msg)
+
+        logger.info(f"Report email sent via SMTP to {recipients}: {report_name}")
+        return True
 
     def _generate_html_template(
         self,

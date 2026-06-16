@@ -2,23 +2,32 @@
 
 **Status:** ✅ Email service deployed and ready to configure
 
-## 🚀 Quick Setup (5 minutes)
+## 🚀 Quick Setup (2 minutes)
 
-### Step 1: Configure SMTP
+### Step 1: Configure Email Service
 
-Run the interactive configuration script:
+**Option A: Resend (Recommended) ⭐**
+
+```bash
+/opt/hiva/scripts/configure_resend.sh
+```
+
+Why Resend?
+- ✅ Simple API (no SMTP complexity)
+- ✅ 100 emails/day FREE
+- ✅ Better deliverability
+- ✅ No app passwords or 2FA hassle
+- ✅ Delivery tracking dashboard
+
+Get API key: https://resend.com/api-keys
+
+**Option B: SMTP (Gmail/Outlook)**
 
 ```bash
 /opt/hiva/scripts/configure_smtp.sh
 ```
 
-This will:
-- Guide you through Gmail/Outlook/Custom SMTP setup
-- Save credentials to `.env`
-- Restart the service
-- Verify email service initialized
-
-**For Gmail:** You'll need an App Password (not your regular password)
+For Gmail, you'll need an App Password:
 - Go to https://myaccount.google.com/apppasswords
 - Generate password for "Mail"
 - Use that 16-character code

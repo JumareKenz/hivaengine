@@ -170,11 +170,17 @@ class AdminSettings(BaseSettings):
     PORTAL_JWT_EXPIRE_MINUTES: int = 1440  # 24 hours
 
     # ── Email service (for report notifications) ──────────────────────────────
+    # Resend (recommended - https://resend.com)
+    RESEND_API_KEY: Optional[str] = None  # Get from https://resend.com/api-keys
+
+    # SMTP fallback (Gmail, Outlook, custom)
     SMTP_HOST: Optional[str] = None  # e.g., "smtp.gmail.com" or "smtp.office365.com"
     SMTP_PORT: int = 587  # 587 for TLS, 465 for SSL
     SMTP_USER: Optional[str] = None  # Your email address
     SMTP_PASSWORD: Optional[str] = None  # App password (not regular password!)
-    EMAIL_FROM_ADDRESS: Optional[str] = None  # Defaults to SMTP_USER
+
+    # From address (used by both Resend and SMTP)
+    EMAIL_FROM_ADDRESS: Optional[str] = None  # e.g., "reports@hiva.chat"
     EMAIL_FROM_NAME: str = "HIVA Reports"
 
     # ── Integration bridge (Port 8400 ↔ Port 8001) ─────────────────────────────
