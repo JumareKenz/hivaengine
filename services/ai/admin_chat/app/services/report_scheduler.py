@@ -732,46 +732,52 @@ def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, n
 
     # ── DATA TABLES (if provided) ────────────────────────────────────────────
 
-    if rows and headers:
-        story.append(Spacer(1, 0.3 * inch))
-        story.append(PageBreak())
-        story.append(Paragraph("Data Summary", heading1_style))
-        story.append(Spacer(1, 0.1 * inch))
+    if rows and headers and isinstance(headers, list) and len(headers) > 0:
+        try:
+            story.append(Spacer(1, 0.3 * inch))
+            story.append(PageBreak())
+            story.append(Paragraph("Data Summary", heading1_style))
+            story.append(Spacer(1, 0.1 * inch))
 
-        # Build table data
-        table_data = [headers]  # Header row
-        for row in rows[:50]:  # Limit to 50 rows to prevent huge PDFs
-            row_data = [str(row.get(h, '')) for h in headers]
-            table_data.append(row_data)
+            # Build table data
+            table_data = [headers]  # Header row
+            for row in rows[:50]:  # Limit to 50 rows to prevent huge PDFs
+                if isinstance(row, dict):
+                    row_data = [str(row.get(h, '')) for h in headers]
+                else:
+                    row_data = [str(v) for v in row]
+                table_data.append(row_data)
 
-        # Create table
-        table = Table(table_data, repeatRows=1)
-        table.setStyle(TableStyle([
-            # Header row styling
-            ('BACKGROUND', (0, 0), (-1, 0), forest_green),
-            ('TEXTCOLOR', (0, 0), (-1, 0), 'white'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, 0), 9),
-            ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
-            ('VALIGN', (0, 0), (-1, 0), 'MIDDLE'),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
+            # Create table
+            table = Table(table_data, repeatRows=1)
+            table.setStyle(TableStyle([
+                # Header row styling
+                ('BACKGROUND', (0, 0), (-1, 0), forest_green),
+                ('TEXTCOLOR', (0, 0), (-1, 0), 'white'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, 0), 9),
+                ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, 0), 'MIDDLE'),
+                ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
 
-            # Body rows - alternating colors
-            ('BACKGROUND', (0, 1), (-1, -1), 'white'),
-            ('ROWBACKGROUNDS', (0, 1), (-1, -1), ['white', light_sage]),
-            ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
-            ('FONTSIZE', (0, 1), (-1, -1), 8),
-            ('ALIGN', (0, 1), (-1, -1), 'LEFT'),
-            ('VALIGN', (0, 1), (-1, -1), 'MIDDLE'),
-            ('PADDING', (0, 1), (-1, -1), 4),
+                # Body rows - alternating colors
+                ('BACKGROUND', (0, 1), (-1, -1), 'white'),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), ['white', light_sage]),
+                ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
+                ('FONTSIZE', (0, 1), (-1, -1), 8),
+                ('ALIGN', (0, 1), (-1, -1), 'LEFT'),
+                ('VALIGN', (0, 1), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 1), (-1, -1), 4),
 
-            # Borders
-            ('GRID', (0, 0), (-1, -1), 0.5, border_color),
-            ('LINEABOVE', (0, 0), (-1, 0), 1, forest_green),
-            ('LINEBELOW', (0, -1), (-1, -1), 1, forest_green),
-        ]))
+                # Borders
+                ('GRID', (0, 0), (-1, -1), 0.5, border_color),
+                ('LINEABOVE', (0, 0), (-1, 0), 1, forest_green),
+                ('LINEBELOW', (0, -1), (-1, -1), 1, forest_green),
+            ]))
 
-        story.append(table)
+            story.append(table)
+        except Exception as e:
+            logger.warning(f"Failed to generate data table: {e}")
 
     # ── FOOTER ───────────────────────────────────────────────────────────────
 
