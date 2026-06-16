@@ -236,6 +236,8 @@ async def list_jobs(
             user.user_id,
         )
 
+    import json
+
     jobs = [
         ReportJobOut(
             id=row["id"],
@@ -245,9 +247,9 @@ async def list_jobs(
             schedule_cron=row["schedule_cron"],
             schedule_label=row["schedule_label"],
             output_format=row["output_format"],
-            report_config=row["report_config"],
-            notification_channels=row["notification_channels"],
-            recipients=row["recipients"],
+            report_config=json.loads(row["report_config"]) if isinstance(row["report_config"], str) else row["report_config"],
+            notification_channels=json.loads(row["notification_channels"]) if isinstance(row["notification_channels"], str) else row["notification_channels"],
+            recipients=json.loads(row["recipients"]) if isinstance(row["recipients"], str) else row["recipients"],
             last_run_at=row["last_run_at"].isoformat() if row["last_run_at"] else None,
             last_run_status=row["last_run_status"],
             next_run_at=row["next_run_at"].isoformat() if row["next_run_at"] else None,
@@ -404,6 +406,8 @@ async def update_job(
                 job_id,
             )
 
+    import json
+
     return ReportJobOut(
         id=row["id"],
         name=row["name"],
@@ -412,9 +416,9 @@ async def update_job(
         schedule_cron=row["schedule_cron"],
         schedule_label=row["schedule_label"],
         output_format=row["output_format"],
-        report_config=row["report_config"],
-        notification_channels=row["notification_channels"],
-        recipients=row["recipients"],
+        report_config=json.loads(row["report_config"]) if isinstance(row["report_config"], str) else row["report_config"],
+        notification_channels=json.loads(row["notification_channels"]) if isinstance(row["notification_channels"], str) else row["notification_channels"],
+        recipients=json.loads(row["recipients"]) if isinstance(row["recipients"], str) else row["recipients"],
         last_run_at=row["last_run_at"].isoformat() if row["last_run_at"] else None,
         last_run_status=row["last_run_status"],
         next_run_at=row["next_run_at"].isoformat() if row["next_run_at"] else None,
