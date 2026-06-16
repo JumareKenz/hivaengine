@@ -26,6 +26,9 @@ asyncpg>=0.29.0
 cryptography>=42.0.0
 alembic>=1.13.0
 pytest-asyncio>=0.23.0
+bcrypt>=4.0.0
+psycopg2-binary>=2.9.0
+email-validator>=2.0.0
 
 # Integration bridge: Port 8400 ↔ Port 8001
 httpx>=0.26.0
@@ -34,3 +37,12 @@ motor>=3.6.0
 # Schema Sage: semantic intelligence layer
 qdrant-client>=1.9.0
 sentence-transformers>=3.0.0
+
+# SQL AST validation (future-proofing for universal engine)
+sqlglot>=23.0.0
+
+# Portal export endpoints
+python-pptx>=0.6.23
+reportlab>=4.0.0
+openpyxl>=3.1.0
+croniter>=2.0.0

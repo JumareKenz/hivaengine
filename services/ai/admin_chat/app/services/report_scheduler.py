@@ -1,0 +1,596 @@
+"""
+HIVA Agent Report Scheduler Service
+
+Manages scheduled report job execution:
+- Registers active jobs with APScheduler on startup
+- Executes jobs on their cron schedule
+- Fetches DHIS2 data + generates LLM narrative + assembles PDF/Excel
+- Sends notifications via configured channels
+- Idempotency guards prevent duplicate concurrent runs
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("hiva.report_scheduler")
+
+# APScheduler instance (initialized on first call to initialize_report_scheduler)
+_scheduler: Optional[Any] = None
+_scheduler_started = False
+
+
+def initialize_report_scheduler():
+    """
+    Initialize the APScheduler instance.
+    Called once during FastAPI lifespan startup.
+    """
+    global _scheduler, _scheduler_started
+
+    if _scheduler is not None:
+        logger.warning("Report scheduler already initialized")
+        return _scheduler
+
+    try:
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    except ImportError:
+        logger.error("APScheduler not installed — report scheduler disabled")
+        return None
+
+    _scheduler = AsyncIOScheduler(timezone="UTC")
+    _scheduler.start()
+    _scheduler_started = True
+    logger.info("Report scheduler initialized")
+    return _scheduler
+
+
+def get_report_scheduler():
+    """Get the global scheduler instance."""
+    return _scheduler
+
+
+async def recover_schedules(platform_pool):
+    """
+    On startup, load all active jobs from the database and register them with APScheduler.
+    This is called from main.py lifespan startup.
+    """
+    if _scheduler is None:
+        logger.warning("Scheduler not initialized — skipping schedule recovery")
+        return
+
+    try:
+        async with platform_pool.acquire() as db:
+            rows = await db.fetch(
+                """
+                SELECT id, schedule_cron
+                FROM report_jobs
+                WHERE status = 'active'
+                """
+            )
+
+        for row in rows:
+            job_id = row["id"]
+            cron = row["schedule_cron"]
+            register_job_task(job_id, cron)
+
+        logger.info(f"Recovered {len(rows)} active report jobs into scheduler")
+
+    except Exception as exc:
+        logger.error(f"Failed to recover report schedules: {exc}")
+
+
+def register_job_task(job_id: str, schedule_cron: str):
+    """
+    Register a cron task for the given job ID.
+    If a task with this job_id already exists, it is replaced.
+    """
+    if _scheduler is None:
+        logger.warning(f"Scheduler not initialized — cannot register job {job_id}")
+        return
+
+    try:
+        from apscheduler.triggers.cron import CronTrigger
+    except ImportError:
+        logger.error("APScheduler not installed — cannot register job")
+        return
+
+    try:
+        trigger = CronTrigger.from_crontab(schedule_cron)
+        _scheduler.add_job(
+            _execute_job_wrapper,
+            trigger=trigger,
+            args=[job_id],
+            id=f"report_job_{job_id}",
+            name=f"Report job {job_id}",
+            replace_existing=True,
+        )
+        logger.info(f"Registered report job {job_id} with cron: {schedule_cron}")
+    except Exception as exc:
+        logger.error(f"Failed to register job {job_id}: {exc}")
+
+
+def cancel_job_task(job_id: str):
+    """
+    Cancel the scheduled task for the given job ID.
+    Called when a job is deleted or set to paused/draft status.
+    """
+    if _scheduler is None:
+        return
+
+    task_id = f"report_job_{job_id}"
+    try:
+        _scheduler.remove_job(task_id)
+        logger.info(f"Cancelled scheduled task for job {job_id}")
+    except Exception as exc:
+        logger.debug(f"Task {task_id} not found (may not be scheduled): {exc}")
+
+
+def _execute_job_wrapper(job_id: str):
+    """
+    Wrapper to bridge sync APScheduler callback to async executeReportJob.
+    Creates a new event loop run for async execution.
+    """
+    asyncio.create_task(_execute_job_async(job_id))
+
+
+async def _execute_job_async(job_id: str):
+    """
+    Async wrapper that fetches job config and delegates to executeReportJob.
+    """
+    from app.core.platform_db import get_platform_db
+
+    pool = get_platform_db()
+    if not pool:
+        logger.error(f"Platform DB unavailable — cannot execute job {job_id}")
+        return
+
+    async with pool.acquire() as db:
+        job = await db.fetchrow(
+            """
+            SELECT
+                id, user_id, org_id, connection_id, name, output_format,
+                report_config, notification_channels, recipients, schedule_cron
+            FROM report_jobs
+            WHERE id = $1 AND status = 'active'
+            """,
+            job_id,
+        )
+
+    if not job:
+        logger.warning(f"Job {job_id} not found or not active — skipping execution")
+        return
+
+    # Create a run record automatically
+    run_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+
+    async with pool.acquire() as db:
+        await db.execute(
+            """
+            INSERT INTO report_runs (id, job_id, status, started_at, created_at)
+            VALUES ($1, $2, 'queued', $3, $3)
+            """,
+            run_id,
+            job_id,
+            now,
+        )
+
+    await execute_report_job(job_id, run_id)
+
+
+def execute_report_job_async(job_id: str, run_id: str):
+    """
+    Queue a report job for immediate async execution (called from POST /jobs/:id/run).
+    """
+    asyncio.create_task(execute_report_job(job_id, run_id))
+
+
+async def execute_report_job(job_id: str, run_id: str):
+    """
+    Execute a report job:
+    1. Guard against duplicate concurrent runs
+    2. Update run status to 'running'
+    3. Fetch DHIS2 analytics data
+    4. Generate LLM narrative
+    5. Assemble PDF or Excel file
+    6. Save file and update run status to 'success'
+    7. Update job's last_run_at, last_run_status, next_run_at
+    8. Send notifications
+
+    This function is idempotent: if a run with status='running' already exists, it returns without creating a duplicate.
+    """
+    from app.core.platform_db import get_platform_db
+    from app.services.dhis2_analytics import Dhis2AnalyticsQuery
+    from app.services.groq_client import OpenRouterClient
+
+    pool = get_platform_db()
+    start_time = time.time()
+
+    try:
+        # ── Step 1: Idempotency guard ─────────────────────────────────────────────
+
+        async with pool.acquire() as db:
+            # Check if there's already a running run for this job
+            existing_running = await db.fetchval(
+                """
+                SELECT id FROM report_runs
+                WHERE job_id = $1 AND status = 'running' AND id != $2
+                """,
+                job_id,
+                run_id,
+            )
+
+        if existing_running:
+            logger.warning(
+                f"Job {job_id} already has a running execution (run {existing_running}) — skipping duplicate"
+            )
+            # Mark this run as failed with a note
+            async with pool.acquire() as db:
+                await db.execute(
+                    """
+                    UPDATE report_runs
+                    SET status = 'failed',
+                        error_message = 'Duplicate run skipped (another run already in progress)',
+                        completed_at = NOW()
+                    WHERE id = $1
+                    """,
+                    run_id,
+                )
+            return
+
+        # ── Step 2: Update run and job status to 'running' ───────────────────────
+
+        now = datetime.now(timezone.utc)
+
+        async with pool.acquire() as db:
+            await db.execute(
+                """
+                UPDATE report_runs
+                SET status = 'running', started_at = $1
+                WHERE id = $2
+                """,
+                now,
+                run_id,
+            )
+
+            await db.execute(
+                """
+                UPDATE report_jobs
+                SET last_run_status = 'running', last_run_at = $1
+                WHERE id = $2
+                """,
+                now,
+                job_id,
+            )
+
+        # ── Step 3: Fetch job config ──────────────────────────────────────────────
+
+        async with pool.acquire() as db:
+            job = await db.fetchrow(
+                """
+                SELECT
+                    id, user_id, org_id, connection_id, name, output_format,
+                    report_config, notification_channels, recipients, schedule_cron
+                FROM report_jobs
+                WHERE id = $1
+                """,
+                job_id,
+            )
+
+        if not job:
+            raise Exception(f"Job {job_id} not found")
+
+        config = job["report_config"]
+        org_units = config.get("orgUnits", [])
+        periods = config.get("periods", [])
+        indicators = config.get("indicators", [])
+        data_elements = config.get("dataElements", [])
+
+        # Merge dx dimension
+        dx = indicators + data_elements
+
+        if not dx:
+            raise Exception("No indicators or data elements configured")
+        if not periods:
+            raise Exception("No periods configured")
+        if not org_units:
+            raise Exception("No org units configured")
+
+        logger.info(
+            f"Executing report job {job_id} (run {run_id}): "
+            f"{len(dx)} dx, {len(periods)} periods, {len(org_units)} org units"
+        )
+
+        # ── Step 4: Fetch DHIS2 data ──────────────────────────────────────────────
+
+        analytics = Dhis2AnalyticsQuery()
+        try:
+            result = await analytics.query_analytics(
+                connection_id=job["connection_id"],
+                org_id=job["org_id"],
+                dx=dx,
+                pe=periods,
+                ou=org_units,
+                skip_meta=False,
+                output_id_scheme="UID",
+            )
+        finally:
+            await analytics.close()
+
+        if not result.get("success"):
+            raise Exception(f"DHIS2 query failed: {result.get('error')}")
+
+        rows = result.get("rows", [])
+        metadata = result.get("metadata", {})
+
+        logger.info(f"DHIS2 returned {len(rows)} data rows")
+
+        # ── Step 5: Generate LLM narrative ────────────────────────────────────────
+
+        system_prompt = """You are HIVA, a professional public health reporting assistant for Nigeria.
+
+Generate a structured analytical report from the provided DHIS2 data.
+
+Include these sections:
+1. **Executive Summary** (2–3 sentences summarizing the most important findings)
+2. **Key Findings** (bullet list of the 3–5 most significant data points)
+3. **Trend Analysis** (identify patterns across periods if multiple periods are present)
+4. **Recommendations** (2–3 actionable recommendations based on the data)
+
+Use professional public health language. Base all statements on the provided data — do not invent figures.
+Cite specific indicator names and org unit names when referencing data points."""
+
+        data_summary = {
+            "row_count": len(rows),
+            "periods": periods,
+            "org_units": [metadata.get("items", {}).get(ou, {}).get("name", ou) for ou in org_units],
+            "indicators": [metadata.get("items", {}).get(ind, {}).get("name", ind) for ind in dx],
+            "sample_rows": rows[:20],  # First 20 rows for context
+        }
+
+        import json
+        user_message = f"Generate a report from this DHIS2 data:\n\n{json.dumps(data_summary, indent=2)}"
+
+        client = OpenRouterClient()
+        narrative = await client.generate(
+            prompt=user_message,
+            system_prompt=system_prompt,
+            temperature=0.1,
+            max_tokens=2000,
+        )
+
+        logger.info(f"LLM generated {len(narrative)} character narrative")
+
+        # ── Step 6: Assemble output file ──────────────────────────────────────────
+
+        output_dir = Path("/opt/hiva/output/reports")
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        job_name_slug = job["name"].lower().replace(" ", "_")[:30]
+        filename_base = f"{job_name_slug}_{timestamp}_{run_id[:8]}"
+
+        if job["output_format"] == "pdf":
+            output_path = output_dir / f"{filename_base}.pdf"
+            _generate_pdf(
+                output_path=output_path,
+                title=job["name"],
+                org_units=", ".join([metadata.get("items", {}).get(ou, {}).get("name", ou) for ou in org_units[:3]]),
+                periods=", ".join(periods[:3]),
+                narrative=narrative,
+            )
+        else:
+            # Excel
+            output_path = output_dir / f"{filename_base}.xlsx"
+            _generate_excel(
+                output_path=output_path,
+                title=job["name"],
+                narrative=narrative,
+                rows=rows,
+                headers=result.get("headers", []),
+                metadata=metadata,
+            )
+
+        logger.info(f"Report file generated: {output_path}")
+
+        # ── Step 7: Update run status to 'success' ───────────────────────────────
+
+        duration_ms = int((time.time() - start_time) * 1000)
+        completed_at = datetime.now(timezone.utc)
+
+        # Compute next_run_at from job's cron schedule
+        next_run_at = None
+        try:
+            from croniter import croniter
+            cron = croniter(job["schedule_cron"], completed_at)
+            next_run_at = cron.get_next(datetime)
+        except Exception as exc:
+            logger.warning(f"Failed to compute next_run_at: {exc}")
+
+        async with pool.acquire() as db:
+            await db.execute(
+                """
+                UPDATE report_runs
+                SET status = 'success',
+                    completed_at = $1,
+                    duration_ms = $2,
+                    output_file_path = $3,
+                    output_file_url = $4
+                WHERE id = $5
+                """,
+                completed_at,
+                duration_ms,
+                str(output_path),
+                f"/api/v1/portal/reports/runs/{run_id}/download",  # Relative URL
+                run_id,
+            )
+
+            await db.execute(
+                """
+                UPDATE report_jobs
+                SET last_run_status = 'success',
+                    last_run_at = $1,
+                    next_run_at = $2
+                WHERE id = $3
+                """,
+                completed_at,
+                next_run_at,
+                job_id,
+            )
+
+        logger.info(f"Job {job_id} completed successfully (run {run_id}, {duration_ms}ms)")
+
+        # ── Step 8: Send notifications ────────────────────────────────────────────
+
+        channels = job["notification_channels"]
+        if "in_app" in channels:
+            # TODO: Integrate with in-app notification system (log for now)
+            logger.info(f"In-app notification: Report '{job['name']}' is ready")
+
+        if "email" in channels:
+            # TODO: Integrate with email service (log for now)
+            recipients = job["recipients"]
+            logger.info(f"Email notification to {recipients}: Report '{job['name']}' is ready")
+
+    except Exception as exc:
+        logger.error(f"Report job {job_id} failed (run {run_id}): {exc}")
+
+        duration_ms = int((time.time() - start_time) * 1000)
+        completed_at = datetime.now(timezone.utc)
+
+        async with pool.acquire() as db:
+            await db.execute(
+                """
+                UPDATE report_runs
+                SET status = 'failed',
+                    completed_at = $1,
+                    duration_ms = $2,
+                    error_message = $3
+                WHERE id = $4
+                """,
+                completed_at,
+                duration_ms,
+                str(exc)[:500],  # Truncate error message
+                run_id,
+            )
+
+            await db.execute(
+                """
+                UPDATE report_jobs
+                SET last_run_status = 'failed', last_run_at = $1
+                WHERE id = $2
+                """,
+                completed_at,
+                job_id,
+            )
+
+
+def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, narrative: str):
+    """
+    Generate a PDF report using ReportLab.
+    """
+    try:
+        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib.units import inch
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+        from reportlab.lib.enums import TA_CENTER, TA_LEFT
+    except ImportError:
+        raise Exception("reportlab not installed — cannot generate PDF")
+
+    doc = SimpleDocTemplate(str(output_path), pagesize=letter)
+    story = []
+    styles = getSampleStyleSheet()
+
+    # Title
+    title_style = ParagraphStyle(
+        'CustomTitle',
+        parent=styles['Heading1'],
+        fontSize=18,
+        textColor='#1a472a',
+        spaceAfter=12,
+        alignment=TA_CENTER,
+    )
+    story.append(Paragraph(f"<b>{title}</b>", title_style))
+    story.append(Spacer(1, 0.2 * inch))
+
+    # Metadata
+    meta_style = ParagraphStyle(
+        'Meta',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor='#666',
+    )
+    story.append(Paragraph(f"<b>Organisation Units:</b> {org_units}", meta_style))
+    story.append(Paragraph(f"<b>Periods:</b> {periods}", meta_style))
+    story.append(Paragraph(f"<b>Generated:</b> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", meta_style))
+    story.append(Spacer(1, 0.3 * inch))
+
+    # Narrative (convert markdown-ish formatting to ReportLab)
+    narrative_lines = narrative.split('\n')
+    for line in narrative_lines:
+        if line.strip().startswith('#'):
+            # Heading
+            heading_text = line.strip().lstrip('#').strip()
+            story.append(Paragraph(f"<b>{heading_text}</b>", styles['Heading2']))
+            story.append(Spacer(1, 0.1 * inch))
+        elif line.strip():
+            story.append(Paragraph(line.strip(), styles['Normal']))
+            story.append(Spacer(1, 0.05 * inch))
+
+    doc.build(story)
+
+
+def _generate_excel(output_path: Path, title: str, narrative: str, rows: List, headers: List, metadata: Dict):
+    """
+    Generate an Excel report using openpyxl.
+    """
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, Alignment
+    except ImportError:
+        raise Exception("openpyxl not installed — cannot generate Excel")
+
+    wb = Workbook()
+
+    # Sheet 1: Narrative
+    ws1 = wb.active
+    ws1.title = "Report Narrative"
+
+    ws1['A1'] = title
+    ws1['A1'].font = Font(size=14, bold=True)
+    ws1['A1'].alignment = Alignment(horizontal='center')
+
+    ws1['A3'] = f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+
+    # Write narrative as plain text
+    narrative_lines = narrative.split('\n')
+    row_idx = 5
+    for line in narrative_lines:
+        ws1[f'A{row_idx}'] = line.strip()
+        row_idx += 1
+
+    # Sheet 2: Raw Data
+    ws2 = wb.create_sheet("Raw Data")
+
+    # Write headers
+    header_names = [h.get("name", "") for h in headers] if headers else ["dx", "pe", "ou", "value"]
+    for col_idx, header in enumerate(header_names, start=1):
+        cell = ws2.cell(row=1, column=col_idx, value=header)
+        cell.font = Font(bold=True)
+
+    # Write data rows
+    for row_idx, row in enumerate(rows, start=2):
+        for col_idx, value in enumerate(row, start=1):
+            # Resolve UIDs to names using metadata if available
+            if isinstance(value, str) and value in metadata.get("items", {}):
+                value = metadata["items"][value].get("name", value)
+            ws2.cell(row=row_idx, column=col_idx, value=value)
+
+    wb.save(str(output_path))
