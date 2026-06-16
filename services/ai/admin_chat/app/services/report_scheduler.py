@@ -286,7 +286,9 @@ async def execute_report_job(job_id: str, run_id: str):
         if not job:
             raise Exception(f"Job {job_id} not found")
 
-        config = job["report_config"]
+        # Parse JSONB fields if they're strings
+        import json
+        config = json.loads(job["report_config"]) if isinstance(job["report_config"], str) else job["report_config"]
         org_units = config.get("orgUnits", [])
         periods = config.get("periods", [])
         indicators = config.get("indicators", [])
