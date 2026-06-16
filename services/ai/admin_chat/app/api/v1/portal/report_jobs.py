@@ -153,6 +153,8 @@ async def create_job(
 
     The job starts in 'draft' status. Set status='active' to enable scheduling.
     """
+    import json
+
     pool = get_platform_db()
     job_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
@@ -177,9 +179,9 @@ async def create_job(
             body.schedule_cron,
             body.schedule_label,
             body.output_format,
-            body.report_config,
-            body.notification_channels,
-            body.recipients,
+            json.dumps(body.report_config),
+            json.dumps(body.notification_channels),
+            json.dumps(body.recipients),
             next_run_at,
             now,
         )
@@ -340,18 +342,21 @@ async def update_job(
         param_idx += 1
 
     if body.report_config is not None:
+        import json
         updates.append(f"report_config = ${param_idx}")
-        params.append(body.report_config)
+        params.append(json.dumps(body.report_config))
         param_idx += 1
 
     if body.notification_channels is not None:
+        import json
         updates.append(f"notification_channels = ${param_idx}")
-        params.append(body.notification_channels)
+        params.append(json.dumps(body.notification_channels))
         param_idx += 1
 
     if body.recipients is not None:
+        import json
         updates.append(f"recipients = ${param_idx}")
-        params.append(body.recipients)
+        params.append(json.dumps(body.recipients))
         param_idx += 1
 
     if not updates:
