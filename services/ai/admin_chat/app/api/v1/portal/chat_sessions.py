@@ -348,6 +348,7 @@ async def update_session(
     # Build update logic
     if body.message:
         # Append message to JSONB array
+        import json
         message_dict = body.message.dict()
 
         async with pool.acquire() as db:
@@ -358,7 +359,7 @@ async def update_session(
                     updated_at = $2
                 WHERE id = $3
                 """,
-                [message_dict],  # PostgreSQL expects a JSON array for ||
+                json.dumps([message_dict]),  # asyncpg expects JSON string for JSONB
                 now,
                 session_id,
             )
