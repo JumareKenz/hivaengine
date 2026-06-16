@@ -262,7 +262,7 @@ class EmailService:
         Generate a beautiful, professional HTML email template.
 
         Features:
-        - HIVA branding and colors
+        - Hayok Medicare / HIVA branding and colors
         - Mobile-responsive design
         - Professional typography
         - Clear call-to-action
@@ -270,8 +270,8 @@ class EmailService:
         summary_html = ""
         if summary:
             summary_html = f"""
-            <div style="background-color: #f8f9fa; padding: 16px; border-radius: 8px; margin: 24px 0;">
-                <p style="margin: 0; color: #495057; line-height: 1.6;">
+            <div style="background-color: #F0F5F2; border-left: 4px solid #C8A46E; padding: 16px 18px; border-radius: 4px; margin: 24px 0;">
+                <p style="margin: 0; color: #2C2C2C; line-height: 1.6; font-size: 14px;">
                     {summary}
                 </p>
             </div>
@@ -285,21 +285,24 @@ class EmailService:
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{report_name}</title>
 </head>
-<body style="margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; background-color: #f5f5f5;">
-    <table cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color: #f5f5f5; padding: 40px 0;">
+<body style="margin: 0; padding: 0; font-family: Arial, Helvetica, sans-serif; background-color: #F5F2EC;">
+    <table cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color: #F5F2EC; padding: 40px 0;">
         <tr>
             <td align="center">
                 <!-- Main container -->
                 <table cellpadding="0" cellspacing="0" border="0" width="600" style="background-color: #ffffff; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.08);">
 
-                    <!-- Header with HIVA branding -->
+                    <!-- Header with HIVA/Hayok Medicare branding -->
                     <tr>
-                        <td style="background: linear-gradient(135deg, #1a472a 0%, #2d5a3d 100%); padding: 32px; border-radius: 12px 12px 0 0;">
-                            <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: 600; letter-spacing: -0.5px;">
+                        <td style="background: #1A5C38; padding: 32px; border-radius: 12px 12px 0 0;">
+                            <div style="color: #C8A46E; font-size: 12px; font-weight: bold; letter-spacing: 0.5px; margin-bottom: 8px;">
+                                HAYOK MEDICARE — PUBLIC HEALTH INTELLIGENCE
+                            </div>
+                            <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: 600; font-family: Georgia, serif; letter-spacing: -0.5px;">
                                 HIVA Report
                             </h1>
-                            <p style="margin: 8px 0 0 0; color: #b8e6c9; font-size: 14px;">
-                                Nigeria Health Intelligence & Verification Assistant
+                            <p style="margin: 8px 0 0 0; color: rgba(255,255,255,0.85); font-size: 13px;">
+                                Hayok Intelligent Virtual Assistant
                             </p>
                         </td>
                     </tr>
@@ -308,11 +311,11 @@ class EmailService:
                     <tr>
                         <td style="padding: 40px;">
 
-                            <h2 style="margin: 0 0 16px 0; color: #1a472a; font-size: 22px; font-weight: 600;">
+                            <h2 style="margin: 0 0 16px 0; color: #1A5C38; font-size: 22px; font-weight: 600; font-family: Georgia, serif;">
                                 {report_name}
                             </h2>
 
-                            <p style="margin: 0 0 24px 0; color: #6c757d; font-size: 15px; line-height: 1.6;">
+                            <p style="margin: 0 0 24px 0; color: #2C2C2C; font-size: 15px; line-height: 1.8;">
                                 Your scheduled HIVA report is ready. This report provides comprehensive analytics
                                 and insights for the selected indicators and time periods.
                             </p>
@@ -323,25 +326,25 @@ class EmailService:
                             <table cellpadding="0" cellspacing="0" border="0" width="100%" style="margin: 24px 0;">
                                 <tr>
                                     <td width="120" style="padding: 12px 0; vertical-align: top;">
-                                        <strong style="color: #495057; font-size: 14px;">Coverage:</strong>
+                                        <strong style="color: #1A5C38; font-size: 14px;">Coverage:</strong>
                                     </td>
-                                    <td style="padding: 12px 0; color: #6c757d; font-size: 14px; line-height: 1.5;">
+                                    <td style="padding: 12px 0; color: #2C2C2C; font-size: 14px; line-height: 1.5;">
                                         {org_units}
                                     </td>
                                 </tr>
                                 <tr>
                                     <td width="120" style="padding: 12px 0; vertical-align: top;">
-                                        <strong style="color: #495057; font-size: 14px;">Period:</strong>
+                                        <strong style="color: #1A5C38; font-size: 14px;">Period:</strong>
                                     </td>
-                                    <td style="padding: 12px 0; color: #6c757d; font-size: 14px; line-height: 1.5;">
+                                    <td style="padding: 12px 0; color: #2C2C2C; font-size: 14px; line-height: 1.5;">
                                         {periods}
                                     </td>
                                 </tr>
                                 <tr>
                                     <td width="120" style="padding: 12px 0; vertical-align: top;">
-                                        <strong style="color: #495057; font-size: 14px;">Attachment:</strong>
+                                        <strong style="color: #1A5C38; font-size: 14px;">Attachment:</strong>
                                     </td>
-                                    <td style="padding: 12px 0; color: #6c757d; font-size: 14px; line-height: 1.5;">
+                                    <td style="padding: 12px 0; color: #2C2C2C; font-size: 14px; line-height: 1.5;">
                                         {filename}
                                     </td>
                                 </tr>
@@ -349,19 +352,19 @@ class EmailService:
 
                             <!-- Download button -->
                             <div style="margin: 32px 0 24px 0;">
-                                <p style="margin: 0 0 12px 0; color: #495057; font-size: 14px;">
+                                <p style="margin: 0 0 12px 0; color: #2C2C2C; font-size: 14px;">
                                     📎 The full report is attached to this email. You can open it directly
                                     from your email client or download it for offline access.
                                 </p>
                             </div>
 
                             <!-- Divider -->
-                            <div style="height: 1px; background-color: #e9ecef; margin: 32px 0;"></div>
+                            <div style="height: 1px; background-color: #D4E4DA; margin: 32px 0;"></div>
 
                             <!-- Footer info -->
-                            <p style="margin: 0; color: #adb5bd; font-size: 13px; line-height: 1.6;">
-                                This is an automated report generated by HIVA. If you have questions about
-                                the data or need assistance, please contact your system administrator.
+                            <p style="margin: 0; color: #6B6B6B; font-size: 13px; line-height: 1.6;">
+                                This is an automated report generated by HIVA. For enquiries, contact Hayok Medicare
+                                at <a href="https://hayokmedicare.ng" style="color: #1A5C38; text-decoration: none;">hayokmedicare.ng</a>
                             </p>
 
                         </td>
@@ -369,9 +372,12 @@ class EmailService:
 
                     <!-- Footer -->
                     <tr>
-                        <td style="background-color: #f8f9fa; padding: 24px; border-radius: 0 0 12px 12px; text-align: center;">
-                            <p style="margin: 0; color: #6c757d; font-size: 12px;">
-                                © 2026 HIVA • Nigeria Health Intelligence Platform
+                        <td style="background-color: #1A5C38; padding: 24px; border-radius: 0 0 12px 12px; text-align: center;">
+                            <p style="margin: 0 0 8px 0; color: #C8A46E; font-size: 13px; font-weight: bold;">
+                                HIVA — Hayok Intelligent Virtual Assistant
+                            </p>
+                            <p style="margin: 0; color: rgba(255,255,255,0.85); font-size: 12px;">
+                                Powered by Hayok Medicare | hayokmedicare.ng
                             </p>
                         </td>
                     </tr>

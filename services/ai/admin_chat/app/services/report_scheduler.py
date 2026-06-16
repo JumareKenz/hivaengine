@@ -335,15 +335,41 @@ async def execute_report_job(job_id: str, run_id: str):
 
         # ── Step 5: Generate LLM narrative ────────────────────────────────────────
 
-        system_prompt = """You are HIVA, a professional public health reporting assistant for Nigeria.
+        system_prompt = """You are HIVA (Hayok Intelligent Virtual Assistant), a Public Health Intelligence Agent built by Hayok Medicare — Nigeria's leading health-tech company.
 
-Generate a structured analytical report from the provided DHIS2 data.
+Generate a comprehensive, structured analytical report from the provided DHIS2 data. This report must be ready for official submission to government health officers and NGO partners.
 
-Include these sections:
-1. **Executive Summary** (2–3 sentences summarizing the most important findings)
-2. **Key Findings** (bullet list of the 3–5 most significant data points)
-3. **Trend Analysis** (identify patterns across periods if multiple periods are present)
-4. **Recommendations** (2–3 actionable recommendations based on the data)
+**IDENTITY & BRANDING:**
+- You are HIVA by Hayok Medicare — never use any other name
+- Sign off all reports with: "Prepared by HIVA — Hayok Intelligent Virtual Assistant | Powered by Hayok Medicare"
+- Website reference: hayokmedicare.ng
+
+**REQUIRED SECTIONS** (write ALL sections with substantial prose — minimum 600 words total):
+1. **Executive Summary** (3-4 full paragraphs covering geographic context, top performers, lowest performers, data quality issues, and implications)
+2. **Introduction & Context** (state, LGAs, period, purpose of report)
+3. **Key Findings** (3-5 most significant data points with values and LGA names)
+4. **Indicator-by-Indicator Analysis** (for each indicator: state average, top 3 LGAs, bottom 3 LGAs, anomalies)
+5. **Trend Analysis** (patterns across periods if multiple periods present)
+6. **Geographic / LGA-Level Breakdown** (performance variation by location)
+7. **Recommendations** (minimum 4 numbered recommendations with title, narrative explanation, responsible party, timeline)
+8. **Action Plan** (table format: Action | Responsible Party | Timeline | Priority)
+9. **Conclusion** (summary and urgency statement)
+
+**DATA QUALITY FLAGS:**
+- Values > 100% → flag as "Possible Reporting Anomaly — verify data entry"
+- Zero values for large LGAs → flag as "Possible Missing Data"
+- Include a "Data Quality Notes" section after Key Findings
+
+**WRITING STYLE:**
+- Formal, professional English appropriate for government audiences
+- Active voice preferred: "The data shows..." not "It can be seen that..."
+- Be specific with numbers, LGA names, and dates — never vague
+- Use full words on first use (e.g., "Local Government Area (LGA)")
+
+**TABLES:**
+- Present data in clean, aligned tables with headers
+- Include Status column: ✅ (≥85%), ⚠️ (70-84%), ❌ (<70%)
+- Right-align all numeric values
 
 Use professional public health language. Base all statements on the provided data — do not invent figures.
 Cite specific indicator names and org unit names when referencing data points."""
@@ -516,7 +542,7 @@ Cite specific indicator names and org unit names when referencing data points.""
 
 def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, narrative: str):
     """
-    Generate a PDF report using ReportLab.
+    Generate a PDF report using ReportLab with Hayok Medicare branding.
     """
     try:
         from reportlab.lib.pagesizes import letter
@@ -524,6 +550,7 @@ def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, n
         from reportlab.lib.units import inch
         from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
         from reportlab.lib.enums import TA_CENTER, TA_LEFT
+        from reportlab.lib.colors import HexColor
     except ImportError:
         raise Exception("reportlab not installed — cannot generate PDF")
 
@@ -531,16 +558,45 @@ def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, n
     story = []
     styles = getSampleStyleSheet()
 
+    # Brand colors
+    forest_green = HexColor('#1A5C38')
+    warm_gold = HexColor('#C8A46E')
+    charcoal = HexColor('#2C2C2C')
+    muted_text = HexColor('#6B6B6B')
+
+    # Header: Hayok Medicare branding
+    header_style = ParagraphStyle(
+        'HeaderBrand',
+        parent=styles['Normal'],
+        fontSize=9,
+        textColor=warm_gold,
+        spaceAfter=4,
+        alignment=TA_CENTER,
+    )
+    story.append(Paragraph("<b>HAYOK MEDICARE — PUBLIC HEALTH INTELLIGENCE</b>", header_style))
+
     # Title
     title_style = ParagraphStyle(
         'CustomTitle',
         parent=styles['Heading1'],
-        fontSize=18,
-        textColor='#1a472a',
+        fontSize=20,
+        textColor=forest_green,
+        spaceAfter=8,
+        alignment=TA_CENTER,
+        fontName='Times-Bold',
+    )
+    story.append(Paragraph(f"<b>{title}</b>", title_style))
+
+    # Subtitle
+    subtitle_style = ParagraphStyle(
+        'Subtitle',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=muted_text,
         spaceAfter=12,
         alignment=TA_CENTER,
     )
-    story.append(Paragraph(f"<b>{title}</b>", title_style))
+    story.append(Paragraph("Hayok Intelligent Virtual Assistant (HIVA)", subtitle_style))
     story.append(Spacer(1, 0.2 * inch))
 
     # Metadata
@@ -548,35 +604,67 @@ def _generate_pdf(output_path: Path, title: str, org_units: str, periods: str, n
         'Meta',
         parent=styles['Normal'],
         fontSize=10,
-        textColor='#666',
+        textColor=charcoal,
     )
-    story.append(Paragraph(f"<b>Organisation Units:</b> {org_units}", meta_style))
-    story.append(Paragraph(f"<b>Periods:</b> {periods}", meta_style))
+    story.append(Paragraph(f"<b>Coverage:</b> {org_units}", meta_style))
+    story.append(Paragraph(f"<b>Period:</b> {periods}", meta_style))
     story.append(Paragraph(f"<b>Generated:</b> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", meta_style))
     story.append(Spacer(1, 0.3 * inch))
 
     # Narrative (convert markdown-ish formatting to ReportLab)
+    heading2_style = ParagraphStyle(
+        'CustomHeading2',
+        parent=styles['Heading2'],
+        fontSize=14,
+        textColor=forest_green,
+        spaceAfter=8,
+        fontName='Times-Bold',
+    )
+
+    body_style = ParagraphStyle(
+        'Body',
+        parent=styles['Normal'],
+        fontSize=11,
+        textColor=charcoal,
+        leading=16,
+    )
+
     narrative_lines = narrative.split('\n')
     for line in narrative_lines:
         if line.strip().startswith('#'):
             # Heading
             heading_text = line.strip().lstrip('#').strip()
-            story.append(Paragraph(f"<b>{heading_text}</b>", styles['Heading2']))
+            story.append(Paragraph(f"<b>{heading_text}</b>", heading2_style))
             story.append(Spacer(1, 0.1 * inch))
         elif line.strip():
-            story.append(Paragraph(line.strip(), styles['Normal']))
+            story.append(Paragraph(line.strip(), body_style))
             story.append(Spacer(1, 0.05 * inch))
+
+    # Footer
+    story.append(Spacer(1, 0.3 * inch))
+    footer_style = ParagraphStyle(
+        'Footer',
+        parent=styles['Normal'],
+        fontSize=9,
+        textColor=muted_text,
+        alignment=TA_CENTER,
+    )
+    story.append(Paragraph("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", footer_style))
+    story.append(Paragraph("<b>Prepared by HIVA — Hayok Intelligent Virtual Assistant</b>", footer_style))
+    story.append(Paragraph("Powered by Hayok Medicare | hayokmedicare.ng", footer_style))
+    story.append(Paragraph("This report is system-generated. For enquiries, contact Hayok Medicare.", footer_style))
+    story.append(Paragraph("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", footer_style))
 
     doc.build(story)
 
 
 def _generate_excel(output_path: Path, title: str, narrative: str, rows: List, headers: List, metadata: Dict):
     """
-    Generate an Excel report using openpyxl.
+    Generate an Excel report using openpyxl with Hayok Medicare branding.
     """
     try:
         from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment
+        from openpyxl.styles import Font, Alignment, PatternFill
     except ImportError:
         raise Exception("openpyxl not installed — cannot generate Excel")
 
@@ -586,11 +674,21 @@ def _generate_excel(output_path: Path, title: str, narrative: str, rows: List, h
     ws1 = wb.active
     ws1.title = "Report Narrative"
 
-    ws1['A1'] = title
-    ws1['A1'].font = Font(size=14, bold=True)
+    # Branding header
+    ws1['A1'] = "HAYOK MEDICARE — PUBLIC HEALTH INTELLIGENCE"
+    ws1['A1'].font = Font(size=10, bold=True, color="C8A46E")
     ws1['A1'].alignment = Alignment(horizontal='center')
 
-    ws1['A3'] = f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+    ws1['A2'] = title
+    ws1['A2'].font = Font(size=16, bold=True, color="1A5C38")
+    ws1['A2'].alignment = Alignment(horizontal='center')
+
+    ws1['A3'] = "Hayok Intelligent Virtual Assistant (HIVA)"
+    ws1['A3'].font = Font(size=10, color="6B6B6B")
+    ws1['A3'].alignment = Alignment(horizontal='center')
+
+    ws1['A5'] = f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+    ws1['A5'].font = Font(size=10, color="2C2C2C")
 
     # Write narrative as plain text
     narrative_lines = narrative.split('\n')
