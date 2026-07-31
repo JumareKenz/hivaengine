@@ -21,6 +21,7 @@ from shared.fabric.contracts import (
     CapabilityDescriptor,
     CapabilityNotFound,
     CapabilityVersionNotFound,
+    InvalidCapabilityGraph,
     Stability,
 )
 
@@ -139,6 +140,90 @@ class CapabilityRegistry:
         if not include_deprecated:
             found = [d for d in found if d.stability is not Stability.DEPRECATED]
         return sorted(found, key=lambda d: (d.name, d.sort_key))
+
+    def _dependency_graph(self) -> dict[str, set[str]]:
+        """One entry per registered *name* (not per version): a dependency is declared on a name,
+        unversioned, so the graph is name-level even though the registry itself is keyed on
+        (name, version). A name with several versions contributes the union of every version's
+        declared dependencies — validating the strictest case rather than picking one version
+        arbitrarily."""
+        graph: dict[str, set[str]] = {name: set() for name in self.names()}
+        for (name, _), capability in self._by_key.items():
+            graph[name] |= set(capability.descriptor.dependencies)
+        return graph
+
+    def validate_dependencies(self) -> None:
+        """Checks the *complete* registered graph for two failure modes a capability author could
+        introduce: a dependency naming something that was never registered, and a cycle.
+
+        Run once, explicitly, after all registration — explicit `register()` calls and
+        entry-point `discover_capabilities()` — has finished. Registration order is not
+        guaranteed (a plugin's dependency might register after the plugin itself), so validating
+        per-`register()` call would be order-dependent and unreliable; validating the finished
+        graph is not.
+
+        Raises `InvalidCapabilityGraph` naming the exact missing dependency or the exact cycle —
+        a host is meant to call this at startup and let it fail loudly, per the same "fail here,
+        not at 3am on first use" principle `register()`'s structural check already follows.
+        """
+        graph = self._dependency_graph()
+
+        for name, deps in graph.items():
+            missing = deps - graph.keys()
+            if missing:
+                raise InvalidCapabilityGraph(
+                    f"Capability {name!r} declares a dependency on "
+                    f"{sorted(missing)!r}, which is not registered.",
+                    capability=name,
+                    missing_dependencies=sorted(missing),
+                )
+
+        # Standard white/grey/black DFS cycle detection, reporting the actual cycle path rather
+        # than just "a cycle exists" — the path is what an author needs to fix it.
+        state: dict[str, str] = {}  # name -> "visiting" | "done"
+        path: list[str] = []
+
+        def visit(name: str) -> None:
+            if state.get(name) == "done":
+                return
+            if state.get(name) == "visiting":
+                cycle = path[path.index(name):] + [name]
+                raise InvalidCapabilityGraph(
+                    f"Dependency cycle detected: {' -> '.join(cycle)}.", cycle=cycle
+                )
+            state[name] = "visiting"
+            path.append(name)
+            for dependency in graph[name]:
+                visit(dependency)
+            path.pop()
+            state[name] = "done"
+
+        for name in graph:
+            visit(name)
+
+    def resolution_order(self) -> list[str]:
+        """Capability names in dependency order — every name appears after everything it depends
+        on. For future diagnostics/UI use (e.g. checking a dependency's health before the
+        capability that relies on it, or rendering a dependency graph); nothing in this codebase
+        consumes it yet. Assumes `validate_dependencies()` has already been called — a cyclic or
+        incomplete graph makes topological order undefined, and this method does not re-detect
+        what validation already covers.
+        """
+        graph = self._dependency_graph()
+        order: list[str] = []
+        seen: set[str] = set()
+
+        def visit(name: str) -> None:
+            if name in seen:
+                return
+            seen.add(name)
+            for dependency in graph.get(name, ()):
+                visit(dependency)
+            order.append(name)
+
+        for name in sorted(graph):
+            visit(name)
+        return order
 
     def __len__(self) -> int:
         return len(self._by_key)

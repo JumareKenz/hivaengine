@@ -76,6 +76,29 @@ class CapabilityPermissions(BaseModel):
     scopes: list[str] = Field(default_factory=list)
     """Optional fine-grained scopes for OAuth2/OIDC-issued tokens, checked in addition to roles."""
 
+    timeout_seconds: float | None = None
+    """Enforced, not documentation: the host wraps `execute()` in `asyncio.wait_for` when set
+    (see `CapabilityHost.invoke`) and raises a typed `CapabilityTimeout` on expiry. `None` means
+    no ceiling — safe as a default only because most capabilities today are short, interactive
+    query/action calls; a long-running one should set this explicitly rather than rely on the
+    absence of a limit."""
+
+    requires_phi_access: bool = False
+    """Declares that this capability touches PHI. Descriptive only in this version — there is no
+    PHI-clearance role anywhere in shared.auth to enforce against yet, and inventing one as a side
+    effect of this field would be exactly the kind of unreviewed authorization decision this
+    platform's ADRs exist to avoid making implicitly. See docs/platform/adr/ADR-006."""
+
+    long_running: bool = False
+    """A scheduling/UI hint (e.g. "don't show a spinner expecting sub-second completion"), not an
+    exemption from `timeout_seconds` — the two are independent. A capability that is genuinely
+    long-running should still set an explicit, generous `timeout_seconds` rather than rely on the
+    default of no limit."""
+
+    requires_gpu: bool = False
+    """Declarative only — there is no GPU scheduler anywhere in this platform. Exists so a future
+    scheduler (or today's human operator reading the catalogue) has something to key off of."""
+
 
 class CapabilityDescriptor(BaseModel):
     """Everything knowable about a capability without executing it: metadata, version, permissions,
@@ -103,6 +126,34 @@ class CapabilityDescriptor(BaseModel):
 
     deprecated_since: str | None = Field(default=None, pattern=SEMVER_PATTERN)
     replaced_by: str | None = None  # capability name to migrate to
+
+    dependencies: list[str] = Field(default_factory=list)
+    """Other capability *names* this one calls internally (unversioned — a dependency resolves
+    through the same "highest stable" policy any unversioned caller gets). Validated for
+    existence and cycles across the whole registered graph by
+    `CapabilityRegistry.validate_dependencies()`, run once after registration completes.
+
+    Deliberately NOT auto-injected into `execute()`: no capability declares one yet, so guessing
+    a calling convention now would be speculative. A capability that wants to call a declared
+    dependency does so through the same `CapabilityHost.invoke()` a top-level caller would use —
+    it gets the same authorization/audit/event guarantees, not a bypass. See ADR-006.
+    """
+
+    supported_connector_types: list[str] = Field(default_factory=list)
+    """Which `Connector.connector_type`s this capability can act against. Auto-populated for
+    connector-backed capabilities (`ConnectorCapability.__init__`) from the wrapped connector's
+    own type. Empty means "not connector-scoped" (e.g. Claimify has no `connection_id` concept at
+    all) — never interpreted as "supports nothing." Enforced in
+    `ConnectorCapability._connector_context()` against the caller's actual `connection_id`, not
+    here: the descriptor only declares the constraint, matching every other permission field."""
+
+    cost_estimate_usd: float | None = None
+    """Approximate cost per invocation. Descriptive only — no billing integration reads this yet."""
+
+    estimated_latency_ms: int | None = None
+    """A typical-case baseline for catalogue/UI display. Descriptive only — not compared against
+    real `execution_ms` today, though `CapabilityResult.execution_ms` is what a future comparison
+    would use."""
 
     input_model: type[BaseModel] = Field(exclude=True)
     output_model: type[BaseModel] = Field(exclude=True)

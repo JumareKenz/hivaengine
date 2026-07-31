@@ -92,6 +92,36 @@ class CapabilityUnavailable(CapabilityError):
     status_code = 503
 
 
+class CapabilityTimeout(CapabilityError):
+    """Raised by the host, never by a capability itself, when `execute()` outruns its declared
+    `CapabilityPermissions.timeout_seconds`. 504, not 503: the difference matters to a caller —
+    unavailable invites an immediate retry, a timeout on a (possibly non-idempotent) mutating
+    capability does not."""
+
+    code = "capability_timeout"
+    status_code = 504
+
+
+class CapabilityDisabled(CapabilityError):
+    """Raised by the host when an authorized, otherwise-valid invocation targets a capability an
+    operator has administratively disabled (`shared.fabric.ports.LifecycleStore`). Distinct from
+    `CapabilityNotFound`/`CapabilityUnavailable`: this is neither "does not exist" nor "a
+    transient upstream problem" — it is a deliberate operator decision, and the message says so."""
+
+    code = "capability_disabled"
+    status_code = 423  # Locked — a deliberate, addressable operator state, not a transient fault
+
+
 class CapabilityExecutionFailed(CapabilityError):
     code = "execution_failed"
+    status_code = 500
+
+
+class InvalidCapabilityGraph(CapabilityError):
+    """Raised by `CapabilityRegistry.validate_dependencies()` — a missing dependency or a cycle in
+    the declared `dependencies` graph. Deliberately not tied to one HTTP request (there's no
+    caller to answer): this is a startup-time configuration error, meant to fail a host's boot
+    loudly rather than let a broken graph serve traffic and fail confusingly on first use."""
+
+    code = "invalid_capability_graph"
     status_code = 500

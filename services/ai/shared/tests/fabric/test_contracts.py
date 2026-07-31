@@ -12,11 +12,14 @@ from pydantic import BaseModel, ValidationError
 from shared.fabric.contracts import (
     Capability,
     CapabilityContext,
+    CapabilityDisabled,
     CapabilityError,
     CapabilityHealth,
     CapabilityRequest,
     CapabilityResult,
+    CapabilityTimeout,
     HealthStatus,
+    InvalidCapabilityGraph,
     InvalidCapabilityInput,
     PermissionDenied,
     Stability,
@@ -88,6 +91,41 @@ class TestDescriptor:
         assert descriptor.permissions.requires_approval is False
         assert descriptor.permissions.required_roles == []
 
+    def test_new_permission_and_metadata_fields_default_to_unset(self):
+        """Phase 1.5 additions must be additive — every field defaults to "not declared," so a
+        capability written before these fields existed behaves identically today."""
+        descriptor = make_descriptor()
+
+        assert descriptor.permissions.timeout_seconds is None
+        assert descriptor.permissions.requires_phi_access is False
+        assert descriptor.permissions.long_running is False
+        assert descriptor.permissions.requires_gpu is False
+        assert descriptor.dependencies == []
+        assert descriptor.supported_connector_types == []
+        assert descriptor.cost_estimate_usd is None
+        assert descriptor.estimated_latency_ms is None
+
+    def test_new_fields_round_trip_through_serialization(self):
+        """These are exactly the fields a catalogue/SDK consumer reads — confirm they actually
+        reach `model_dump()`, not just the Python object."""
+        descriptor = make_descriptor(
+            dependencies=["research.query"],
+            supported_connector_types=["universal_sql"],
+            cost_estimate_usd=0.02,
+            estimated_latency_ms=450,
+            permissions={"timeout_seconds": 30.0, "requires_phi_access": True, "long_running": True, "requires_gpu": True},
+        )
+        dumped = descriptor.model_dump()
+
+        assert dumped["dependencies"] == ["research.query"]
+        assert dumped["supported_connector_types"] == ["universal_sql"]
+        assert dumped["cost_estimate_usd"] == 0.02
+        assert dumped["estimated_latency_ms"] == 450
+        assert dumped["permissions"]["timeout_seconds"] == 30.0
+        assert dumped["permissions"]["requires_phi_access"] is True
+        assert dumped["permissions"]["long_running"] is True
+        assert dumped["permissions"]["requires_gpu"] is True
+
 
 class TestCapabilityProtocol:
     def test_conforming_class_satisfies_protocol_without_inheriting(self, echo_capability):
@@ -155,6 +193,9 @@ class TestErrors:
         [
             (PermissionDenied, "permission_denied", 403),
             (InvalidCapabilityInput, "invalid_input", 422),
+            (CapabilityTimeout, "capability_timeout", 504),
+            (CapabilityDisabled, "capability_disabled", 423),
+            (InvalidCapabilityGraph, "invalid_capability_graph", 500),
         ],
     )
     def test_codes_and_statuses_are_part_of_the_contract(self, error_cls, code, status):
