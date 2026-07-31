@@ -18,6 +18,16 @@ from app.fabric.registry import get_capability_registry
 from app.graph.build import _msgpack_allowlist_for, build_graph, set_orchestrator_graph
 from shared.fabric.adapters import JetStreamEventPublisher
 from shared.fabric.context import CorrelationIdMiddleware
+from shared.fabric.observability import configure_logging, configure_tracing, instrument_fastapi
+
+# Configured at import time, before anything logs. Every line then carries correlation_id/tenant_id/
+# trace_id without the call site passing them (shared/fabric/observability/logging.py).
+configure_logging(level="DEBUG" if settings.DEBUG else "INFO", json_output=settings.LOG_JSON)
+configure_tracing(
+    "hiva-orchestrator",
+    endpoint=settings.OTEL_EXPORTER_OTLP_ENDPOINT,
+    environment=settings.ENVIRONMENT,
+)
 
 
 @asynccontextmanager
@@ -84,6 +94,10 @@ app.include_router(connections_router)
 app.include_router(capabilities_router)
 
 Instrumentator().instrument(app).expose(app)
+
+# Automatic request spans. Health and metrics paths are excluded — Kubernetes and Prometheus poll
+# them continuously, and tracing that would swamp the backend with spans nobody will read.
+instrument_fastapi(app)
 
 
 @app.get("/health")

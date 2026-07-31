@@ -1,0 +1,16 @@
+# Dashboard provisioning: loads every JSON dashboard in this directory on startup, so dashboards are
+# version-controlled rather than hand-built in the UI and lost on a volume reset.
+
+apiVersion: 1
+
+providers:
+  - name: hiva
+    orgId: 1
+    folder: HIVA
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: false

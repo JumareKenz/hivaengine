@@ -85,7 +85,14 @@ async def jetstream(request):
     """
     publisher = JetStreamEventPublisher(NATS_URL, stream_name=TEST_STREAM, connect_timeout=1.0)
     if not await publisher.connect():
-        pytest.skip(f"No NATS server reachable at {NATS_URL}")
+        # Two distinct causes look identical from here, so name both: no broker running, or another
+        # stream on this broker already claims `hiva.events.>` (NATS refuses overlapping subjects,
+        # and connect() creates the stream). The second happens after an ad hoc run that left a
+        # differently-named stream behind — `nats stream ls` / delete it, or use a clean broker.
+        pytest.skip(
+            f"No usable NATS at {NATS_URL}: either nothing is listening, or an existing stream "
+            f"already claims hiva.events.> and blocks creating {TEST_STREAM}."
+        )
 
     # Purge rather than create-a-unique-stream-per-test: NATS refuses two streams whose subjects
     # overlap, and every event's subject is derived from its type and tenant (`hiva.events.>`), so

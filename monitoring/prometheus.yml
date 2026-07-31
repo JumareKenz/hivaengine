@@ -1,0 +1,44 @@
+# Prometheus scrape configuration for the HIVA platform.
+#
+# This file did not exist before Phase 1: the prometheus container in docker-compose.yml was running
+# with no scrape config at all, so it collected nothing but its own metrics. Services were exposing
+# /metrics that nothing ever read.
+#
+# Targets use compose service names, which resolve on the hiva_network bridge.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    platform: hiva
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Both of these genuinely expose /metrics today via prometheus-fastapi-instrumentator
+  # (chatbot_platform/main.py and orchestrator/app/main.py). Verified by request, not assumed.
+  - job_name: chatbot_platform
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["chatbot_platform:8400"]
+        labels:
+          service: chatbot_platform
+
+  - job_name: orchestrator
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["orchestrator:8700"]
+        labels:
+          service: orchestrator
+
+  # NATS exposes Prometheus-format metrics on its monitoring port only via the separate
+  # prometheus-nats-exporter; the /varz, /connz and /healthz endpoints below are JSON, not
+  # Prometheus text. Scraping them directly would produce parse errors on every interval, so NATS is
+  # deliberately NOT listed as a scrape target here. Add the exporter as its own container when NATS
+  # metrics are actually wanted.
+  #
+  # admin_chat and super_admin are likewise absent because neither exposes /metrics today — see
+  # their main.py, which defines only a bespoke /health. Listing them would produce permanently
+  # failing targets that make the dashboard look broken rather than reflecting reality.

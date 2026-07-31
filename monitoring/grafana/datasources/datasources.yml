@@ -1,0 +1,31 @@
+# Grafana datasource provisioning.
+#
+# This directory was mounted by the grafana container but was empty, so every dashboard had to be
+# wired up by hand after each restart and nothing survived a volume reset.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+
+  - name: Loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: false
+    jsonData:
+      # Turns the correlation/trace ids that shared/fabric/observability/logging.py puts on every
+      # line into clickable links, which is the entire payoff of structured correlated logging:
+      # one id from a user's response header pivots to that request's logs.
+      derivedFields:
+        - name: correlation_id
+          matcherRegex: '"correlation_id":"([^"]+)"'
+          url: '/explore?left={"queries":[{"expr":"{platform=\"hiva\"} |= \"$${__value.raw}\""}]}'
+        - name: trace_id
+          matcherRegex: '"trace_id":"([^"]+)"'
+          url: '$${__value.raw}'

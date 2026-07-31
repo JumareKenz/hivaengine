@@ -33,6 +33,11 @@ class OrchestratorSettings(BaseSettings):
     NATS_URL: str | None = None
     NATS_STREAM_NAME: str = "HIVA_EVENTS"
 
+    # Observability (shared/fabric/observability). Tracing degrades to a no-op with no endpoint
+    # configured, so spans are created but not exported and adding a collector later is config-only.
+    OTEL_EXPORTER_OTLP_ENDPOINT: str | None = None
+    LOG_JSON: bool = True
+
     ALLOWED_ORIGINS: list[str] = ["http://localhost:3000"]
 
     HTTP_TIMEOUT_SECONDS: float = 30.0
