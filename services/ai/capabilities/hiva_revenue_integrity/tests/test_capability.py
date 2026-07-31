@@ -16,6 +16,7 @@ from shared.fabric.registry import CapabilityRegistry
 from hiva_revenue_integrity import build_capabilities
 from hiva_revenue_integrity.capabilities import (
     DOMAIN_CAPABILITIES,
+    PortfolioReportCapability,
     RevenueIntegrityAssessCapability,
 )
 
@@ -117,3 +118,165 @@ def test_dependency_validation_fails_without_the_claims_family():
         registry.register(capability)
     with pytest.raises(Exception, match="claims\\."):
         registry.validate_dependencies()
+
+
+def test_build_capabilities_returns_both_composites():
+    caps = build_capabilities(FakeInvoker())
+    names = {c.descriptor.name for c in caps}
+    assert names == {"revenue_integrity.assess_claim", "revenue_integrity.portfolio_report"}
+
+
+# ── revenue_integrity.portfolio_report ─────────────────────────────────────────
+
+
+def assess_output(
+    claim_id: str, action: str = "APPROVE", overbilled: float = 0.0, prior_auth: bool = False
+) -> dict:
+    return {
+        "claim_id": claim_id,
+        "assessment": {"action": action, "degraded": False, "rationale": []},
+        "domains": {
+            "financial_impact": {
+                "capability": "claims.financial_impact",
+                "ok": True,
+                "output": {
+                    "impact": {
+                        "overbilled_exposure": overbilled,
+                        "underbilled_exposure": 0.0,
+                        "unvalidatable_amount": 0.0,
+                    }
+                },
+            },
+            "quality_score": {
+                "capability": "claims.quality_score",
+                "ok": True,
+                "output": {"quality": {"score": 90.0}},
+            },
+            "drug_safety": {
+                "capability": "claims.drug_safety",
+                "ok": True,
+                "output": {"restriction_flags": ["REQUIRES_PRIOR_AUTH"] if prior_auth else []},
+            },
+        },
+    }
+
+
+class PortfolioFakeInvoker:
+    """Handles both names PortfolioReportCapability calls: revenue_integrity.assess_claim (per
+    claim_id, from a caller-supplied map) and reporting.render (a fixed canned response)."""
+
+    def __init__(
+        self,
+        assess_by_claim: dict[str, dict] | None = None,
+        fail_claims: set[str] | None = None,
+        render_fail: Exception | None = None,
+    ) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self._assess_by_claim = assess_by_claim or {}
+        self._fail_claims = fail_claims or set()
+        self._render_fail = render_fail
+
+    async def invoke(self, name, request, ctx, *, version=None):
+        self.calls.append((name, request.payload))
+        if name == "revenue_integrity.assess_claim":
+            claim_id = request.payload["claim_id"]
+            if claim_id in self._fail_claims:
+                raise CapabilityUnavailable("assessment down", upstream="x")
+            output = self._assess_by_claim.get(claim_id, assess_output(claim_id))
+            return CapabilityResult(success=True, capability=name, version="0.1.0", output=output)
+        if name == "reporting.render":
+            if self._render_fail:
+                raise self._render_fail
+            return CapabilityResult(
+                success=True,
+                capability=name,
+                version="0.1.0",
+                output={
+                    "format": request.payload["format"],
+                    "content_type": "text/csv",
+                    "filename": "report.csv",
+                    "size_bytes": 123,
+                    "content_base64": "abc",
+                },
+            )
+        raise AssertionError(f"unexpected invoke: {name}")
+
+
+async def test_portfolio_report_aggregates_and_renders():
+    invoker = PortfolioFakeInvoker(
+        assess_by_claim={
+            "CLM-1": assess_output("CLM-1", action="APPROVE"),
+            "CLM-2": assess_output("CLM-2", action="RECOVER_OVERBILLING", overbilled=100.0, prior_auth=True),
+        }
+    )
+    cap = PortfolioReportCapability(invoker)
+    result = await cap.execute(
+        CapabilityRequest(payload={"claim_ids": ["CLM-1", "CLM-2"], "format": "csv"}), CTX
+    )
+    assert result.success
+    out = result.output
+    assert out["claims_evaluated"] == 2
+    assert out["claims_failed"] == 0
+    assert out["totals"]["overbilled_amount"] == 100.0
+    assert out["totals"]["action_counts"] == {"APPROVE": 1, "RECOVER_OVERBILLING": 1}
+    assert out["totals"]["prior_auth_flagged_claims"] == 1
+    assert out["report"]["format"] == "csv"
+
+    render_calls = [payload for name, payload in invoker.calls if name == "reporting.render"]
+    assert len(render_calls) == 1
+    assert render_calls[0]["columns"] == list(render_calls[0]["columns"])  # present, list-shaped
+    assert len(render_calls[0]["data"]) == 2
+
+
+async def test_portfolio_report_survives_a_partial_claim_failure():
+    invoker = PortfolioFakeInvoker(fail_claims={"CLM-2"})
+    cap = PortfolioReportCapability(invoker)
+    result = await cap.execute(
+        CapabilityRequest(payload={"claim_ids": ["CLM-1", "CLM-2"]}), CTX
+    )
+    assert result.success  # one bad claim never fails the whole report
+    assert result.output["claims_evaluated"] == 2
+    assert result.output["claims_failed"] == 1
+    render_calls = [payload for name, payload in invoker.calls if name == "reporting.render"]
+    assert len(render_calls) == 1  # still rendered, with the failed row included
+
+
+async def test_portfolio_report_propagates_render_failure():
+    invoker = PortfolioFakeInvoker(render_fail=CapabilityUnavailable("render down", upstream="x"))
+    cap = PortfolioReportCapability(invoker)
+    with pytest.raises(CapabilityUnavailable):
+        await cap.execute(CapabilityRequest(payload={"claim_ids": ["CLM-1"]}), CTX)
+
+
+async def test_portfolio_report_bounds_concurrent_claim_assessments():
+    import asyncio
+
+    from hiva_revenue_integrity.capabilities import MAX_CONCURRENT_CLAIM_ASSESSMENTS
+
+    in_flight = 0
+    max_in_flight = 0
+
+    class TrackingInvoker(PortfolioFakeInvoker):
+        async def invoke(self, name, request, ctx, *, version=None):
+            nonlocal in_flight, max_in_flight
+            if name == "revenue_integrity.assess_claim":
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                await asyncio.sleep(0)
+                in_flight -= 1
+            return await super().invoke(name, request, ctx, version=version)
+
+    claim_ids = [f"CLM-{i}" for i in range(MAX_CONCURRENT_CLAIM_ASSESSMENTS * 3)]
+    cap = PortfolioReportCapability(TrackingInvoker())
+    result = await cap.execute(CapabilityRequest(payload={"claim_ids": claim_ids}), CTX)
+    assert result.output["claims_evaluated"] == len(claim_ids)
+    assert max_in_flight <= MAX_CONCURRENT_CLAIM_ASSESSMENTS
+
+
+def test_portfolio_report_contract():
+    d = PortfolioReportCapability.descriptor
+    assert d.name == "revenue_integrity.portfolio_report"
+    assert d.permissions.mutating is False
+    assert d.permissions.requires_phi_access is True
+    assert d.dependencies == sorted(["reporting.render", "revenue_integrity.assess_claim"])
+    assert isinstance(d.input_model(claim_ids=["CLM-1"]).claim_ids, list)

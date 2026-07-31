@@ -74,6 +74,10 @@ RESTRICTION_FLAG_CODES = frozenset(
         "DUPLICATE_DRUG_CLASS",
     }
 )
+PRIOR_AUTH_CODES = frozenset({"REQUIRES_PRIOR_AUTH"})
+"""Phase 3 (docs/platform/PHASE3-REVENUE-INTELLIGENCE.md): the one RESTRICTION_FLAG_CODES member
+specific to prior authorization, split out for claims.prior_authorization_flag — a narrower lens
+than claims.drug_safety, which already reports the full restriction set."""
 
 
 class FindingStatus(str, Enum):

@@ -333,8 +333,10 @@ class TestOrchestratorCatalogue:
 
         # Exact pin on purpose: additions must be deliberate (Phase 2A added the claims.*
         # family; Phase 2 added the revenue_integrity.* composite, the knowledge.* family, the
-        # reporting.* family, and the data.schema*/research.schema family), and a capability
-        # silently vanishing from the catalogue is a bug.
+        # reporting.* family, and the data.schema*/research.schema family; Phase 3 added
+        # claims.prior_authorization_flag and revenue_integrity.portfolio_report — see
+        # docs/platform/PHASE3-REVENUE-INTELLIGENCE.md), and a capability silently vanishing from
+        # the catalogue is a bug.
         assert registry.names() == [
             "claimify.vet_claim",
             "claims.anomaly",
@@ -342,6 +344,7 @@ class TestOrchestratorCatalogue:
             "claims.eligibility",
             "claims.financial_impact",
             "claims.price_integrity",
+            "claims.prior_authorization_flag",
             "claims.quality_score",
             "claims.validate",
             "data.query",
@@ -355,6 +358,7 @@ class TestOrchestratorCatalogue:
             "research.query",
             "research.schema",
             "revenue_integrity.assess_claim",
+            "revenue_integrity.portfolio_report",
         ]
         assert registry.resolve("data.query").connector_type == "universal_sql"
         assert registry.resolve("research.query").connector_type == "documents"

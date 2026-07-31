@@ -448,3 +448,17 @@ written up as a proposal, not started, in
 accounting of which entities have real, stable identifiers in this codebase today (provider,
 barely) versus which don't yet (patient, facility-across-sources, all terminology) and why that
 gap — not an implementation gap — is what has to close before any of it can be built honestly.
+
+---
+
+## 13. Phase 3: Revenue Intelligence prioritized ahead of Data Fabric
+
+2026-07-31, same day as §11/§12 above: the user explicitly redirected the roadmap away from Data
+Fabric (§12) toward operational Revenue Intelligence workflows — real integrations generating the
+structured data a Knowledge Graph would eventually need, rather than building that foundation
+speculatively first. §12's Data Fabric proposal remains valid, just deprioritized, not withdrawn.
+
+Full writeup, evidence-based disposition of all 14 requested example workflows, and the two new
+capabilities shipped (`claims.prior_authorization_flag`,
+`revenue_integrity.portfolio_report`) are in
+[`docs/platform/PHASE3-REVENUE-INTELLIGENCE.md`](PHASE3-REVENUE-INTELLIGENCE.md).

@@ -44,6 +44,7 @@ from hiva_claims_intelligence.findings import (
     Finding,
     FindingStatus,
     OVERBILLING_CODES,
+    PRIOR_AUTH_CODES,
     RESTRICTION_FLAG_CODES,
     UNDERBILLING_CODES,
     line_delta,
@@ -65,6 +66,22 @@ FAMILY_VERSION = "0.1.0"
 DOMAIN = CapabilityDomain.REVENUE_INTELLIGENCE
 DOCUMENTATION = "docs/platform/PHASE2.md §4 (Phase 2A — Claims Intelligence)"
 HEALTHCARE_DOMAINS = ["revenue_cycle_management", "payer_claims_review"]
+
+REVENUE_INTELLIGENCE_WORKFLOW_TAGS = [
+    "underpayment_detection",
+    "contract_compliance",
+    "revenue_leakage_detection",
+    "payment_variance_analysis",
+]
+"""Phase 3 (docs/platform/PHASE3-REVENUE-INTELLIGENCE.md): these are the enterprise workflow
+names for money already computed by claims.price_integrity (underbilled_lines/_amount, the
+tariff comparison that IS this data's only real payer-contract-rate proxy) and
+claims.financial_impact (underbilled_exposure, total_adjustment, per-line deltas) — real, already
+shipped, just not previously labeled with these marketplace-facing tags."""
+REVENUE_INTELLIGENCE_DOCUMENTATION = (
+    "docs/platform/PHASE2.md §4 (Phase 2A — Claims Intelligence); revenue-intelligence workflow "
+    "mapping: docs/platform/PHASE3-REVENUE-INTELLIGENCE.md"
+)
 
 
 def _permissions(timeout_seconds: float) -> CapabilityPermissions:
@@ -213,8 +230,9 @@ class PriceIntegrityCapability(ClaimsCapabilityBase):
         tags=["claims", "overbilling", "underbilling", "payment-integrity"],
         owner=OWNER,
         domain=DOMAIN,
-        supported_healthcare_domains=HEALTHCARE_DOMAINS,
-        documentation=DOCUMENTATION,
+        supported_healthcare_domains=HEALTHCARE_DOMAINS
+        + REVENUE_INTELLIGENCE_WORKFLOW_TAGS,
+        documentation=REVENUE_INTELLIGENCE_DOCUMENTATION,
         input_model=ClaimRef,
         output_model=PriceIntegrityOutput,
     )
@@ -393,6 +411,73 @@ class DrugSafetyCapability(ClaimsCapabilityBase):
         return self._result(output.model_dump(), ctx, started)
 
 
+# ── claims.prior_authorization_flag ────────────────────────────────────────────
+
+
+class PriorAuthorizationFlagOutput(TriState):
+    claim_id: str
+    findings: list[Finding] = Field(default_factory=list)
+    lines_requiring_prior_auth: int = 0
+
+
+class PriorAuthorizationFlagCapability(ClaimsCapabilityBase):
+    """Phase 3 (docs/platform/PHASE3-REVENUE-INTELLIGENCE.md): a narrow lens onto the same
+    drug_flags data claims.drug_safety already reports, isolating just the REQUIRES_PRIOR_AUTH
+    remark code — the only real prior-authorization data anywhere in this codebase. This is a
+    flag detector, NOT a prior-authorization request/response tracking workflow: there is no PA
+    submission, approval, or status data upstream to track."""
+
+    descriptor: ClassVar[CapabilityDescriptor] = CapabilityDescriptor(
+        name="claims.prior_authorization_flag",
+        version=FAMILY_VERSION,
+        title="Flag claim lines that require prior authorization",
+        description=(
+            "Run the drug restriction check and report which lines, if any, are flagged "
+            "REQUIRES_PRIOR_AUTH by the tenant's drug catalog. Verdict: true = no lines require "
+            "prior authorization (safe to straight-through process), false = at least one line "
+            "does, null = undetermined (data gap on the drug-flag check). Narrower than "
+            "claims.drug_safety, which reports the full restriction-flag set (controlled "
+            "substances, biologics, generics, duplicate classes) — use that capability if you "
+            "need those too."
+        ),
+        category="claims",
+        stability=Stability.EXPERIMENTAL,
+        permissions=_permissions(timeout_seconds=60.0),
+        tags=["claims", "prior-authorization", "payer-claims-review"],
+        owner=OWNER,
+        domain=DOMAIN,
+        supported_healthcare_domains=HEALTHCARE_DOMAINS + ["prior_authorization"],
+        documentation="docs/platform/PHASE3-REVENUE-INTELLIGENCE.md (Prior Authorization)",
+        input_model=ClaimRef,
+        output_model=PriorAuthorizationFlagOutput,
+    )
+
+    async def execute(self, request: CapabilityRequest, ctx: CapabilityContext) -> CapabilityResult:
+        parsed = ClaimRef.model_validate(request.payload)
+        started = time.monotonic()
+        response = await self._vet(
+            ctx, claim_id=parsed.claim_id, connection_id=parsed.connection_id, checks=["drug_flags"]
+        )
+        findings = parse_findings(response.get("checks") or [])
+        flagged = [f for f in findings if f.remark_code in PRIOR_AUTH_CODES]
+
+        if flagged:
+            verdict: bool | None = False
+        elif any(f.is_data_gap for f in findings):
+            verdict = None
+        else:
+            verdict = True
+
+        output = PriorAuthorizationFlagOutput(
+            claim_id=response.get("claim_id", parsed.claim_id),
+            verdict=verdict,
+            status=response.get("vetting_status", "UNKNOWN"),
+            findings=findings,
+            lines_requiring_prior_auth=len(flagged),
+        )
+        return self._result(output.model_dump(), ctx, started)
+
+
 # ── claims.anomaly ─────────────────────────────────────────────────────────────
 
 
@@ -525,8 +610,9 @@ class FinancialImpactCapability(ClaimsCapabilityBase):
         tags=["claims", "financial-impact", "payment-integrity"],
         owner=OWNER,
         domain=DOMAIN,
-        supported_healthcare_domains=HEALTHCARE_DOMAINS,
-        documentation=DOCUMENTATION,
+        supported_healthcare_domains=HEALTHCARE_DOMAINS
+        + REVENUE_INTELLIGENCE_WORKFLOW_TAGS,
+        documentation=REVENUE_INTELLIGENCE_DOCUMENTATION,
         input_model=ClaimRef,
         output_model=FinancialImpactOutput,
     )
@@ -553,6 +639,7 @@ ALL_CAPABILITY_CLASSES: list[type[ClaimsCapabilityBase]] = [
     PriceIntegrityCapability,
     EligibilityCapability,
     DrugSafetyCapability,
+    PriorAuthorizationFlagCapability,
     AnomalyCapability,
     QualityScoreCapability,
     FinancialImpactCapability,

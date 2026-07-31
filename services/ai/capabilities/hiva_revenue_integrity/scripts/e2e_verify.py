@@ -108,6 +108,120 @@ async def verify(base_url: str, token: str, claim_id: str) -> tuple[int, str | N
     return _report(failures), composite_correlation_id
 
 
+async def verify_prior_auth_flag(base_url: str, token: str, claim_id: str) -> list[str]:
+    """Phase 3: claims.prior_authorization_flag cross-checked against claims.drug_safety's
+    restriction_flags on the same real claim — proof the narrower lens agrees with the broader
+    one it's derived from, against real upstream data, not a mock."""
+    failures: list[str] = []
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(base_url=base_url, timeout=120.0, headers=headers) as client:
+        pa = await client.post(
+            "/api/v2/capabilities/claims.prior_authorization_flag/invoke",
+            json={"payload": {"claim_id": claim_id}},
+        )
+        drug = await client.post(
+            "/api/v2/capabilities/claims.drug_safety/invoke",
+            json={"payload": {"claim_id": claim_id}},
+        )
+    pa_body, drug_body = pa.json(), drug.json()
+    print(f"[prior_auth_flag] HTTP {pa.status_code}, success={pa_body.get('success')}")
+    print(f"[drug_safety] HTTP {drug.status_code}, success={drug_body.get('success')}")
+    if pa.status_code != 200 or not pa_body.get("success"):
+        return [f"claims.prior_authorization_flag invocation failed: {pa_body}"]
+    if drug.status_code != 200 or not drug_body.get("success"):
+        return [f"claims.drug_safety invocation failed: {drug_body}"]
+
+    pa_out, drug_out = pa_body["output"], drug_body["output"]
+    drug_requires_pa = "REQUIRES_PRIOR_AUTH" in (drug_out.get("restriction_flags") or [])
+    pa_flagged = pa_out["lines_requiring_prior_auth"] > 0
+    print(
+        f"[cross-check] drug_safety flags REQUIRES_PRIOR_AUTH={drug_requires_pa} vs "
+        f"prior_auth_flag lines_requiring_prior_auth={pa_out['lines_requiring_prior_auth']} "
+        f"verdict={pa_out['verdict']}"
+    )
+    if drug_requires_pa != pa_flagged:
+        failures.append(
+            "claims.prior_authorization_flag disagrees with claims.drug_safety's "
+            f"REQUIRES_PRIOR_AUTH flag on the same claim (drug_safety={drug_requires_pa}, "
+            f"prior_auth_flag={pa_flagged})"
+        )
+    if pa_flagged and pa_out["verdict"] is not False:
+        failures.append(f"lines flagged but verdict is {pa_out['verdict']!r}, expected False")
+    return failures
+
+
+async def verify_portfolio_report(
+    base_url: str, token: str, claim_ids: list[str]
+) -> list[str]:
+    """Phase 3: revenue_integrity.portfolio_report against real claim(s) — proof the composite's
+    aggregates are internally consistent and reporting.render actually produced a decodable CSV,
+    not just a 200."""
+    import base64
+    import csv
+    import io
+
+    failures: list[str] = []
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(base_url=base_url, timeout=300.0, headers=headers) as client:
+        resp = await client.post(
+            "/api/v2/capabilities/revenue_integrity.portfolio_report/invoke",
+            json={"payload": {"claim_ids": claim_ids, "format": "csv"}},
+        )
+    body = resp.json()
+    print(
+        f"[portfolio_report] HTTP {resp.status_code}, success={body.get('success')}, "
+        f"{body.get('execution_ms')}ms"
+    )
+    if resp.status_code != 200 or not body.get("success"):
+        return [f"portfolio_report invocation failed: {body}"]
+
+    output = body["output"]
+    print(
+        f"[portfolio_report] claims_evaluated={output['claims_evaluated']} "
+        f"claims_failed={output['claims_failed']} totals={output['totals']}"
+    )
+    if output["claims_evaluated"] != len(claim_ids):
+        failures.append(
+            f"claims_evaluated={output['claims_evaluated']} != {len(claim_ids)} claim_ids given"
+        )
+
+    csv_bytes = base64.b64decode(output["report"]["content_base64"])
+    rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8"))))
+    print(f"[portfolio_report] decoded CSV: {len(rows)} rows (incl. header)")
+    if len(rows) - 1 != output["claims_evaluated"]:
+        failures.append(
+            f"CSV has {len(rows) - 1} data row(s), expected {output['claims_evaluated']}"
+        )
+
+    # Internal consistency: if every claim in the list is identical (the common case when only
+    # one real claim id is available), the totals must be exactly N times the single-claim value.
+    if len(set(claim_ids)) == 1 and output["claims_failed"] == 0:
+        n = len(claim_ids)
+        single = await client_price_integrity_underbilled(base_url, token, claim_ids[0])
+        expected_underbilled = round(single * n, 2)
+        actual = output["totals"]["underbilled_amount"]
+        print(
+            f"[cross-check] {n} x claims.price_integrity.underbilled_amount={single} = "
+            f"{expected_underbilled} vs portfolio totals.underbilled_amount={actual}"
+        )
+        if abs(actual - expected_underbilled) > 0.01:
+            failures.append(
+                f"portfolio underbilled_amount {actual} != {n} x single-claim value "
+                f"{expected_underbilled}"
+            )
+    return failures
+
+
+async def client_price_integrity_underbilled(base_url: str, token: str, claim_id: str) -> float:
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(base_url=base_url, timeout=60.0, headers=headers) as client:
+        resp = await client.post(
+            "/api/v2/capabilities/claims.price_integrity/invoke",
+            json={"payload": {"claim_id": claim_id}},
+        )
+    return float(resp.json().get("output", {}).get("underbilled_amount") or 0.0)
+
+
 async def verify_audit_tree(correlation_id: str | None) -> list[str]:
     """The composite's one caller-visible invocation must have left SIX audit pairs (one outer +
     five inner), all sharing the composite's own correlation id — the tree structure
@@ -172,6 +286,23 @@ async def main() -> int:
         for p in problems:
             print(f"  ✗ {p}")
         code = 1
+
+    # Phase 3 additions — see docs/platform/PHASE3-REVENUE-INTELLIGENCE.md
+    pa_problems = await verify_prior_auth_flag(ARGS.base_url, token, ARGS.claim_id)
+    if pa_problems:
+        for p in pa_problems:
+            print(f"  ✗ {p}")
+        code = 1
+
+    portfolio_claim_ids = (
+        ARGS.claim_ids.split(",") if ARGS.claim_ids else [ARGS.claim_id, ARGS.claim_id]
+    )
+    portfolio_problems = await verify_portfolio_report(ARGS.base_url, token, portfolio_claim_ids)
+    if portfolio_problems:
+        for p in portfolio_problems:
+            print(f"  ✗ {p}")
+        code = 1
+
     return code
 
 
@@ -180,5 +311,12 @@ if __name__ == "__main__":
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--org-id", required=True)
     parser.add_argument("--claim-id", required=True)
+    parser.add_argument(
+        "--claim-ids",
+        default=None,
+        help="Comma-separated claim ids for revenue_integrity.portfolio_report. Defaults to "
+        "--claim-id repeated twice, so the portfolio path is exercised with real data even when "
+        "only one known-good claim id is available.",
+    )
     ARGS = parser.parse_args()
     raise SystemExit(asyncio.run(main()))

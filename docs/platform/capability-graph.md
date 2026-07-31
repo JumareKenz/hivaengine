@@ -40,13 +40,17 @@ flowchart LR
         claims_eligibility["claims.eligibility"]
         claims_financial_impact["claims.financial_impact"]
         claims_price_integrity["claims.price_integrity"]
+        claims_prior_authorization_flag["claims.prior_authorization_flag"]
         claims_quality_score["claims.quality_score"]
         claims_validate["claims.validate"]
         revenue_integrity_assess_claim["revenue_integrity.assess_claim"]
+        revenue_integrity_portfolio_report["revenue_integrity.portfolio_report"]
     end
     revenue_integrity_assess_claim --> claims_drug_safety
     revenue_integrity_assess_claim --> claims_eligibility
     revenue_integrity_assess_claim --> claims_financial_impact
     revenue_integrity_assess_claim --> claims_price_integrity
     revenue_integrity_assess_claim --> claims_quality_score
+    revenue_integrity_portfolio_report --> reporting_render
+    revenue_integrity_portfolio_report --> revenue_integrity_assess_claim
 ```

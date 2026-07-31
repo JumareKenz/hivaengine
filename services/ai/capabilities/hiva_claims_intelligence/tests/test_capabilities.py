@@ -19,6 +19,7 @@ from hiva_claims_intelligence.capabilities import (
     EligibilityCapability,
     FinancialImpactCapability,
     PriceIntegrityCapability,
+    PriorAuthorizationFlagCapability,
     QualityScoreCapability,
 )
 from hiva_claims_intelligence.upstream import UpstreamUnreachable
@@ -129,6 +130,46 @@ async def test_drug_safety_flags_and_counts():
     assert out["dosage_issues"] == 1
     assert out["restriction_issues"] == 1
     assert out["verdict"] is None
+
+
+async def test_prior_auth_flag_detects_requires_prior_auth():
+    upstream = FakeUpstream(
+        vet_response(
+            [
+                simple_check("drug_flag_check", "QUERY", "REQUIRES_PRIOR_AUTH"),
+                simple_check("drug_flag_check", "QUERY", "REQUIRES_PRIOR_AUTH"),
+            ]
+        )
+    )
+    cap = PriorAuthorizationFlagCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    out = result.output
+    assert upstream.calls[0]["checks"] == ["drug_flags"]
+    assert out["lines_requiring_prior_auth"] == 2
+    assert out["verdict"] is False
+
+
+async def test_prior_auth_flag_true_when_only_other_restrictions_present():
+    """PRIOR_AUTH_CODES is a narrower lens than RESTRICTION_FLAG_CODES — a claim flagged
+    CONTROLLED_SUBSTANCE but not REQUIRES_PRIOR_AUTH must verdict true here, even though
+    claims.drug_safety would report a restriction on the same claim."""
+    upstream = FakeUpstream(
+        vet_response([simple_check("drug_flag_check", "QUERY", "CONTROLLED_SUBSTANCE")])
+    )
+    cap = PriorAuthorizationFlagCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    assert result.output["lines_requiring_prior_auth"] == 0
+    assert result.output["verdict"] is True
+
+
+async def test_prior_auth_flag_undetermined_on_data_gap():
+    upstream = FakeUpstream(
+        vet_response([simple_check("drug_flag_check", "QUERY", "DRUG_NOT_IN_CATALOG")])
+    )
+    cap = PriorAuthorizationFlagCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    assert result.output["verdict"] is None
+    assert result.output["lines_requiring_prior_auth"] == 0
 
 
 async def test_anomaly_surfaces_only_deviations():

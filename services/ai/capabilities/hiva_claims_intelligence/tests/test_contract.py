@@ -15,6 +15,7 @@ EXPECTED_NAMES = {
     "claims.price_integrity",
     "claims.eligibility",
     "claims.drug_safety",
+    "claims.prior_authorization_flag",
     "claims.anomaly",
     "claims.quality_score",
     "claims.financial_impact",
