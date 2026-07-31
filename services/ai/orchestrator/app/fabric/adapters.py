@@ -12,12 +12,41 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import async_session
 from app.governance.audit import AuditRepository
 from app.repositories.tenant_repo import TenantRepository
 from app.tools.connectors.credential_resolver import ConnectionCredentialResolver
 from shared.fabric.ports import AuditRecord, ResolvedSecret
 
 logger = logging.getLogger("hiva.fabric.adapters")
+
+
+async def resolve_internal_tenant_id(external_org_id: str) -> str | None:
+    """Translates the external `org_id` JWT claim into this service's internal tenant UUID.
+
+    Two tenant identifiers coexist in this codebase and conflating them is the single easiest
+    mistake to make here, so it is worth being explicit about which is which:
+
+    - `CapabilityContext.tenant_id` carries the **external** `org_id` claim minted by
+      chatbot_platform. That is the platform-level tenant identity, and it is what audit records
+      and events are keyed on.
+    - `ConnectorContext.tenant_id` carries the **internal** tenant UUID. `conversations.py` puts
+      `str(tenant.tenant_id)` into graph state, and `ConnectionCredentialResolver.resolve` calls
+      `uuid.UUID(tenant_id)` on it, so every connector already assumes the internal form.
+
+    Passing the external id where the internal one is expected raises `ValueError: badly formed
+    hexadecimal UUID string` deep inside the connector — which surfaces to the caller as an
+    unhelpful "connector could not be reached". Found by running the capability API end-to-end;
+    no unit test with a fake connector would have caught it, because a fake connector does not
+    parse the id.
+
+    Read-only (`get_by_...`, not `get_or_create_by_...`): asking whether a tenant has a connection
+    must never create a tenant row as a side effect. Returns None when the tenant is unknown, and
+    the caller decides what that means.
+    """
+    async with async_session() as session:
+        tenant = await TenantRepository(session).get_by_chatbot_platform_org_id(external_org_id)
+    return str(tenant.tenant_id) if tenant else None
 
 
 class PostgresAuditSink:
@@ -60,23 +89,66 @@ class PostgresAuditSink:
             resource_id=record.resource_id,
             details=details,
         )
+        # Commit here rather than leaving it to the route, for two reasons that only showed up when
+        # this was run end-to-end (the rows were silently absent afterwards):
+        #
+        # 1. `AuditRepository.record` flushes but does not commit, and `get_db` does not commit
+        #    either — every existing route commits explicitly. A flushed-but-uncommitted audit row
+        #    is rolled back when the session closes, so "durably append" was not being honoured.
+        # 2. The failure path must persist too. A capability that raises propagates an exception
+        #    through the route, which then never reaches any commit — meaning precisely the
+        #    invocations most worth having evidence of would be the ones with none.
+        #
+        # Committing mid-request is safe here: the only other pending work in a capability request
+        # is the tenant bridge row this method just resolved, which should persist with it. The
+        # advisory lock the repository takes is transaction-scoped and is released by this commit,
+        # which is the intended lifetime.
+        await self._session.commit()
 
 
 class ConnectionSecretResolver:
     """Satisfies `SecretResolver` using the existing per-tenant encrypted connection store.
 
-    `ConnectionCredentialResolver` is constructed per connector type, so one instance is built and
-    cached per `key` here rather than per call — the resolver itself holds no request state, only the
-    connector type it resolves for.
+    Two impedance mismatches with `ConnectionCredentialResolver` are reconciled here, and both were
+    found by running this end-to-end rather than by reading the code:
+
+    1. **Identity.** `ConnectionCredentialResolver.resolve` calls `uuid.UUID(tenant_id)` — it expects
+       the *internal* tenant UUID. `CapabilityContext.tenant_id` carries the external `org_id` claim
+       from the JWT. Passing one where the other is expected raised `ValueError: badly formed
+       hexadecimal UUID string`, which surfaced to the caller as a 500 instead of an actionable 403.
+       The lookup is read-only (`get_by_...`, not `get_or_create_by_...`) on purpose: asking whether
+       a tenant has a credential must not create a tenant row as a side effect.
+    2. **Absence.** That resolver raises `RuntimeError` when nothing is configured, while the
+       `SecretResolver` port specifies returning an empty `ResolvedSecret` — deciding whether absence
+       is fatal belongs to the caller, since a capability may have a legitimate unauthenticated path.
+       Translated here rather than by changing the existing resolver, whose raising behaviour the
+       connectors already depend on.
+
+    Its own short-lived session is opened for the identity lookup, matching
+    `ConnectionCredentialResolver`'s documented reasoning: this is reached from inside a capability,
+    below any request-scoped session, and threading an `AsyncSession` down that far for one lookup
+    would put a live connection into paths that must stay checkpoint-serializable.
     """
 
     def __init__(self) -> None:
         self._resolvers: dict[str, ConnectionCredentialResolver] = {}
 
     async def resolve(self, tenant_id: str, key: str) -> ResolvedSecret:
+        async with async_session() as session:
+            tenant = await TenantRepository(session).get_by_chatbot_platform_org_id(tenant_id)
+
+        if tenant is None:
+            return ResolvedSecret()
+
         resolver = self._resolvers.get(key)
         if resolver is None:
+            # Constructed per connector type and cached: it holds no request state, only the
+            # connector type it resolves for.
             resolver = self._resolvers[key] = ConnectionCredentialResolver(connector_type=key)
 
-        resolved = await resolver.resolve(tenant_id)
+        try:
+            resolved = await resolver.resolve(str(tenant.tenant_id))
+        except RuntimeError:
+            return ResolvedSecret()
+
         return ResolvedSecret(secret=resolved.secret, config=resolved.config)

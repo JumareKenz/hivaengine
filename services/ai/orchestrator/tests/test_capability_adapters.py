@@ -6,6 +6,8 @@ established by `test_data_agent_domain_agnostic.py` — if the capability adapte
 assumption about health data, SQL, or DHIS2, a shipping-container connector would not work through it.
 """
 
+import uuid
+
 import pytest
 from pydantic import ValidationError
 
@@ -18,6 +20,7 @@ from shared.fabric.contracts import (
     CapabilityRequest,
     CapabilityUnavailable,
     HealthStatus,
+    PermissionDenied,
     Stability,
 )
 from shared.fabric.registry import CapabilityRegistry
@@ -56,12 +59,22 @@ class FakeShippingConnector:
         return True
 
 
+INTERNAL_TENANT_UUID = "3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b"
+
+
+async def fake_tenant_resolver(external_org_id: str) -> str | None:
+    """Stands in for the external org_id -> internal tenant UUID lookup, so these tests exercise the
+    mapping logic without a database. `None` models a tenant with no bridge row."""
+    return None if external_org_id == "unknown-org" else INTERNAL_TENANT_UUID
+
+
 def make_capability(connector: FakeShippingConnector | None = None, **overrides) -> ConnectorCapability:
     kwargs = {
         "name": "logistics.query",
         "title": "Query shipping manifests",
         "description": "Ask about container manifests.",
         "category": "logistics",
+        "tenant_resolver": fake_tenant_resolver,
     }
     kwargs.update(overrides)
     return ConnectorCapability(connector or FakeShippingConnector(), **kwargs)
@@ -98,17 +111,39 @@ class TestAdapterWrapsAnyConnector:
         assert result.capability == "logistics.query"
 
     @pytest.mark.asyncio
-    async def test_capability_context_translates_to_connector_context_losslessly(self, ctx):
-        """The fields were designed to line up; this pins that they still do. A dropped
-        bearer_token would silently break every per-user-authorized upstream."""
+    async def test_capability_context_translates_to_connector_context(self, ctx):
+        """A dropped bearer_token would silently break every per-user-authorized upstream."""
         connector = FakeShippingConnector()
 
         await make_capability(connector).execute(CapabilityRequest(payload={"question": "q"}), ctx)
         _, connector_ctx = connector.calls[0]
 
-        assert connector_ctx.tenant_id == "org-123"
         assert connector_ctx.connection_id == "conn-9"
         assert connector_ctx.user_bearer_token == "tok-abc"
+
+    @pytest.mark.asyncio
+    async def test_tenant_id_is_translated_to_the_internal_uuid_not_copied(self, ctx):
+        """The bug this pins was found by running the API end-to-end, not by unit tests:
+        CapabilityContext carries the external org_id, but every connector calls uuid.UUID() on
+        what it receives, so copying it through raised "badly formed hexadecimal UUID string" deep
+        inside the connector and surfaced as a misleading "could not be reached"."""
+        connector = FakeShippingConnector()
+
+        await make_capability(connector).execute(CapabilityRequest(payload={"question": "q"}), ctx)
+        _, connector_ctx = connector.calls[0]
+
+        assert ctx.tenant_id == "org-123"  # external claim, unchanged on the capability context
+        assert connector_ctx.tenant_id == INTERNAL_TENANT_UUID
+        uuid.UUID(connector_ctx.tenant_id)  # what the connector itself does; must not raise
+
+    @pytest.mark.asyncio
+    async def test_a_tenant_with_no_connections_gets_an_actionable_403(self):
+        """Not a 503: no retry will ever fix an unknown tenant. Reachable when a capability is invoked
+        outside the API path, where the audit sink has not already created the bridge row."""
+        unknown_ctx = CapabilityContext(tenant_id="unknown-org", user_id="u1")
+
+        with pytest.raises(PermissionDenied, match="not registered with this service"):
+            await make_capability().execute(CapabilityRequest(payload={"question": "q"}), unknown_ctx)
 
     @pytest.mark.asyncio
     async def test_correlation_id_is_carried_onto_the_result(self, ctx):

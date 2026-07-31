@@ -15,6 +15,7 @@ a later phase's job, once the capability surface has earned that trust.
 
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -29,6 +30,7 @@ from shared.fabric.contracts import (
     CapabilityResult,
     CapabilityUnavailable,
     HealthStatus,
+    PermissionDenied,
     Stability,
 )
 
@@ -75,8 +77,13 @@ class ConnectorCapability:
         stability: Stability = Stability.BETA,
         required_roles: list[str] | None = None,
         tags: list[str] | None = None,
+        tenant_resolver: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self._connector = connector
+        # Injected so this adapter can be exercised without a database. The default is the real
+        # lookup; a test supplies its own. Without this the class reaches for Postgres inside
+        # execute(), which makes a unit test of the mapping logic an integration test by accident.
+        self._resolve_tenant = tenant_resolver
         self.descriptor = CapabilityDescriptor(
             name=name,
             version=version,
@@ -100,11 +107,35 @@ class ConnectorCapability:
     def connector_type(self) -> str:
         return self._connector.connector_type
 
-    def _connector_context(self, ctx: CapabilityContext) -> ConnectorContext:
-        """The one place `CapabilityContext` becomes `ConnectorContext`. Nothing is invented and
-        nothing is dropped — the fields were designed to line up (see contracts/context.py)."""
+    async def _connector_context(self, ctx: CapabilityContext) -> ConnectorContext:
+        """The one place `CapabilityContext` becomes `ConnectorContext`.
+
+        The tenant id is *translated*, not copied: `CapabilityContext.tenant_id` is the external
+        `org_id` JWT claim, while every connector expects this service's internal tenant UUID (see
+        `resolve_internal_tenant_id` for the full explanation, and `conversations.py`, which puts
+        the internal form into graph state for the same connectors).
+        """
+        if self._resolve_tenant is None:
+            from app.fabric.adapters import resolve_internal_tenant_id
+
+            self._resolve_tenant = resolve_internal_tenant_id
+
+        internal_tenant_id = await self._resolve_tenant(ctx.tenant_id)
+        if internal_tenant_id is None:
+            # A safety net rather than the common path: when invoked through the capability API the
+            # audit sink's get-or-create has already created the bridge row moments earlier, so the
+            # tenant is essentially always found. This branch covers a capability invoked outside
+            # that path (a worker, a future host) where no such row exists yet. Reported as a
+            # configuration gap — no retry fixes an unknown tenant — rather than as a connector
+            # failure the caller might retry forever.
+            raise PermissionDenied(
+                f"Tenant {ctx.tenant_id!r} is not registered with this service, so it has no "
+                f"connections to invoke {self.descriptor.name} against.",
+                tenant_id=ctx.tenant_id,
+            )
+
         return ConnectorContext(
-            tenant_id=ctx.tenant_id,
+            tenant_id=internal_tenant_id,
             connection_id=ctx.connection_id,
             user_bearer_token=ctx.bearer_token,
         )
@@ -113,10 +144,13 @@ class ConnectorCapability:
         parsed = QueryInput.model_validate(request.payload)
         started = time.monotonic()
 
+        # Resolved outside the try: this raises a typed PermissionDenied for an unconfigured tenant,
+        # and the broad `except` below would otherwise rewrap it as "the connector could not be
+        # reached" — turning an actionable 403 into a misleading 503 the caller would retry forever.
+        connector_ctx = await self._connector_context(ctx)
+
         try:
-            result: ConnectorQueryResult = await self._connector.query(
-                parsed.question, self._connector_context(ctx)
-            )
+            result: ConnectorQueryResult = await self._connector.query(parsed.question, connector_ctx)
         except Exception as exc:
             # Connectors reach out to databases, admin_chat and third-party APIs; a transport
             # failure is "this capability can't serve right now", not a bug in the request. Typed as
