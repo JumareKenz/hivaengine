@@ -324,6 +324,77 @@ services:
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app
 
   # ============================================
+  # ORCHESTRATOR (Port 8700)
+  # ============================================
+  # The Intelligence Fabric's host: the capability API (docs/platform/README.md), the
+  # conversation-first agent graph, and the connector/capability registry. Was not present in this
+  # file before Phase 1 — it ran standalone, undeployed alongside every other service here.
+  #
+  # Uses its own dedicated database (hiva_orchestrator, not hiva_shared) so its tables can never
+  # collide with tables actively serving chatbot_platform/admin_chat traffic, and the app connects
+  # as a non-owner role so the audit_events append-only grant is real (see
+  # services/ai/orchestrator/README.md). That database and role are provisioned by
+  # services/ai/orchestrator/alembic migrations, not by this compose file — run them before first
+  # start (`alembic upgrade head`, then `python -m scripts.setup_checkpointer`).
+  orchestrator:
+    build:
+      context: ./services/ai/orchestrator
+      dockerfile: Dockerfile
+    container_name: hiva_orchestrator
+    environment:
+      ENVIRONMENT: production
+      PORT: 8700
+
+      DATABASE_URL: postgresql+asyncpg://hiva_orchestrator_app:hiva_orchestrator_app@postgres:5432/hiva_orchestrator
+      DATABASE_URL_SYNC: postgresql+psycopg://hiva:hiva_dev_password@postgres:5432/hiva_orchestrator
+
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt-public.pem
+      JWT_ISSUER: hiva-auth
+
+      ADMIN_CHAT_BASE_URL: http://admin_chat:8001
+      CHATBOT_PLATFORM_BASE_URL: http://chatbot_platform:8400
+      SUPER_ADMIN_BASE_URL: http://super_admin:8600
+
+      REDIS_URL: redis://redis:6379/5
+
+      # Event bus. Set (unlike every other service's default) because this compose file runs nats
+      # in the same network — see app/fabric/events.py for the behavior when unset.
+      NATS_URL: nats://nats:4222
+
+      CONNECTION_CRYPTO_KEY: ${ORCHESTRATOR_CONNECTION_CRYPTO_KEY}
+
+      LOG_LEVEL: INFO
+      LOG_JSON: "true"
+    volumes:
+      - ./services/ai/orchestrator/app:/app/app:ro
+      - ./services/ai/orchestrator/alembic:/app/alembic:ro
+      - ./services/ai/shared:/app/shared:ro
+      - ./keys:/run/secrets:ro
+    ports:
+      - "8700:8700"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      admin_chat:
+        condition: service_started
+      chatbot_platform:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8700/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8700
+
+  # ============================================
   # VOICE SERVICE (Port 8500)
   # ============================================
 

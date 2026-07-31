@@ -37,6 +37,14 @@ prometheus-fastapi-instrumentator>=6.1.0
 # is not a hard runtime dependency.
 nats-py>=2.6.0
 
+# Observability (shared/fabric/observability/). New dependency, justified: shared/tracing.py was a
+# hand-rolled reimplementation of trace context propagation with zero importers, never wired into any
+# service. OTel is the interoperable standard and exports to any collector. Degrades to a no-op with
+# no OTEL_EXPORTER_OTLP_ENDPOINT configured, so it is not a runtime prerequisite.
+opentelemetry-sdk>=1.24.0
+opentelemetry-instrumentation-fastapi>=0.45b0
+opentelemetry-exporter-otlp-proto-http>=1.24.0
+
 # Test
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
