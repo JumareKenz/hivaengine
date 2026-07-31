@@ -255,6 +255,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# RC1 review (docs/platform/RC1-REVIEW.md §1): normalizes every route's error response into the
+# same {"code", "message", "details"} shape orchestrator's capability API already uses, without
+# touching any of this service's existing `raise HTTPException(...)` call sites.
+import sys as _sys
+
+if "/opt/hiva/services/ai" not in _sys.path:
+    _sys.path.insert(0, "/opt/hiva/services/ai")
+from shared.middleware.error_handling import register_error_handlers
+
+register_error_handlers(app)
+
 # ── Prometheus metrics (P3-1) ─────────────────────────────────────────────────
 try:
     from prometheus_fastapi_instrumentator import Instrumentator  # type: ignore[import]
