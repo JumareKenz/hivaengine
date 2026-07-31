@@ -30,6 +30,7 @@ from shared.fabric.contracts import (
     CapabilityResult,
     CapabilityUnavailable,
     HealthStatus,
+    InvalidCapabilityInput,
     PermissionDenied,
     Stability,
 )
@@ -78,12 +79,14 @@ class ConnectorCapability:
         required_roles: list[str] | None = None,
         tags: list[str] | None = None,
         tenant_resolver: Callable[[str], Awaitable[str | None]] | None = None,
+        connection_type_resolver: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self._connector = connector
-        # Injected so this adapter can be exercised without a database. The default is the real
-        # lookup; a test supplies its own. Without this the class reaches for Postgres inside
+        # Both injected so this adapter can be exercised without a database. The default is the
+        # real lookup; a test supplies its own. Without this the class reaches for Postgres inside
         # execute(), which makes a unit test of the mapping logic an integration test by accident.
         self._resolve_tenant = tenant_resolver
+        self._resolve_connection_type = connection_type_resolver
         self.descriptor = CapabilityDescriptor(
             name=name,
             version=version,
@@ -99,6 +102,10 @@ class ConnectorCapability:
             ),
             tags=tags or [connector.connector_type],
             owner="hiva-orchestrator",
+            # Every ConnectorCapability wraps exactly one connector, so this is always a
+            # single-element list — never invented or widened by hand, so it can't drift from
+            # what the wrapped connector actually is.
+            supported_connector_types=[connector.connector_type],
             input_model=QueryInput,
             output_model=QueryOutput,
         )
@@ -134,10 +141,41 @@ class ConnectorCapability:
                 tenant_id=ctx.tenant_id,
             )
 
+        if ctx.connection_id:
+            await self._validate_connection_type(ctx.connection_id)
+
         return ConnectorContext(
             tenant_id=internal_tenant_id,
             connection_id=ctx.connection_id,
             user_bearer_token=ctx.bearer_token,
+        )
+
+    async def _validate_connection_type(self, connection_id: str) -> None:
+        """Confirms the connection the caller named is actually the kind this capability wraps,
+        before spending a real upstream call finding that out the hard way.
+
+        Absence — an unknown `connection_id` — is deliberately NOT rejected here: that is a
+        connector-level concern (a nonexistent connection means falling back to the tenant's
+        default, or the connector's own credential-resolution failure), and duplicating that
+        judgment call in two places is how they'd eventually disagree. Only a *known* connection
+        of the *wrong* type is rejected — that mismatch is unambiguous and belongs here, in the
+        one place `supported_connector_types` is declared and enforced.
+        """
+        if self._resolve_connection_type is None:
+            from app.fabric.adapters import resolve_connection_type
+
+            self._resolve_connection_type = resolve_connection_type
+
+        actual_type = await self._resolve_connection_type(connection_id)
+        if actual_type is None or actual_type == self.connector_type:
+            return
+
+        raise InvalidCapabilityInput(
+            f"Connection {connection_id!r} is a {actual_type!r} connection, but "
+            f"{self.descriptor.name!r} only supports {self.descriptor.supported_connector_types!r}.",
+            connection_id=connection_id,
+            actual_connector_type=actual_type,
+            supported_connector_types=self.descriptor.supported_connector_types,
         )
 
     async def execute(self, request: CapabilityRequest, ctx: CapabilityContext) -> CapabilityResult:

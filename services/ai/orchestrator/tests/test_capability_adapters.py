@@ -20,6 +20,7 @@ from shared.fabric.contracts import (
     CapabilityRequest,
     CapabilityUnavailable,
     HealthStatus,
+    InvalidCapabilityInput,
     PermissionDenied,
     Stability,
 )
@@ -68,6 +69,15 @@ async def fake_tenant_resolver(external_org_id: str) -> str | None:
     return None if external_org_id == "unknown-org" else INTERNAL_TENANT_UUID
 
 
+async def fake_connection_type_resolver(connection_id: str) -> str | None:
+    """Stands in for the connection_id -> connector_type lookup, so these tests don't hit Postgres
+    just because `ctx.connection_id` happens to be set. Defaults every known id ("conn-9", the
+    fixture's default) to `FakeShippingConnector`'s own type, so tests unrelated to this feature
+    are unaffected; `TestSupportedConnectorTypeEnforcement` supplies its own mismatched resolver to
+    exercise the rejection path specifically."""
+    return None if connection_id == "conn-unknown" else "shipping_manifest"
+
+
 def make_capability(connector: FakeShippingConnector | None = None, **overrides) -> ConnectorCapability:
     kwargs = {
         "name": "logistics.query",
@@ -75,6 +85,7 @@ def make_capability(connector: FakeShippingConnector | None = None, **overrides)
         "description": "Ask about container manifests.",
         "category": "logistics",
         "tenant_resolver": fake_tenant_resolver,
+        "connection_type_resolver": fake_connection_type_resolver,
     }
     kwargs.update(overrides)
     return ConnectorCapability(connector or FakeShippingConnector(), **kwargs)
@@ -150,6 +161,74 @@ class TestAdapterWrapsAnyConnector:
         result = await make_capability().execute(CapabilityRequest(payload={"question": "q"}), ctx)
 
         assert result.correlation_id == ctx.correlation_id
+
+
+class TestSupportedConnectorTypeEnforcement:
+    """Auto-population and enforcement of `supported_connector_types` — the one new metadata field
+    that gets real teeth rather than staying descriptive."""
+
+    def test_descriptor_auto_populates_from_the_wrapped_connector(self):
+        """Never hand-invented, so it can't drift from what the connector actually is."""
+        assert make_capability().descriptor.supported_connector_types == ["shipping_manifest"]
+
+    @pytest.mark.asyncio
+    async def test_a_matching_connection_type_is_accepted(self, ctx):
+        connector = FakeShippingConnector()
+
+        result = await make_capability(connector).execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert result.success is True
+        assert connector.calls  # the connector really was reached
+
+    @pytest.mark.asyncio
+    async def test_a_mismatched_connection_type_is_rejected_before_reaching_the_connector(self, ctx):
+        """The whole point: catch a wrong-kind connection before wasting a real upstream call."""
+        connector = FakeShippingConnector()
+
+        async def wrong_type_resolver(connection_id: str) -> str | None:
+            return "universal_sql"  # anything other than "shipping_manifest"
+
+        capability = make_capability(connector, connection_type_resolver=wrong_type_resolver)
+
+        with pytest.raises(InvalidCapabilityInput) as exc:
+            await capability.execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert connector.calls == []  # never reached — rejected before the upstream call
+        assert exc.value.details["actual_connector_type"] == "universal_sql"
+        assert exc.value.details["supported_connector_types"] == ["shipping_manifest"]
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_connection_id_is_not_rejected_here(self, ctx):
+        """Absence is a connector-level concern (falling back to the tenant default, or the
+        connector's own credential-resolution failure) — duplicating that judgment call here is
+        how the two would eventually disagree. Only a *known* wrong-type connection is rejected."""
+        connector = FakeShippingConnector()
+
+        async def unknown_resolver(connection_id: str) -> str | None:
+            return None
+
+        capability = make_capability(connector, connection_type_resolver=unknown_resolver)
+
+        result = await capability.execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert result.success is True
+        assert connector.calls  # reached the connector; no rejection happened
+
+    @pytest.mark.asyncio
+    async def test_no_connection_id_skips_the_check_entirely(self):
+        """A capability invoked against the tenant's default connection (no connection_id at all)
+        has nothing to validate — the connector resolves its own default."""
+        connector = FakeShippingConnector()
+        ctx_no_connection = CapabilityContext(tenant_id="org-123", user_id="u1")
+
+        async def exploding_resolver(connection_id: str) -> str | None:
+            raise AssertionError("must not be called when ctx.connection_id is unset")
+
+        capability = make_capability(connector, connection_type_resolver=exploding_resolver)
+
+        result = await capability.execute(CapabilityRequest(payload={"question": "q"}), ctx_no_connection)
+
+        assert result.success is True
 
 
 class TestResultMapping:

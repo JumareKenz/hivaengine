@@ -9,11 +9,13 @@ built and verified before it existed.
 """
 
 import logging
+import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session
 from app.governance.audit import AuditRepository
+from app.repositories.connection_repo import ConnectionRepository
 from app.repositories.tenant_repo import TenantRepository
 from app.tools.connectors.credential_resolver import ConnectionCredentialResolver
 from shared.fabric.ports import AuditRecord, ResolvedSecret
@@ -47,6 +49,30 @@ async def resolve_internal_tenant_id(external_org_id: str) -> str | None:
     async with async_session() as session:
         tenant = await TenantRepository(session).get_by_chatbot_platform_org_id(external_org_id)
     return str(tenant.tenant_id) if tenant else None
+
+
+async def resolve_connection_type(connection_id: str) -> str | None:
+    """Looks up which `connector_type` a specific registered connection actually is, for
+    `ConnectorCapability`'s `supported_connector_types` enforcement.
+
+    Deliberately by `connection_id` alone (no tenant check here): `ConnectionRepository.get`
+    returns the row or nothing, full stop. Whether that connection belongs to the calling
+    tenant at all is a question the connector itself already answers correctly (the DHIS2/SQL
+    query will simply fail against a wrong tenant's connection under real credentials) — this
+    function exists only to catch the narrower, cheaper-to-catch-early mistake of "the caller
+    picked a connection of the wrong *kind* for this capability", before spending a real
+    upstream call finding that out.
+
+    Returns None for an unknown id; the caller decides whether that is fatal.
+    """
+    try:
+        parsed_id = uuid.UUID(connection_id)
+    except ValueError:
+        return None
+
+    async with async_session() as session:
+        connection = await ConnectionRepository(session).get(parsed_id)
+    return connection.connector_type if connection else None
 
 
 class PostgresAuditSink:
