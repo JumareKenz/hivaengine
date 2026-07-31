@@ -1,0 +1,42 @@
+# HIVA Orchestration Service — Phase A/B
+# Python 3.12 (matches admin_chat/chatbot_platform venvs)
+
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+httpx>=0.26.0
+python-dotenv>=1.0.0
+
+# Agent orchestration — not installed anywhere else in the repo (verified: only named in an
+# orphaned top-level requirements.txt, no site-packages copy exists). Fresh install here.
+# Pin the exact patch version in a lockfile at build time; floor is set to a modern
+# checkpoint-API-stable release, well past the ancient >=0.0.50 reference found elsewhere.
+langgraph>=0.2.0
+langgraph-checkpoint-postgres>=2.0.0
+
+# Persistence — dedicated hiva_orchestrator database, same conventions as chatbot_platform
+# (SQLAlchemy 2.0 async + asyncpg + Alembic), see app/core/database.py.
+sqlalchemy[asyncio]>=2.0.25
+asyncpg>=0.29.0
+alembic>=1.13.0
+psycopg[binary]>=3.1.0  # required by langgraph-checkpoint-postgres (sync driver for setup())
+
+cryptography>=42.0.0  # app/core/crypto.py — connection secret encryption at rest
+
+# JWT verification — see app/core/auth.py
+pyjwt[crypto]>=2.8.0
+
+# Observability — same library chatbot_platform already uses, for a consistent metrics surface.
+prometheus-fastapi-instrumentator>=6.1.0
+
+# Event bus (shared/fabric/adapters/events.py). New dependency, justified: no message broker of any
+# kind existed in this repo — every cross-service call was a synchronous httpx request. JetStream is
+# used rather than core NATS because it persists and replays, so a subscriber that was down still
+# receives what it missed. Publishing degrades to a logged drop when no broker is reachable, so this
+# is not a hard runtime dependency.
+nats-py>=2.6.0
+
+# Test
+pytest>=8.0.0
+pytest-asyncio>=0.23.0

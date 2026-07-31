@@ -96,6 +96,29 @@ services:
       - hiva_network
     command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
 
+  # Event bus for the Intelligence Fabric. JetStream (-js) rather than core NATS: core NATS is
+  # fire-and-forget, so a subscriber that is down when an event is published never learns it
+  # happened. JetStream persists and replays, which is the difference between an event bus and a
+  # broadcast. Publishers degrade gracefully when this is absent (see shared/fabric/adapters/
+  # events.py), so it is not a hard dependency of the services that use it.
+  nats:
+    image: nats:2.10-alpine
+    container_name: hiva_nats
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats_data:/data
+    ports:
+      - "4222:4222"  # client
+      - "8222:8222"  # monitoring/health
+    healthcheck:
+      # /healthz is NATS' own monitoring endpoint; wget is present in the alpine image.
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:8222/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hiva_network
+
   qdrant:
     image: qdrant/qdrant:latest
     container_name: hiva_qdrant
@@ -475,6 +498,8 @@ volumes:
   redis_data:
     driver: local
   qdrant_data:
+    driver: local
+  nats_data:
     driver: local
   prometheus_data:
     driver: local
