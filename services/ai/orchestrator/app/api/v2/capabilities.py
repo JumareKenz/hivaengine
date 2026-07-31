@@ -16,10 +16,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.admin_auth import require_platform_admin
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.core.graph_state import UserContext
-from app.fabric.adapters import PostgresAuditSink
+from app.fabric.adapters import PostgresAuditSink, PostgresLifecycleStore
 from app.fabric.host import CapabilityHost
 from app.fabric.registry import get_capability_registry
 from shared.fabric.contracts import CapabilityContext, CapabilityError, CapabilityRequest
@@ -41,7 +42,10 @@ def get_host(request: Request, db: AsyncSession = Depends(get_db)) -> Capability
 
     events = getattr(request.app.state, "event_publisher", None) or NullEventPublisher()
     return CapabilityHost(
-        registry=get_capability_registry(), audit_sink=PostgresAuditSink(db), events=events
+        registry=get_capability_registry(),
+        audit_sink=PostgresAuditSink(db),
+        events=events,
+        lifecycle=PostgresLifecycleStore(),
     )
 
 
@@ -88,6 +92,24 @@ class CapabilitySummary(BaseModel):
     mutating: bool
     requires_approval: bool
     required_roles: list[str]
+    enabled: bool
+
+
+class LifecycleActionRequest(BaseModel):
+    reason: str | None = Field(default=None, description="Why — recorded for the admin audit trail.")
+
+
+class LifecycleStateOut(BaseModel):
+    capability_name: str
+    capability_version: str
+    enabled: bool
+    updated_by: str | None
+    reason: str | None
+    resolves_to_version: str | None = Field(
+        default=None,
+        description="After this action, which version an unpinned invocation of this name now "
+        "resolves to — confirmation an operator can act on without a second query.",
+    )
 
 
 class InvokeRequest(BaseModel):
@@ -126,6 +148,7 @@ async def list_capabilities(
             mutating=d.permissions.mutating,
             requires_approval=d.permissions.requires_approval,
             required_roles=d.permissions.required_roles,
+            enabled=await host.is_enabled(d.name, d.version),
         )
         for d in host.catalogue(ctx, include_deprecated=include_deprecated)
     ]
@@ -143,9 +166,10 @@ async def describe_capability(
     generates against and what a caller validates their payload with."""
     try:
         descriptor = host.describe(name, version, to_context(user, request))
+        enabled = await host.is_enabled(descriptor.name, descriptor.version)
     except CapabilityError as exc:
         raise _http_error(exc)
-    return descriptor.model_dump(mode="json")
+    return {**descriptor.model_dump(mode="json"), "enabled": enabled}
 
 
 @router.get("/{name}/health")
@@ -188,3 +212,74 @@ async def invoke_capability(
     except CapabilityError as exc:
         raise _http_error(exc)
     return result.model_dump(mode="json")
+
+
+def _to_lifecycle_out(state, resolves_to_version: str | None) -> LifecycleStateOut:
+    return LifecycleStateOut(
+        capability_name=state.capability_name,
+        capability_version=state.capability_version,
+        enabled=state.enabled,
+        updated_by=state.updated_by,
+        reason=state.reason,
+        resolves_to_version=resolves_to_version,
+    )
+
+
+@router.post("/{name}/versions/{version}/enable")
+async def enable_capability(
+    name: str,
+    version: str,
+    body: LifecycleActionRequest,
+    admin: UserContext = Depends(require_platform_admin),
+    host: CapabilityHost = Depends(get_host),
+) -> LifecycleStateOut:
+    """Platform-wide — affects every tenant, not just the caller's own. Gated on `platform:admin`,
+    not any `org_*` role; see `app/core/admin_auth.py` for why no new auth mechanism was needed
+    to add this."""
+    try:
+        state = await host.set_enabled(name, version, True, actor_id=admin.user_id, reason=body.reason)
+    except CapabilityError as exc:
+        raise _http_error(exc)
+    return _to_lifecycle_out(state, await host.resolves_to(name))
+
+
+@router.post("/{name}/versions/{version}/disable")
+async def disable_capability(
+    name: str,
+    version: str,
+    body: LifecycleActionRequest,
+    admin: UserContext = Depends(require_platform_admin),
+    host: CapabilityHost = Depends(get_host),
+) -> LifecycleStateOut:
+    """The emergency kill switch this admin surface exists for. `resolves_to_version` in the
+    response is what actually matters operationally: it is the real, post-disable answer to "what
+    do unpinned callers get now" — computed the same way `invoke()` itself resolves an unpinned
+    request, not a lifecycle-blind guess (see `CapabilityHost._resolve_unpinned`)."""
+    try:
+        state = await host.set_enabled(name, version, False, actor_id=admin.user_id, reason=body.reason)
+    except CapabilityError as exc:
+        raise _http_error(exc)
+    return _to_lifecycle_out(state, await host.resolves_to(name))
+
+
+@router.post("/{name}/versions/{version}/rollback")
+async def rollback_capability(
+    name: str,
+    version: str,
+    body: LifecycleActionRequest,
+    admin: UserContext = Depends(require_platform_admin),
+    host: CapabilityHost = Depends(get_host),
+) -> LifecycleStateOut:
+    """Sugar over disable, not a distinct mechanism: disabling the bad version is sufficient
+    because `resolve_among`'s "prefer highest stable" policy already makes an unpinned caller fall
+    back to the next-best enabled version automatically (see `CapabilityHost._resolve_unpinned`).
+    Exposed as its own endpoint for the operational clarity of "I am rolling back a bad release",
+    not because the underlying action differs from disable in any way."""
+    try:
+        state = await host.set_enabled(
+            name, version, False, actor_id=admin.user_id,
+            reason=body.reason or f"Rolled back from {version}",
+        )
+    except CapabilityError as exc:
+        raise _http_error(exc)
+    return _to_lifecycle_out(state, await host.resolves_to(name))

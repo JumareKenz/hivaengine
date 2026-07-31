@@ -10,6 +10,8 @@ from shared.fabric.ports import (
     AuditSink,
     EventPublisher,
     EventType,
+    LifecycleState,
+    LifecycleStore,
     PlatformEvent,
     ResolvedSecret,
     SecretResolver,
@@ -106,3 +108,39 @@ class TestResolvedSecret:
                 return ResolvedSecret(secret="s")
 
         assert isinstance(StaticResolver(), SecretResolver)
+
+
+class TestLifecycleStore:
+    def test_a_conforming_store_satisfies_the_protocol(self):
+        class InMemoryStore:
+            async def is_enabled(self, name: str, version: str) -> bool:
+                return True
+
+            async def enabled_versions(self, name: str, versions: list[str]) -> set[str]:
+                return set(versions)
+
+            async def set_enabled(self, name, version, enabled, *, actor_id, reason=None) -> None:
+                pass
+
+            async def describe(self, name: str, version: str) -> LifecycleState:
+                return LifecycleState(capability_name=name, capability_version=version, enabled=True)
+
+        assert isinstance(InMemoryStore(), LifecycleStore)
+
+    def test_describe_represents_no_record_as_enabled_not_as_an_error(self):
+        """Matches is_enabled's contract: absence of a persisted row means enabled, not unknown."""
+        state = LifecycleState(capability_name="test.echo", capability_version="1.0.0", enabled=True)
+
+        assert state.updated_by is None
+        assert state.reason is None
+        assert state.enabled is True
+
+    def test_actor_id_is_required_on_set_enabled_not_optional(self):
+        """A platform-wide toggle with no identified actor is an admin action with no accountable
+        owner — the exact gap a durable audit trail exists to close."""
+        import inspect
+
+        parameters = inspect.signature(LifecycleStore.set_enabled).parameters
+
+        assert parameters["actor_id"].kind == inspect.Parameter.KEYWORD_ONLY
+        assert parameters["actor_id"].default is inspect.Parameter.empty

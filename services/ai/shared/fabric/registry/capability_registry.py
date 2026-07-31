@@ -110,7 +110,35 @@ class CapabilityRegistry:
             raise CapabilityNotFound(
                 f"No capability named {name!r}. Available: {sorted(self.names()) or 'none'}.", name=name
             )
+        return self._pick_by_stability_tier(candidates)
 
+    def resolve_among(self, name: str, allowed_versions: set[str]) -> Capability:
+        """The same unversioned "prefer stable, then non-deprecated, then anything" selection as
+        `resolve(name)`, restricted to a caller-supplied subset of that name's registered versions.
+
+        This exists for exactly one reason: administrative disabling (`CapabilityHost`'s
+        `LifecycleStore` check) must not be reimplemented as a second, competing selection policy.
+        The registry stays pure — no Postgres, no knowledge that "disabled" exists at all, per
+        ADR-001 — while `CapabilityHost` computes which versions are currently enabled (real I/O,
+        a host-layer concern) and hands the *result* in here as plain data. The picking logic
+        itself is identical either way, because it's the same method underneath.
+
+        Raises `CapabilityNotFound` if `allowed_versions` is empty or names nothing registered —
+        "every version of this capability is disabled" and "this capability doesn't exist" are
+        deliberately not distinguished at this layer; the host adds that context (see
+        `CapabilityDisabled`'s message) before this ever reaches a caller.
+        """
+        candidates = [
+            c for (n, v), c in self._by_key.items() if n == name and v in allowed_versions
+        ]
+        if not candidates:
+            raise CapabilityNotFound(
+                f"No enabled version of {name!r} among {sorted(allowed_versions) or 'none'}.", name=name
+            )
+        return self._pick_by_stability_tier(candidates)
+
+    @staticmethod
+    def _pick_by_stability_tier(candidates: list[Capability]) -> Capability:
         for predicate in (
             lambda d: d.stability is Stability.STABLE,
             lambda d: d.stability is not Stability.DEPRECATED,

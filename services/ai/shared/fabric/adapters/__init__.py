@@ -12,10 +12,12 @@ from shared.fabric.adapters.events import (
     LoggingEventPublisher,
     NullEventPublisher,
 )
+from shared.fabric.adapters.lifecycle import NullLifecycleStore
 
 __all__ = [
     "DEFAULT_STREAM_NAME",
     "JetStreamEventPublisher",
     "LoggingEventPublisher",
     "NullEventPublisher",
+    "NullLifecycleStore",
 ]

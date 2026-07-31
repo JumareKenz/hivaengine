@@ -15,10 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session
 from app.governance.audit import AuditRepository
+from app.repositories.capability_state_repo import CapabilityStateRepository
 from app.repositories.connection_repo import ConnectionRepository
 from app.repositories.tenant_repo import TenantRepository
 from app.tools.connectors.credential_resolver import ConnectionCredentialResolver
-from shared.fabric.ports import AuditRecord, ResolvedSecret
+from shared.fabric.ports import AuditRecord, LifecycleState, ResolvedSecret
 
 logger = logging.getLogger("hiva.fabric.adapters")
 
@@ -178,3 +179,57 @@ class ConnectionSecretResolver:
             return ResolvedSecret()
 
         return ResolvedSecret(secret=resolved.secret, config=resolved.config)
+
+
+class PostgresLifecycleStore:
+    """Satisfies `LifecycleStore` using the `capability_states` table.
+
+    Every method opens and commits its own short-lived session, matching `ConnectionSecretResolver`
+    and `PostgresAuditSink`'s existing pattern — `is_enabled` is checked on every invocation, from
+    inside `CapabilityHost.invoke`, before a request-scoped session may even exist for a non-HTTP
+    caller, so requiring one be threaded in isn't an option.
+
+    Deliberately NOT mirrored into the tenant-scoped `audit_events` hash chain. That chain's schema
+    (`AuditRecord.tenant_id`, resolved by `PostgresAuditSink` via
+    `TenantRepository.get_or_create_by_chatbot_platform_org_id`) assumes every audited action
+    belongs to exactly one real tenant — a platform-wide admin action, by definition, does not.
+    Forcing one through with a sentinel `tenant_id` like `"platform"` would silently create a fake
+    row in the `tenants` table via that repository's real get-or-create behavior, corrupting a
+    table meant only for real chatbot_platform orgs — worse than the gap it would be papering over.
+    `capability_states.updated_by`/`.reason`/`.updated_at` is the actual, honest durable record of
+    who changed what and why for this class of action; it does not pretend to be hash-chained.
+    """
+
+    async def is_enabled(self, name: str, version: str) -> bool:
+        async with async_session() as session:
+            state = await CapabilityStateRepository(session).get(name, version)
+        return state is None or state.enabled  # no record => enabled; see lifecycle.py's docstring
+
+    async def enabled_versions(self, name: str, versions: list[str]) -> set[str]:
+        async with async_session() as session:
+            disabled = await CapabilityStateRepository(session).disabled_versions(name)
+        return set(versions) - disabled
+
+    async def set_enabled(
+        self, name: str, version: str, enabled: bool, *, actor_id: str, reason: str | None = None
+    ) -> None:
+        async with async_session() as session:
+            await CapabilityStateRepository(session).set_enabled(
+                name, version, enabled, actor_id=actor_id, reason=reason
+            )
+            await session.commit()
+
+    async def describe(self, name: str, version: str) -> LifecycleState:
+        async with async_session() as session:
+            state = await CapabilityStateRepository(session).get(name, version)
+
+        if state is None:
+            return LifecycleState(capability_name=name, capability_version=version, enabled=True)
+
+        return LifecycleState(
+            capability_name=state.capability_name,
+            capability_version=state.capability_version,
+            enabled=state.enabled,
+            updated_by=state.updated_by,
+            reason=state.reason,
+        )

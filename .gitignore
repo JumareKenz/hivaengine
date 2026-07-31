@@ -44,7 +44,16 @@ Thumbs.db
 *.bin
 *.safetensors
 *.onnx
-models/
+# Anchored to repo root: an unanchored `models/` matches at any depth, which was silently
+# catching every service's `app/models/` ORM package (admin_chat, chatbot_platform, super_admin,
+# orchestrator) — real application source code, never binary weights — and none of the four have
+# ever been version-controlled as a result. Found while trying to commit
+# orchestrator/app/models/capability_state.py. This anchor fixes the rule for all four equally
+# (the bug applied equally to each), but only the orchestrator's directory is actually `git add`ed
+# in the commit that introduces this fix — in scope for this change. The other three services'
+# now-untracked-but-no-longer-ignored app/models/ are left for an explicit follow-up decision,
+# not silently swept into this commit via a broad `git add`.
+/models/
 
 # ChromaDB
 chroma.sqlite3

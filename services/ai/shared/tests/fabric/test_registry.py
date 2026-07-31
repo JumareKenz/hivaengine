@@ -161,3 +161,64 @@ class TestCatalog:
         registry.register(make_capability("test.echo", "2.0.0"))
 
         assert registry.names() == ["test.echo"]
+
+
+class TestResolveAmong:
+    """resolve_among exists for exactly one reason: CapabilityHost's administrative-disabling
+    check must not become a second, competing selection policy alongside resolve()'s. These tests
+    pin that both apply the identical "prefer stable, then non-deprecated, then anything" tiering
+    — resolve_among is just resolve() with the candidate pool pre-filtered."""
+
+    def test_applies_the_same_stable_preference_within_the_allowed_set(self, registry):
+        registry.register(make_capability("test.echo", "1.0.0", stability=Stability.STABLE))
+        registry.register(make_capability("test.echo", "2.0.0", stability=Stability.STABLE))
+        registry.register(make_capability("test.echo", "3.0.0", stability=Stability.EXPERIMENTAL))
+
+        resolved = registry.resolve_among("test.echo", {"1.0.0", "2.0.0", "3.0.0"})
+
+        assert resolved.descriptor.version == "2.0.0"  # highest stable, exactly as resolve() picks
+
+    def test_this_is_the_actual_rollback_mechanism(self, registry):
+        """The scenario that matters: v2 was the default (highest stable) and got disabled. An
+        admin's "rollback" action computes the allowed set as everything except v2 — resolve_among
+        must pick v1, proving an unpinned caller really does fall back, not just get rejected."""
+        registry.register(make_capability("test.echo", "1.0.0", stability=Stability.STABLE))
+        registry.register(make_capability("test.echo", "2.0.0", stability=Stability.STABLE))
+        assert registry.resolve("test.echo").descriptor.version == "2.0.0"  # confirms v2 was the default
+
+        resolved = registry.resolve_among("test.echo", {"1.0.0"})  # v2 excluded, as if disabled
+
+        assert resolved.descriptor.version == "1.0.0"
+
+    def test_an_empty_allowed_set_is_not_found_not_a_crash(self, registry):
+        """The "every version is disabled" case — CapabilityHost turns this into a typed
+        CapabilityDisabled with a clearer message, but the registry itself just reports not-found
+        for the (name, empty-set) it was actually asked to resolve."""
+        registry.register(make_capability("test.echo", "1.0.0"))
+
+        with pytest.raises(CapabilityNotFound):
+            registry.resolve_among("test.echo", set())
+
+    def test_an_allowed_set_naming_only_unregistered_versions_is_not_found(self, registry):
+        registry.register(make_capability("test.echo", "1.0.0"))
+
+        with pytest.raises(CapabilityNotFound):
+            registry.resolve_among("test.echo", {"9.9.9"})
+
+    def test_falls_back_to_non_deprecated_within_the_allowed_set_when_nothing_stable_qualifies(self, registry):
+        registry.register(make_capability("test.echo", "1.0.0", stability=Stability.DEPRECATED))
+        registry.register(make_capability("test.echo", "2.0.0", stability=Stability.BETA))
+
+        resolved = registry.resolve_among("test.echo", {"1.0.0", "2.0.0"})
+
+        assert resolved.descriptor.version == "2.0.0"
+
+    def test_does_not_leak_versions_of_a_different_name(self, registry):
+        """The allowed set is caller-supplied version strings, not scoped to a name by
+        construction — confirms filtering is genuinely by (name, version), not by version alone."""
+        registry.register(make_capability("a.one", "1.0.0"))
+        registry.register(make_capability("b.two", "1.0.0"))
+
+        resolved = registry.resolve_among("a.one", {"1.0.0"})
+
+        assert resolved.descriptor.name == "a.one"

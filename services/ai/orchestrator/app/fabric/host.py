@@ -25,12 +25,14 @@ import time
 from typing import Any
 
 from shared.auth.models import RoleHierarchy
+from shared.fabric.adapters import NullLifecycleStore
 from shared.fabric.context import bind_context
 from shared.fabric.contracts import (
     ApprovalRequired,
     Capability,
     CapabilityContext,
     CapabilityDescriptor,
+    CapabilityDisabled,
     CapabilityError,
     CapabilityExecutionFailed,
     CapabilityHealth,
@@ -41,7 +43,15 @@ from shared.fabric.contracts import (
     InvalidCapabilityInput,
     PermissionDenied,
 )
-from shared.fabric.ports import AuditRecord, AuditSink, EventPublisher, EventType, PlatformEvent
+from shared.fabric.ports import (
+    AuditRecord,
+    AuditSink,
+    EventPublisher,
+    EventType,
+    LifecycleState,
+    LifecycleStore,
+    PlatformEvent,
+)
 from shared.fabric.registry import CapabilityRegistry
 
 logger = logging.getLogger("hiva.fabric.host")
@@ -90,10 +100,15 @@ class CapabilityHost:
         registry: CapabilityRegistry,
         audit_sink: AuditSink | None,
         events: EventPublisher,
+        lifecycle: LifecycleStore | None = None,
     ) -> None:
         self._registry = registry
         self._audit = audit_sink
         self._events = events
+        # Defaults to "everything enabled" (NullLifecycleStore), not None + a branch scattered
+        # through invoke() — matches events' NullEventPublisher precedent: a host that hasn't
+        # wired up admin lifecycle management behaves exactly as it did before the feature existed.
+        self._lifecycle = lifecycle or NullLifecycleStore()
 
     def _require_audit(self) -> AuditSink:
         """`audit_sink` is optional only so read-only surfaces (the diagnostics sweep) can be built
@@ -132,6 +147,79 @@ class CapabilityHost:
             )
         return descriptor
 
+    async def is_enabled(self, name: str, version: str | None = None) -> bool:
+        """Thin pass-through for a route building a catalogue/describe response that wants to show
+        admin-disabled state. Resolves the exact version the same way `invoke()` would (explicit
+        pin, else highest-stable), so what a caller sees here always matches what `invoke()` would
+        actually do — never a separate, potentially-stale answer."""
+        descriptor = self._registry.describe(name, version)
+        return await self._lifecycle.is_enabled(descriptor.name, descriptor.version)
+
+    async def resolves_to(self, name: str) -> str | None:
+        """Which version an unpinned invocation of `name` resolves to right now — the *real*
+        answer, accounting for administrative disabling via the same `_resolve_unpinned` path
+        `invoke()` uses, not a lifecycle-blind guess. Used by the admin lifecycle routes to report
+        "here is what an unpinned caller gets now" immediately after a toggle, which is the entire
+        point of exposing this: after disabling a broken v2, an operator needs to know whether
+        callers actually fell back to v1 or whether nothing is left enabled at all.
+
+        Deliberately unauthenticated: an admin administering a capability isn't necessarily
+        authorized to invoke it under its own tenant-facing `required_roles`, and reporting this
+        must not be blocked by that unrelated permission model. Returns None if nothing enabled
+        remains (or the name isn't registered) rather than raising — a route reporting this is
+        building a status summary, not performing an invocation that should fail.
+        """
+        try:
+            _, descriptor = await self._resolve_unpinned(name)
+        except CapabilityError:
+            return None
+        return descriptor.version
+
+    async def _resolve_unpinned(self, name: str) -> tuple[Capability, CapabilityDescriptor]:
+        """The unpinned-resolution path, shared by `invoke()` and `resolves_to()` so they can never
+        disagree about which version an unpinned caller actually gets.
+
+        Two-tier lookup, in order of cost: first ask whether the version `resolve(name)` would
+        pick anyway is enabled (one cheap point check — the overwhelmingly common case, since most
+        capabilities have nothing disabled). Only when that version turns out to be disabled does
+        this fall back to the bulk `enabled_versions` query and `CapabilityRegistry.resolve_among`
+        — one extra round trip, paid only in the rare case an operator has actually disabled
+        something. Raises `CapabilityNotFound` (unregistered) or `CapabilityDisabled` (registered,
+        but every version is currently disabled) — the caller decides how to present either.
+        """
+        default_descriptor = self._registry.resolve(name).descriptor  # CapabilityNotFound if unknown
+        if await self._lifecycle.is_enabled(name, default_descriptor.version):
+            return self._registry.resolve(name, default_descriptor.version), default_descriptor
+
+        all_versions = self._registry.versions_of(name)
+        enabled = await self._lifecycle.enabled_versions(name, all_versions)
+        if not enabled:
+            raise CapabilityDisabled(
+                f"Every registered version of {name!r} is currently administratively disabled.",
+                capability=name,
+            )
+        capability = self._registry.resolve_among(name, enabled)
+        return capability, capability.descriptor
+
+    async def lifecycle_state(self, name: str, version: str | None = None) -> LifecycleState:
+        """The full admin record (who last changed it, why) — what the admin API's
+        enable/disable/rollback routes return after acting, so an operator gets confirmation
+        without a second query."""
+        descriptor = self._registry.describe(name, version)
+        return await self._lifecycle.describe(descriptor.name, descriptor.version)
+
+    async def set_enabled(
+        self, name: str, version: str | None, enabled: bool, *, actor_id: str, reason: str | None = None
+    ) -> LifecycleState:
+        """The admin mutation itself. Resolves `version` the same way every other lookup does, so
+        "disable the current default" (no explicit version) does what an operator expects rather
+        than requiring them to already know which version is live."""
+        descriptor = self._registry.describe(name, version)
+        await self._lifecycle.set_enabled(
+            descriptor.name, descriptor.version, enabled, actor_id=actor_id, reason=reason
+        )
+        return await self._lifecycle.describe(descriptor.name, descriptor.version)
+
     async def invoke(
         self,
         name: str,
@@ -140,13 +228,44 @@ class CapabilityHost:
         *,
         version: str | None = None,
     ) -> CapabilityResult:
-        capability: Capability = self._registry.resolve(name, version)
-        descriptor = capability.descriptor
+        if version is not None:
+            # Pinned: resolve exactly what was asked for, with no fallback — a caller who named an
+            # exact version and gets a disabled one should be told that plainly, not silently
+            # redirected to a different version they didn't ask for.
+            capability: Capability = self._registry.resolve(name, version)
+            descriptor = capability.descriptor
+        else:
+            # Unpinned: pick the best *enabled* version, not just the best version — see
+            # _resolve_unpinned's docstring for why this can't be "resolve, then check" the way
+            # the pinned branch is (which version's `required_roles` to authorize against is
+            # itself part of what "resolve" has to decide here).
+            capability, descriptor = await self._resolve_unpinned(name)
 
         if not is_authorized(descriptor, ctx.roles):
             raise PermissionDenied(
                 f"This token's roles do not permit {descriptor.qualified_name}.",
                 required_roles=descriptor.permissions.required_roles,
+            )
+
+        # Only reachable here for a PINNED request to a disabled version: the unpinned branch
+        # above already guarantees an enabled result (_resolve_unpinned raises CapabilityDisabled
+        # itself when nothing enabled remains), so re-checking here would be a redundant round
+        # trip on every unpinned invocation — the overwhelmingly common case.
+        #
+        # Still before `_record_invoked` below, same as the authorization check above it — per
+        # this module's opening docstring, "resolve, authorize, validate — all before anything is
+        # recorded. A request that was never going to run should not leave an 'invoked' row
+        # implying it did." Disabled joins PermissionDenied/ApprovalRequired/InvalidCapabilityInput
+        # in that category; only a genuine execution attempt (the `capability.execute()` call
+        # itself failing or timing out) produces an audit pair.
+        if version is not None and not await self._lifecycle.is_enabled(descriptor.name, descriptor.version):
+            state = await self._lifecycle.describe(descriptor.name, descriptor.version)
+            raise CapabilityDisabled(
+                f"{descriptor.qualified_name} has been administratively disabled"
+                + (f": {state.reason}" if state.reason else "."),
+                capability=descriptor.name,
+                version=descriptor.version,
+                updated_by=state.updated_by,
             )
 
         if descriptor.permissions.requires_approval:

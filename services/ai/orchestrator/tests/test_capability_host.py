@@ -19,6 +19,7 @@ from shared.fabric.contracts import (
     ApprovalRequired,
     CapabilityContext,
     CapabilityDescriptor,
+    CapabilityDisabled,
     CapabilityExecutionFailed,
     CapabilityHealth,
     CapabilityPermissions,
@@ -131,15 +132,52 @@ class FakeEventPublisher:
         return [e.type for e in self.events]
 
 
-def build(capability=None, *, audit=None, events=None, descriptor=None):
+class FakeLifecycleStore:
+    """In-memory LifecycleStore. `disabled` is a set of (name, version) tuples — deliberately the
+    simplest possible representation of "no record = enabled", matching the real port's contract."""
+
+    def __init__(self) -> None:
+        self.disabled: set[tuple[str, str]] = set()
+        self.records: list[dict] = []
+
+    async def is_enabled(self, name: str, version: str) -> bool:
+        return (name, version) not in self.disabled
+
+    async def enabled_versions(self, name: str, versions: list[str]) -> set[str]:
+        return {v for v in versions if (name, v) not in self.disabled}
+
+    async def set_enabled(self, name, version, enabled, *, actor_id, reason=None) -> None:
+        self.records.append({"name": name, "version": version, "enabled": enabled, "actor_id": actor_id, "reason": reason})
+        if enabled:
+            self.disabled.discard((name, version))
+        else:
+            self.disabled.add((name, version))
+
+    async def describe(self, name: str, version: str):
+        from shared.fabric.ports import LifecycleState
+
+        matching = [r for r in self.records if r["name"] == name and r["version"] == version]
+        if not matching:
+            return LifecycleState(capability_name=name, capability_version=version, enabled=True)
+        last = matching[-1]
+        return LifecycleState(
+            capability_name=name, capability_version=version, enabled=last["enabled"],
+            updated_by=last["actor_id"], reason=last["reason"],
+        )
+
+
+def build(capability=None, *, audit=None, events=None, descriptor=None, lifecycle=None, extra=()):
     capability = capability or EchoCapability()
     if descriptor is not None:
         capability.descriptor = descriptor
     registry = CapabilityRegistry()
     registry.register(capability)
+    for extra_capability in extra:
+        registry.register(extra_capability)
     audit = audit if audit is not None else FakeAuditSink()
     events = events if events is not None else FakeEventPublisher()
-    return CapabilityHost(registry=registry, audit_sink=audit, events=events), capability, audit, events
+    host = CapabilityHost(registry=registry, audit_sink=audit, events=events, lifecycle=lifecycle)
+    return host, capability, audit, events
 
 
 @pytest.fixture
@@ -475,3 +513,163 @@ class TestTimeoutEnforcement:
 
         assert "None" not in exc.value.message
         assert exc.value.details["timeout_seconds"] is None
+
+
+class TestLifecycleManagement:
+    """The correctness property that matters most here: disabling the default version of an
+    unpinned capability must genuinely fall back to the next-best enabled version — not merely
+    start rejecting every unpinned caller. That fallback was a real bug caught by writing these
+    tests: CapabilityRegistry.resolve() has no idea "disabled" exists (kept pure, no Postgres,
+    per ADR-001), so without CapabilityHost explicitly computing the enabled set and calling
+    resolve_among, "rollback" would have silently done nothing but reject everyone."""
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_pinned_version_is_refused(self, ctx):
+        lifecycle = FakeLifecycleStore()
+        host, capability, audit, events = build(lifecycle=lifecycle)
+        await lifecycle.set_enabled("test.echo", "1.0.0", False, actor_id="admin-1", reason="bad release")
+
+        with pytest.raises(CapabilityDisabled, match="bad release"):
+            await host.invoke(
+                "test.echo", CapabilityRequest(payload={"message": "x"}), ctx, version="1.0.0"
+            )
+
+        assert capability.received == []  # never reached
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_default_falls_back_to_the_next_enabled_version_for_unpinned_calls(self, ctx):
+        """The actual rollback mechanism, exercised end to end through CapabilityHost.invoke —
+        not just at the registry level (test_registry.py covers that in isolation)."""
+        v1 = EchoCapability()
+        v1.descriptor = _descriptor(name="test.echo", version="1.0.0", stability=Stability.STABLE)
+        v2 = EchoCapability()
+        v2.descriptor = _descriptor(name="test.echo", version="2.0.0", stability=Stability.STABLE)
+        lifecycle = FakeLifecycleStore()
+        host, _, _, _ = build(v2, extra=[v1], lifecycle=lifecycle)
+
+        # Confirm v2 really is the default before disabling it, so the fallback assertion means
+        # something.
+        pre_disable = await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+        assert pre_disable.version == "2.0.0"
+
+        await lifecycle.set_enabled("test.echo", "2.0.0", False, actor_id="admin-1", reason="broken")
+        result = await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert result.success is True
+        assert result.version == "1.0.0"  # genuinely fell back, not just avoided v2
+        assert len(v1.received) == 1  # v1 was actually reached, post-disable
+        assert len(v2.received) == 1  # v2's only call was the pre-disable check; none after
+
+    @pytest.mark.asyncio
+    async def test_every_version_disabled_is_reported_distinctly_not_as_not_found(self, ctx):
+        v1 = EchoCapability()
+        v1.descriptor = _descriptor(name="test.echo", version="1.0.0")
+        v2 = EchoCapability()
+        v2.descriptor = _descriptor(name="test.echo", version="2.0.0")
+        lifecycle = FakeLifecycleStore()
+        host, _, _, _ = build(v2, extra=[v1], lifecycle=lifecycle)
+        await lifecycle.set_enabled("test.echo", "1.0.0", False, actor_id="a", reason=None)
+        await lifecycle.set_enabled("test.echo", "2.0.0", False, actor_id="a", reason=None)
+
+        with pytest.raises(CapabilityDisabled, match="[Ee]very registered version"):
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+
+    @pytest.mark.asyncio
+    async def test_disabled_takes_precedence_over_requires_approval(self, ctx):
+        """A capability that is both approval-gated and administratively disabled must report
+        "disabled" — an operator's kill switch is the more fundamental block."""
+        lifecycle = FakeLifecycleStore()
+        descriptor = _descriptor(requires_approval=True, mutating=True)
+        host, _, _, _ = build(descriptor=descriptor, lifecycle=lifecycle)
+        await lifecycle.set_enabled("test.echo", "1.0.0", False, actor_id="a")
+
+        with pytest.raises(CapabilityDisabled):
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx, version="1.0.0")
+
+    @pytest.mark.asyncio
+    async def test_disabled_leaves_no_audit_row_same_as_permissiondenied(self, ctx):
+        """Disabled is a pre-execution rejection, exactly like PermissionDenied/ApprovalRequired/
+        InvalidCapabilityInput (see TestAuthorization.test_invoke_refuses_and_records_nothing) —
+        it is caught before _record_invoked, per this module's stated design: "a request that was
+        never going to run should not leave an 'invoked' row implying it did." Only a genuine
+        execution attempt produces an audit pair."""
+        lifecycle = FakeLifecycleStore()
+        host, _, audit, events = build(lifecycle=lifecycle)
+        await lifecycle.set_enabled("test.echo", "1.0.0", False, actor_id="a")
+
+        with pytest.raises(CapabilityDisabled):
+            await host.invoke(
+                "test.echo", CapabilityRequest(payload={"message": "x"}), ctx, version="1.0.0"
+            )
+
+        assert audit.records == []
+        assert events.events == []
+
+    @pytest.mark.asyncio
+    async def test_no_lifecycle_store_means_everything_is_always_enabled(self, ctx):
+        """The default (NullLifecycleStore) — a host that hasn't wired up admin lifecycle
+        management behaves exactly as it did before the feature existed."""
+        host, _, _, _ = build()  # no lifecycle= passed
+
+        result = await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert result.success is True
+
+    @pytest.mark.asyncio
+    async def test_set_enabled_returns_the_full_state_for_the_caller_to_report(self):
+        lifecycle = FakeLifecycleStore()
+        host, _, _, _ = build(lifecycle=lifecycle)
+
+        state = await host.set_enabled("test.echo", "1.0.0", False, actor_id="admin-1", reason="incident-42")
+
+        assert state.enabled is False
+        assert state.updated_by == "admin-1"
+        assert state.reason == "incident-42"
+
+    @pytest.mark.asyncio
+    async def test_resolves_to_reports_the_real_post_disable_fallback(self):
+        v1 = EchoCapability()
+        v1.descriptor = _descriptor(name="test.echo", version="1.0.0", stability=Stability.STABLE)
+        v2 = EchoCapability()
+        v2.descriptor = _descriptor(name="test.echo", version="2.0.0", stability=Stability.STABLE)
+        lifecycle = FakeLifecycleStore()
+        host, _, _, _ = build(v2, extra=[v1], lifecycle=lifecycle)
+
+        assert await host.resolves_to("test.echo") == "2.0.0"
+        await lifecycle.set_enabled("test.echo", "2.0.0", False, actor_id="a")
+        assert await host.resolves_to("test.echo") == "1.0.0"
+
+    @pytest.mark.asyncio
+    async def test_resolves_to_is_none_when_nothing_enabled_remains(self):
+        lifecycle = FakeLifecycleStore()
+        host, _, _, _ = build(lifecycle=lifecycle)
+        await lifecycle.set_enabled("test.echo", "1.0.0", False, actor_id="a")
+
+        assert await host.resolves_to("test.echo") is None
+
+    @pytest.mark.asyncio
+    async def test_resolves_to_is_none_for_an_unregistered_name(self):
+        host, _, _, _ = build()
+
+        assert await host.resolves_to("nope.missing") is None
+
+    @pytest.mark.asyncio
+    async def test_the_common_case_costs_one_cheap_check_not_a_bulk_query(self, ctx):
+        """Most capabilities have nothing disabled, ever — the two-tier lookup in
+        _resolve_unpinned must not pay the bulk enabled_versions cost on every unpinned
+        invocation, only when the cheap point check actually finds something disabled."""
+        class CountingLifecycleStore(FakeLifecycleStore):
+            def __init__(self):
+                super().__init__()
+                self.bulk_calls = 0
+
+            async def enabled_versions(self, name, versions):
+                self.bulk_calls += 1
+                return await super().enabled_versions(name, versions)
+
+        lifecycle = CountingLifecycleStore()
+        host, _, _, _ = build(lifecycle=lifecycle)
+
+        await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert lifecycle.bulk_calls == 0
