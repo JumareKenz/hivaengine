@@ -19,6 +19,7 @@ from app.graph.build import _msgpack_allowlist_for, build_graph, set_orchestrato
 from shared.fabric.adapters import JetStreamEventPublisher
 from shared.fabric.context import CorrelationIdMiddleware
 from shared.fabric.observability import configure_logging, configure_tracing, instrument_fastapi
+from shared.middleware.error_handling import register_error_handlers
 
 # Configured at import time, before anything logs. Every line then carries correlation_id/tenant_id/
 # trace_id without the call site passing them (shared/fabric/observability/logging.py).
@@ -75,6 +76,13 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+# RC1 review (docs/platform/RC1-REVIEW.md §1): the capability API (app/api/v2/capabilities.py's
+# `_http_error`) already emits this {"code", "message", "details"} shape for every capability
+# error — this registers the same shape as the fallback for every other route (conversations,
+# connections) and for genuinely unhandled exceptions, so nothing in this service ever answers
+# with an unshaped error.
+register_error_handlers(app)
 
 app.add_middleware(
     CORSMiddleware,

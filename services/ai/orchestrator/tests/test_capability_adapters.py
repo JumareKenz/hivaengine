@@ -331,12 +331,30 @@ class TestOrchestratorCatalogue:
         construction time, only at query time."""
         registry = build_capability_registry()
 
+        # Exact pin on purpose: additions must be deliberate (Phase 2A added the claims.*
+        # family; Phase 2 added the revenue_integrity.* composite, the knowledge.* family, the
+        # reporting.* family, and the data.schema*/research.schema family), and a capability
+        # silently vanishing from the catalogue is a bug.
         assert registry.names() == [
             "claimify.vet_claim",
+            "claims.anomaly",
+            "claims.drug_safety",
+            "claims.eligibility",
+            "claims.financial_impact",
+            "claims.price_integrity",
+            "claims.quality_score",
+            "claims.validate",
             "data.query",
             "data.query_dhis2",
             "data.query_rest_api",
+            "data.schema",
+            "data.schema_dhis2",
+            "data.schema_rest_api",
+            "knowledge.answer",
+            "reporting.render",
             "research.query",
+            "research.schema",
+            "revenue_integrity.assess_claim",
         ]
         assert registry.resolve("data.query").connector_type == "universal_sql"
         assert registry.resolve("research.query").connector_type == "documents"

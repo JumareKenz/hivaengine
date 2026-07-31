@@ -24,6 +24,7 @@ from app.tools.connectors.base import Connector, ConnectorContext, ConnectorQuer
 from shared.fabric.contracts import (
     CapabilityContext,
     CapabilityDescriptor,
+    CapabilityDomain,
     CapabilityHealth,
     CapabilityPermissions,
     CapabilityRequest,
@@ -80,6 +81,9 @@ class ConnectorCapability:
         tags: list[str] | None = None,
         tenant_resolver: Callable[[str], Awaitable[str | None]] | None = None,
         connection_type_resolver: Callable[[str], Awaitable[str | None]] | None = None,
+        domain: CapabilityDomain | None = None,
+        supported_healthcare_domains: list[str] | None = None,
+        documentation: str | None = None,
     ) -> None:
         self._connector = connector
         # Both injected so this adapter can be exercised without a database. The default is the
@@ -102,6 +106,9 @@ class ConnectorCapability:
             ),
             tags=tags or [connector.connector_type],
             owner="hiva-orchestrator",
+            domain=domain,
+            supported_healthcare_domains=supported_healthcare_domains or [],
+            documentation=documentation,
             # Every ConnectorCapability wraps exactly one connector, so this is always a
             # single-element list — never invented or widened by hand, so it can't drift from
             # what the wrapped connector actually is.

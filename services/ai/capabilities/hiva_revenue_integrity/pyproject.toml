@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiva-revenue-integrity"
+version = "0.1.0"
+description = "HIVA Revenue Integrity capability family (revenue_integrity.*) — orchestrating compositions over claims.*, cdi.*, reporting.* through the Intelligence Fabric"
+requires-python = ">=3.11"
+# `shared.fabric` is host-provided (see hiva-claims-intelligence's pyproject for the reasoning).
+dependencies = ["pydantic>=2.5"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+# No entry point: the composite needs the host's CapabilityInvoker injected (ADR-008), so the
+# orchestrator registers it explicitly in app/fabric/registry.py.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

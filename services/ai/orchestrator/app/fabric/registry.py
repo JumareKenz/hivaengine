@@ -15,12 +15,13 @@ conversational surface disagreeing about a tenant's configuration because they w
 import logging
 
 from app.tools.registry import ConnectorRegistry, build_default_connector_registry
-from shared.fabric.contracts import Stability
+from shared.fabric.contracts import CapabilityDomain, Stability
 from shared.fabric.registry import CapabilityRegistry, discover_capabilities
 
 from app.fabric.adapters import ConnectionSecretResolver
 from app.fabric.claimify import ClaimifyCapability
 from app.fabric.connector_capability import ConnectorCapability
+from app.fabric.schema_capability import SchemaCapability
 
 logger = logging.getLogger("hiva.fabric.registry")
 
@@ -52,6 +53,9 @@ def register_connector_capabilities(
                 ),
                 "category": "data",
                 "stability": Stability.BETA,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["analytics", "health_information_exchange"],
+                "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
             },
         ),
         (
@@ -65,6 +69,9 @@ def register_connector_capabilities(
                 ),
                 "category": "data",
                 "stability": Stability.BETA,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["population_health", "health_information_exchange"],
+                "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
             },
         ),
         (
@@ -78,6 +85,9 @@ def register_connector_capabilities(
                 ),
                 "category": "research",
                 "stability": Stability.BETA,
+                "domain": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
+                "supported_healthcare_domains": ["clinical_knowledge_management"],
+                "documentation": "docs/platform/PHASE2.md §6 (Phase 2C — Knowledge Intelligence)",
             },
         ),
         (
@@ -91,6 +101,9 @@ def register_connector_capabilities(
                 ),
                 "category": "data",
                 "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["analytics"],
+                "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
             },
         ),
     ]
@@ -106,6 +119,100 @@ def register_connector_capabilities(
 
         capabilities.register(ConnectorCapability(connector, **descriptor_kwargs))
 
+    register_schema_capabilities(capabilities, connectors)
+
+
+def register_schema_capabilities(
+    capabilities: CapabilityRegistry, connectors: ConnectorRegistry
+) -> None:
+    """Phase 2E: every connector already implements `fetch_schema()`; this exposes it as an
+    invokable capability, one per existing query capability, over the SAME connector instances
+    (see `register_connector_capabilities` — one connection pool, one credential cache). No new
+    upstream calls: `universal_sql`'s `fetch_schema()` already hits the real, live
+    `GET /api/v2/platform/schema` route. See docs/platform/PHASE2.md §8.
+    """
+    specs = [
+        (
+            "universal_sql",
+            {
+                "name": "data.schema",
+                "title": "Describe structured data's schema",
+                "description": (
+                    "Structured schema snapshot (tables, columns, types, keys, row estimates) for "
+                    "the tenant's connected SQL or Mongo source — cache-first, backed by the same "
+                    "introspection data.query answers questions against."
+                ),
+                "category": "data",
+                "stability": Stability.BETA,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["analytics", "health_information_exchange"],
+                "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
+            },
+        ),
+        (
+            "dhis2",
+            {
+                "name": "data.schema_dhis2",
+                "title": "Describe DHIS2's schema",
+                "description": (
+                    "The semantic entities the DHIS2 connector understands (organisation units, "
+                    "data elements, periods). Live metadata enumeration is not wired at this "
+                    "layer yet — see the connector's own source for the honest boundary."
+                ),
+                "category": "data",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["population_health", "health_information_exchange"],
+                "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
+            },
+        ),
+        (
+            "documents",
+            {
+                "name": "research.schema",
+                "title": "Describe the document corpus",
+                "description": (
+                    "Identity of the tenant's document corpus (name, description) — no document-"
+                    "listing endpoint exists at chatbot_platform's public API layer, so this is "
+                    "best-effort corpus identity, not a document inventory."
+                ),
+                "category": "research",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
+                "supported_healthcare_domains": ["clinical_knowledge_management"],
+                "documentation": "docs/platform/PHASE2.md §6 (Phase 2C — Knowledge Intelligence)",
+            },
+        ),
+        (
+            "rest_api",
+            {
+                "name": "data.schema_rest_api",
+                "title": "Describe registered REST endpoints",
+                "description": (
+                    "The tenant's actually-registered REST API endpoints (name, method, path, "
+                    "params) that data.query_rest_api can translate natural-language questions "
+                    "against."
+                ),
+                "category": "data",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["analytics"],
+                "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
+            },
+        ),
+    ]
+
+    for connector_type, descriptor_kwargs in specs:
+        try:
+            connector = connectors.get(connector_type)
+        except KeyError:
+            logger.warning(
+                "Connector %r is not registered; skipping its schema capability.", connector_type
+            )
+            continue
+
+        capabilities.register(SchemaCapability(connector, **descriptor_kwargs))
+
 
 def register_cross_service_capabilities(capabilities: CapabilityRegistry) -> None:
     """Capabilities that live in another service and are reached over HTTP.
@@ -116,6 +223,112 @@ def register_cross_service_capabilities(capabilities: CapabilityRegistry) -> Non
     orchestrator at all.
     """
     capabilities.register(ClaimifyCapability(secrets=ConnectionSecretResolver()))
+    register_claims_intelligence(capabilities)
+    register_revenue_integrity(capabilities)
+    register_knowledge_intelligence(capabilities)
+    register_reporting(capabilities)
+
+
+def register_claims_intelligence(capabilities: CapabilityRegistry) -> None:
+    """The Phase 2A claims.* family (services/ai/capabilities/hiva_claims_intelligence).
+
+    Explicit registration with injected host ports rather than entry-point discovery, because the
+    family needs this host's SecretResolver — the ADR-008 pattern. `claimify.vet_claim` stays
+    registered above, untouched: existing callers keep their contract while `claims.validate`
+    supersedes it functionally.
+
+    Import failure is a configuration difference, not a fatal error (the package simply isn't
+    installed in this environment) — same posture as a missing connector above.
+    """
+    try:
+        from hiva_claims_intelligence import build_capabilities as build_claims_capabilities
+    except ImportError:
+        logger.warning("hiva-claims-intelligence is not installed; skipping the claims.* family.")
+        return
+
+    from app.core.config import settings
+
+    for capability in build_claims_capabilities(
+        ConnectionSecretResolver(),
+        chatbot_platform_base_url=settings.CHATBOT_PLATFORM_BASE_URL,
+    ):
+        capabilities.register(capability)
+
+
+def register_revenue_integrity(capabilities: CapabilityRegistry) -> None:
+    """The Phase 2 revenue_integrity.* family (services/ai/capabilities/hiva_revenue_integrity).
+
+    A composite capability: it never imports or holds another capability, it calls its declared
+    dependencies (all in the claims.* family) through an injected `CapabilityInvoker`
+    (`HostCapabilityInvoker`, app/fabric/adapters.py) — a real `CapabilityHost` per inner call, so
+    every composed invocation gets its own authorization/lifecycle/audit/event pass under the
+    original caller's context. See ADR-008.
+
+    Registered after `register_claims_intelligence` in source order, but that ordering is not a
+    correctness requirement: `build_capability_registry()` calls `validate_dependencies()` once
+    after every registration path (explicit + entry-point discovery) finishes, so the complete
+    graph is checked regardless of registration order — see the call site there.
+    """
+    try:
+        from hiva_revenue_integrity import build_capabilities as build_revenue_integrity_capabilities
+    except ImportError:
+        logger.warning(
+            "hiva-revenue-integrity is not installed; skipping the revenue_integrity.* family."
+        )
+        return
+
+    from app.fabric.adapters import HostCapabilityInvoker
+
+    for capability in build_revenue_integrity_capabilities(HostCapabilityInvoker()):
+        capabilities.register(capability)
+
+
+def register_knowledge_intelligence(capabilities: CapabilityRegistry) -> None:
+    """The Phase 2C knowledge.* family (services/ai/capabilities/hiva_knowledge).
+
+    Explicit registration for the same reason as claims: the family needs this host's
+    SecretResolver, so entry-point discovery (which instantiates with zero arguments) can't wire
+    it. Shares the existing `documents` connection credential with `research.query` — see the
+    package's module docstring.
+    """
+    try:
+        from hiva_knowledge import build_capabilities as build_knowledge_capabilities
+    except ImportError:
+        logger.warning("hiva-knowledge is not installed; skipping the knowledge.* family.")
+        return
+
+    from app.core.config import settings
+
+    for capability in build_knowledge_capabilities(
+        ConnectionSecretResolver(),
+        chatbot_platform_base_url=settings.CHATBOT_PLATFORM_BASE_URL,
+    ):
+        capabilities.register(capability)
+
+
+def register_reporting(capabilities: CapabilityRegistry) -> None:
+    """The Phase 2D reporting.* family (services/ai/capabilities/hiva_reporting).
+
+    No `SecretResolver` needed: `reporting.render`'s pdf/pptx paths forward the caller's own
+    bearer token to admin_chat's export route (which authorizes per-caller via the same RS256
+    JWT shape `shared.auth` already verifies), and its csv path calls no upstream at all. Still
+    registered explicitly, alongside its siblings, so the admin_chat base URL is configured in
+    one place rather than duplicated.
+
+    Does not expose report delivery (email) or scheduling — see PHASE2.md §7 for why: delivery
+    is mutating/approval-gated and reachable only through the conversational governance gate
+    (ADR-005), and scheduling is a larger surface deferred to a later increment.
+    """
+    try:
+        from hiva_reporting import build_capabilities as build_reporting_capabilities
+    except ImportError:
+        logger.warning("hiva-reporting is not installed; skipping the reporting.* family.")
+        return
+
+    from app.core.config import settings
+
+    for capability in build_reporting_capabilities(admin_chat_base_url=settings.ADMIN_CHAT_BASE_URL):
+        capabilities.register(capability)
 
 
 def build_capability_registry(connectors: ConnectorRegistry | None = None) -> CapabilityRegistry:
@@ -128,6 +341,15 @@ def build_capability_registry(connectors: ConnectorRegistry | None = None) -> Ca
     register_connector_capabilities(registry, connectors or build_default_connector_registry())
     register_cross_service_capabilities(registry)
     discover_capabilities(registry)
+
+    # Phase 1.5 built dependency validation but nothing called it: every capability up to Phase 2
+    # shipped with an empty `dependencies` list, so an unvalidated graph was trivially valid.
+    # revenue_integrity.assess_claim is the first capability to actually declare dependencies —
+    # this is the point at which "validated once after registration completes" (the contract's own
+    # docstring, shared/fabric/contracts/capability.py) has to become true rather than aspirational.
+    # A broken graph is a deployment bug; it must fail the host at startup, not surface as a
+    # confusing runtime error the first time someone invokes the composite.
+    registry.validate_dependencies()
 
     logger.info("Capability registry built with %d capabilities: %s", len(registry), registry.names())
     return registry

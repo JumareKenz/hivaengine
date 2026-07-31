@@ -1,0 +1,110 @@
+import base64
+
+import pytest
+
+from shared.fabric.contracts import (
+    Capability,
+    CapabilityContext,
+    CapabilityRequest,
+    CapabilityUnavailable,
+    InvalidCapabilityInput,
+    PermissionDenied,
+)
+from shared.fabric.registry import CapabilityRegistry
+
+from hiva_reporting import build_capabilities
+from hiva_reporting.capabilities import ReportingRenderCapability
+
+from tests.fixtures import FakeUpstream, status_error
+
+CTX_WITH_TOKEN = CapabilityContext(
+    tenant_id="tenant-1", roles=["org_viewer"], bearer_token="real.jwt.token"
+)
+CTX_NO_TOKEN = CapabilityContext(tenant_id="tenant-1", roles=["org_viewer"])
+
+
+def request_for(fmt: str, **overrides) -> CapabilityRequest:
+    payload = {
+        "title": "My Report",
+        "columns": ["a", "b"],
+        "data": [{"a": 1, "b": 2}],
+        "format": fmt,
+    }
+    payload.update(overrides)
+    return CapabilityRequest(payload=payload)
+
+
+async def test_csv_needs_no_bearer_token_and_no_upstream_call():
+    upstream = FakeUpstream()
+    cap = ReportingRenderCapability(upstream)
+    result = await cap.execute(request_for("csv"), CTX_NO_TOKEN)
+    assert result.success
+    assert result.output["format"] == "csv"
+    assert result.output["content_type"] == "text/csv"
+    assert upstream.calls == []
+    decoded = base64.b64decode(result.output["content_base64"]).decode()
+    assert "a,b" in decoded
+
+
+async def test_pdf_forwards_bearer_token_and_payload():
+    upstream = FakeUpstream(content=b"%PDF-real-bytes")
+    cap = ReportingRenderCapability(upstream)
+    result = await cap.execute(request_for("pdf", subtitle="Q3"), CTX_WITH_TOKEN)
+    assert result.success
+    assert result.output["format"] == "pdf"
+    assert result.output["content_type"] == "application/pdf"
+    assert result.output["filename"] == "My_Report.pdf"
+    assert base64.b64decode(result.output["content_base64"]) == b"%PDF-real-bytes"
+    call = upstream.calls[0]
+    assert call["kind"] == "pdf"
+    assert call["bearer_token"] == "real.jwt.token"
+    assert call["title"] == "My Report"
+    assert call["subtitle"] == "Q3"
+    assert call["columns"] == ["a", "b"]
+
+
+async def test_pptx_forwards_bearer_token():
+    upstream = FakeUpstream()
+    cap = ReportingRenderCapability(upstream)
+    result = await cap.execute(request_for("pptx"), CTX_WITH_TOKEN)
+    assert result.output["content_type"].endswith("presentationml.presentation")
+    assert upstream.calls[0]["kind"] == "pptx"
+
+
+async def test_pdf_without_bearer_token_is_permission_denied():
+    cap = ReportingRenderCapability(FakeUpstream())
+    with pytest.raises(PermissionDenied, match="bearer token"):
+        await cap.execute(request_for("pdf"), CTX_NO_TOKEN)
+
+
+async def test_unsupported_format_is_invalid_input_before_any_call():
+    upstream = FakeUpstream()
+    cap = ReportingRenderCapability(upstream)
+    with pytest.raises(InvalidCapabilityInput, match="Unsupported format"):
+        await cap.execute(request_for("docx"), CTX_WITH_TOKEN)
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(401, PermissionDenied), (403, PermissionDenied), (422, InvalidCapabilityInput), (500, CapabilityUnavailable)],
+)
+async def test_upstream_status_translation(status, expected):
+    cap = ReportingRenderCapability(FakeUpstream(error=status_error(status)))
+    with pytest.raises(expected):
+        await cap.execute(request_for("pdf"), CTX_WITH_TOKEN)
+
+
+def test_contract_registers_and_satisfies_protocol():
+    registry = CapabilityRegistry()
+    for capability in build_capabilities(admin_chat_base_url="http://127.0.0.1:8001"):
+        assert isinstance(capability, Capability)
+        registry.register(capability)
+    assert registry.names() == ["reporting.render"]
+    d = registry.describe("reporting.render", None)
+    assert d.permissions.mutating is False
+    assert d.permissions.required_roles == ["org_viewer"]
+    assert d.dependencies == []
+    dumped = d.model_dump(mode="json")
+    assert "format" in dumped["input_schema"]["properties"]
+    assert "content_base64" in dumped["output_schema"]["properties"]

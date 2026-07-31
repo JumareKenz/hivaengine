@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiva-reporting"
+version = "0.1.0"
+description = "HIVA Reporting & Analytics capability family (reporting.*) — render structured data as PDF/PPTX/CSV"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.5",
+    "httpx>=0.26",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+# No entry point: reporting.render forwards the caller's own bearer token (no SecretResolver
+# needed, unlike claims/knowledge) but is still registered explicitly alongside its siblings for
+# one base-URL configuration point — see the host's registry.py.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

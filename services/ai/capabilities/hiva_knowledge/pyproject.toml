@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiva-knowledge"
+version = "0.1.0"
+description = "HIVA Knowledge Intelligence capability family (knowledge.*) — typed RAG question answering over the platform's document retrieval engine"
+requires-python = ">=3.11"
+# `shared.fabric` is host-provided (see hiva-claims-intelligence's pyproject for the reasoning).
+dependencies = [
+    "pydantic>=2.5",
+    "httpx>=0.26",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+# No entry point: knowledge.answer needs the host's SecretResolver injected (ADR-008 pattern),
+# so registration happens explicitly in the host's registry.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiva-claims-intelligence"
+version = "0.1.0"
+description = "HIVA Claims Intelligence capability family (claims.*) — modular claims analysis over the platform's vetting engine"
+requires-python = ">=3.11"
+# `shared.fabric` is deliberately NOT listed: it is the host-provided platform layer
+# (services/ai/shared), put on sys.path by every HIVA host's bootstrap (see
+# orchestrator/app/core/bootstrap.py) and by this package's tests/conftest.py. Listing a
+# non-distribution path package here would be a lie pip can't satisfy.
+dependencies = [
+    "pydantic>=2.5",
+    "httpx>=0.26",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+# No `hiva.capabilities` entry point: every capability in this family needs the host's
+# SecretResolver injected, so registration happens explicitly in the host's registry
+# (orchestrator/app/fabric/registry.py) per ADR-008. The rule-pack entry-point group this
+# package *consumes* is "hiva.claims.rulepacks" — see rulepacks.py.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

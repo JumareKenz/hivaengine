@@ -405,6 +405,16 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# RC1 review (docs/platform/RC1-REVIEW.md §1): normalizes every other route's error response into
+# the same {"code", "message", "details"} shape orchestrator's capability API already uses,
+# without touching any of this service's existing `raise HTTPException(...)` call sites. Kept
+# below the RequestValidationError handler above — that one stays the more specific match for its
+# own exception type and fires first regardless of registration order (FastAPI/Starlette resolve
+# by exception-type MRO, not by the order handlers are registered).
+from shared.middleware.error_handling import register_error_handlers
+
+register_error_handlers(app)
+
 # ---------------------------------------------------------------------------
 # Chatbot Platform Proxy Middleware
 # ---------------------------------------------------------------------------

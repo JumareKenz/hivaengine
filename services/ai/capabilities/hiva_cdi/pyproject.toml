@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiva-cdi"
+version = "0.1.0"
+description = "HIVA Clinical Documentation Intelligence — protocol layer (cdi.*): swappable-backend contracts for terminology, clinical NLP, clinical rules and DRG grouping. No clinical content ships in this package; see docs/platform/PHASE2.md §5."
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.5"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+# No `hiva.capabilities` entry point: no CDI capability is registered until a real backend for
+# at least one protocol (terminology/nlp/rules/grouper) is installed. See §5 of PHASE2.md.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

@@ -18,16 +18,43 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.admin_auth import require_platform_admin
 from app.core.auth import get_current_user
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.graph_state import UserContext
 from app.fabric.adapters import PostgresAuditSink, PostgresLifecycleStore
 from app.fabric.host import CapabilityHost
 from app.fabric.registry import get_capability_registry
 from shared.fabric.contracts import CapabilityContext, CapabilityError, CapabilityRequest
+from shared.middleware.rate_limiting import RateLimitExceeded, RateLimiter
 
 logger = logging.getLogger("hiva.api.capabilities")
 
 router = APIRouter(prefix="/api/v2/capabilities", tags=["capabilities"])
+
+# RC1 review (docs/platform/RC1-REVIEW.md §1, finding #2): one bucket per (tenant, capability
+# name) — a runaway or malicious tenant is bounded per capability rather than able to exhaust one
+# shared quota by spreading calls across capability names, and one noisy capability doesn't burn
+# a tenant's whole budget for every other one. Process-wide singleton, matching how
+# `get_capability_registry()` is itself a process-wide lazy singleton (registry.py) — a per-request
+# instance would reset every bucket on every call, defeating the point.
+_invoke_rate_limiter = RateLimiter(
+    requests_per_minute=settings.CAPABILITY_INVOKE_RATE_LIMIT_PER_MINUTE,
+    burst=settings.CAPABILITY_INVOKE_RATE_LIMIT_BURST,
+)
+
+
+def _enforce_invoke_rate_limit(user: UserContext, name: str) -> None:
+    try:
+        _invoke_rate_limiter.check(f"{user.tenant_id}:{name}")
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "rate_limited",
+                "message": "Too many invocations of this capability; slow down and retry shortly.",
+                "details": {"key": exc.key},
+            },
+        )
 
 
 def get_host(request: Request, db: AsyncSession = Depends(get_db)) -> CapabilityHost:
@@ -199,6 +226,7 @@ async def invoke_capability(
     Note what is NOT here: no per-capability branching, no capability-specific validation, no
     bespoke auth. Adding a capability adds nothing to this function.
     """
+    _enforce_invoke_rate_limit(user, name)
     ctx = to_context(user, request, connection_id=body.connection_id)
     try:
         result = await host.invoke(

@@ -5,11 +5,13 @@ from shared.fabric.contracts.capability import (
     SEMVER_PATTERN,
     Capability,
     CapabilityDescriptor,
+    CapabilityDomain,
     CapabilityHealth,
     CapabilityPermissions,
     CapabilityRequest,
     CapabilityResult,
     HealthStatus,
+    MarketplaceTier,
     Stability,
 )
 from shared.fabric.contracts.context import CapabilityContext
@@ -37,6 +39,7 @@ __all__ = [
     "CapabilityContext",
     "CapabilityDescriptor",
     "CapabilityDisabled",
+    "CapabilityDomain",
     "CapabilityError",
     "CapabilityExecutionFailed",
     "CapabilityHealth",
@@ -51,6 +54,7 @@ __all__ = [
     "HealthStatus",
     "InvalidCapabilityGraph",
     "InvalidCapabilityInput",
+    "MarketplaceTier",
     "PermissionDenied",
     "Stability",
 ]

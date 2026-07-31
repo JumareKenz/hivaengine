@@ -55,6 +55,76 @@ class HealthStatus(str, Enum):
     UNKNOWN = "unknown"  # health could not be determined (never assume healthy)
 
 
+class CapabilityDomain(str, Enum):
+    """The platform's top-level, buying-center-aligned taxonomy — a small, closed list, unlike
+    `category` below. A catalogue only stays browsable if its top-level nav is stable; growing it
+    is a deliberate product decision (add a member here, bump this module's contract version),
+    not something every new capability author should be free to invent per-registration the way
+    `category`/`tags` are. Every capability the platform actually serves should declare one; this
+    field stays `Optional` at the type level only so host-plumbing test fixtures that build a
+    throwaway descriptor (see `category="test"` fixtures) aren't forced to care about marketplace
+    taxonomy — the real catalogue's completeness is enforced by
+    `orchestrator/tests/test_capability_taxonomy.py`, not by a required-field constraint here.
+    """
+
+    CLINICAL_INTELLIGENCE = "clinical_intelligence"
+    """Content-bearing clinical reasoning: terminology, clinical NLP, clinical rules, DRG/case-mix
+    grouping. Zero members today — hiva-cdi ships only the protocol layer (PHASE2.md §5); this
+    domain exists for the day a real terminology/NLP/grouper backend is installed."""
+
+    REVENUE_INTELLIGENCE = "revenue_intelligence"
+    """Claims validation/vetting and everything that composes over it toward the buying-center
+    Revenue Integrity story: fraud/anomaly detection, quality scoring, financial impact, and the
+    revenue_integrity.* composite itself."""
+
+    KNOWLEDGE_INTELLIGENCE = "knowledge_intelligence"
+    """RAG/document-grounded question answering and the corpus it answers against."""
+
+    DATA_INTELLIGENCE = "data_intelligence"
+    """NL2SQL / universal query and schema introspection over connected structured sources."""
+
+    REPORTING_ANALYTICS = "reporting_analytics"
+    """Turning structured data into delivered documents (PDF/PPTX/CSV today). Not one of the
+    example categories in the taxonomy request this enum was built from — added because no other
+    member fits without stretching it (Document Intelligence, in and out of this codebase and the
+    industry generally, means extracting structured data *from* documents, the opposite
+    direction) and PHASE2.md already names this group "Reporting & Analytics" (§7)."""
+
+    AUTOMATION = "automation"
+    """Workflow/action orchestration capabilities. No members yet — reserved for e.g. a future
+    report-scheduling or approval-workflow capability."""
+
+    COMMUNICATION = "communication"
+    """Outbound delivery: email, webhook notification, etc. No members yet — report delivery is
+    explicitly out of scope for reporting.render today (ADR-005; PHASE2.md §7) and would land
+    here when built."""
+
+    DOCUMENT_INTELLIGENCE = "document_intelligence"
+    """Extracting structured understanding *from* documents (OCR, form/table extraction, document
+    classification) — the mirror image of Reporting & Analytics. No members yet: nothing in this
+    codebase does document understanding today."""
+
+    SECURITY = "security"
+    """Identity, credential, and access-control capabilities. No members yet — auth today is
+    platform infrastructure (shared.auth), not something exposed through the capability fabric."""
+
+    INFRASTRUCTURE = "infrastructure"
+    """Platform-operational capabilities (health/observability surfaces exposed as a capability
+    rather than a side-channel route). No members yet."""
+
+
+class MarketplaceTier(str, Enum):
+    """Packaging tier. Descriptive only, like `cost_estimate_usd` below and
+    `permissions.requires_gpu` — there is no billing or entitlement system anywhere in this
+    platform that reads this field yet. Exists so the metadata shape is ready before external
+    developers start registering capabilities, per the same reasoning that motivated
+    `requires_gpu`."""
+
+    FOUNDATION = "foundation"  # bundled with the base platform — every capability today is this
+    PREMIUM = "premium"  # a paid add-on, once a billing/entitlement system exists
+    ENTERPRISE = "enterprise"  # custom/contracted, once a billing/entitlement system exists
+
+
 class CapabilityPermissions(BaseModel):
     """Declarative authorization requirements. Read and enforced by the host."""
 
@@ -123,6 +193,36 @@ class CapabilityDescriptor(BaseModel):
     permissions: CapabilityPermissions = Field(default_factory=CapabilityPermissions)
     tags: list[str] = Field(default_factory=list)
     owner: str | None = None  # team/service accountable for it
+
+    domain: CapabilityDomain | None = None
+    """The top-level marketplace taxonomy this capability belongs to. See `CapabilityDomain` for
+    why this is a separate, closed field from the free-form `category` above: `category` is a
+    per-author namespace tag (today: data/research/claims/knowledge/reporting/revenue_integrity/
+    verification), `domain` is the small stable list a catalogue's top-level nav is built from.
+    `None` is only ever correct for host-plumbing test fixtures — every capability actually
+    served by a host should set this."""
+
+    tier: MarketplaceTier = MarketplaceTier.FOUNDATION
+    license: str = "HIVA-Proprietary"
+    """Distribution license for this capability package. Every capability in this repository
+    today shares one license; a third-party capability package would declare its own."""
+
+    supported_regions: list[str] = Field(default_factory=list)
+    """ISO-ish region/jurisdiction codes this capability is valid or was built for (e.g. `"US"`
+    for something that encodes CMS/HIPAA-specific logic). Descriptive only — no region gate
+    exists anywhere in this platform. Empty means "not region-restricted," not "supports
+    nothing" (same convention as `supported_connector_types` below) — true of every capability
+    today, since none of them hard-code a national coding system."""
+
+    supported_healthcare_domains: list[str] = Field(default_factory=list)
+    """Free-form healthcare business-function tags for marketplace filtering (e.g.
+    `"revenue_cycle_management"`, `"prior_authorization"`, `"population_health"`) — finer-grained
+    than `domain` and orthogonal to the generic `tags` field, which is not healthcare-specific."""
+
+    documentation: str | None = None
+    """Repo-relative pointer to this capability's written documentation (today: a PHASE2.md
+    section, since no per-capability README or hosted docs site exists yet). Not a URL — no
+    published docs site exists to make one resolvable."""
 
     deprecated_since: str | None = Field(default=None, pattern=SEMVER_PATTERN)
     replaced_by: str | None = None  # capability name to migrate to

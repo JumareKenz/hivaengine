@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiva-ontology"
+version = "0.1.0"
+description = "HIVA Unified Healthcare Ontology — protocol layer: swappable-backend contracts for cross-system entity resolution, starting with ProviderResolver. No resolution logic ships in this package; see docs/platform/PHASE3-DATA-FABRIC.md."
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.5"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+# No `hiva.capabilities` entry point: no ontology capability is registered until a real
+# ProviderResolver backend is installed. The one real structured provider identifier in this
+# codebase (chatbot_platform's claims.provider_id) is never returned by any HTTP route today —
+# only used internally for risk-score lookups — so there is nothing to wrap without editing the
+# vetting layer's in-flight files. See PHASE3-DATA-FABRIC.md §1 and §4.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

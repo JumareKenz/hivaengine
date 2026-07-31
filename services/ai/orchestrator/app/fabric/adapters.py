@@ -233,3 +233,46 @@ class PostgresLifecycleStore:
             updated_by=state.updated_by,
             reason=state.reason,
         )
+
+
+class HostCapabilityInvoker:
+    """Satisfies `shared.fabric.ports.CapabilityInvoker` (ADR-008) with a real, fully-governed
+    host per inner invocation.
+
+    Each call builds a `CapabilityHost` over the same process-wide registry and event publisher
+    the API surface uses, with a *fresh* session-bound audit sink — the same session-scoping
+    reasoning `ConnectionSecretResolver` documents above: this is reached from inside a
+    capability's execute(), below any request-scoped session, and inner audit rows must commit
+    even though the outer request's session is not ours to manage. The commit here is what makes
+    "every inner invocation has its own audit pair" durable rather than dependent on the outer
+    request's fate — an inner action that ran, ran, whatever the composite decides afterwards.
+
+    Registry and publisher are resolved lazily per call, never at construction: this adapter is
+    instantiated *during* registry building (it is handed to composite capabilities as they are
+    registered), when `get_capability_registry()` is still mid-construction.
+    """
+
+    async def invoke(self, name, request, ctx, *, version=None):
+        from app.fabric.host import CapabilityHost
+        from app.fabric.registry import get_capability_registry
+        from shared.fabric.contracts import CapabilityResult  # noqa: F401  (type of the return)
+
+        async with async_session() as session:
+            host = CapabilityHost(
+                registry=get_capability_registry(),
+                audit_sink=PostgresAuditSink(session),
+                events=_process_event_publisher(),
+                lifecycle=PostgresLifecycleStore(),
+            )
+            result = await host.invoke(name, request, ctx, version=version)
+            await session.commit()
+            return result
+
+
+def _process_event_publisher():
+    """The one the lifespan built, when it exists; Null otherwise (tests, scripts). Stored on the
+    events module rather than imported from main to keep this import-cycle-free."""
+    from app.fabric import events as events_module
+    from shared.fabric.adapters import NullEventPublisher
+
+    return getattr(events_module, "_process_publisher", None) or NullEventPublisher()

@@ -1,0 +1,220 @@
+"""Every capability's execute() against a canned upstream: check restriction, output mapping,
+tri-state verdicts, and error translation. The real upstream round-trip is covered by the E2E
+verification script; what these pin is this package's own logic."""
+
+import pytest
+
+from shared.fabric.contracts import (
+    CapabilityContext,
+    CapabilityRequest,
+    CapabilityUnavailable,
+    InvalidCapabilityInput,
+    PermissionDenied,
+)
+
+from hiva_claims_intelligence.capabilities import (
+    AnomalyCapability,
+    ClaimsValidateCapability,
+    DrugSafetyCapability,
+    EligibilityCapability,
+    FinancialImpactCapability,
+    PriceIntegrityCapability,
+    QualityScoreCapability,
+)
+from hiva_claims_intelligence.upstream import UpstreamUnreachable
+
+from tests.fixtures import (
+    FakeSecrets,
+    FakeUpstream,
+    price_check,
+    simple_check,
+    status_error,
+    vet_response,
+)
+
+CTX = CapabilityContext(tenant_id="tenant-1", roles=["org_admin"])
+
+
+def request_for(claim_id: str = "CLM-TEST-1") -> CapabilityRequest:
+    return CapabilityRequest(payload={"claim_id": claim_id})
+
+
+async def test_validate_maps_full_response_and_forwards_options():
+    upstream = FakeUpstream(vet_response([price_check("PASS", "PRICE_WITHIN_TOLERANCE")]))
+    cap = ClaimsValidateCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(
+        CapabilityRequest(
+            payload={"claim_id": "CLM-TEST-1", "include_ai_recommendation": False, "checks": ["price"]}
+        ),
+        CTX,
+    )
+    assert result.success
+    assert result.output["vetting_status"] == "QUERY"
+    assert result.output["vetting_id"] is not None
+    assert len(result.output["findings"]) == 1
+    call = upstream.calls[0]
+    assert call["checks"] == ["price"]
+    assert call["include_ai_recommendation"] is False
+    assert call["api_key"] == "org-api-key"
+
+
+async def test_price_integrity_classifies_and_sums():
+    upstream = FakeUpstream(
+        vet_response(
+            [
+                price_check("FAIL", "PRICE_EXCEEDS_TARIFF", line_id=1, submitted=2000.0, approved=1000.0),
+                price_check("QUERY", "PRICE_BELOW_TARIFF", line_id=2, submitted=500.0, approved=1000.0, variance=-50.0),
+                price_check("QUERY", "NO_TARIFF", line_id=3, variance=None),
+                price_check("PASS", "PRICE_WITHIN_TOLERANCE", line_id=4, submitted=800.0, approved=800.0, variance=0.0),
+            ]
+        )
+    )
+    cap = PriceIntegrityCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    out = result.output
+    assert upstream.calls[0]["checks"] == ["price"]
+    assert out["lines_evaluated"] == 4
+    assert out["overbilled_lines"] == 1
+    assert out["underbilled_lines"] == 1
+    assert out["unvalidatable_lines"] == 1
+    assert out["overbilled_amount"] == 1000.0
+    assert out["underbilled_amount"] == 500.0
+    assert out["verdict"] is False  # a FAIL is present
+
+
+async def test_price_integrity_verdict_true_when_all_pass():
+    upstream = FakeUpstream(
+        vet_response([price_check("PASS", "PRICE_WITHIN_TOLERANCE", variance=0.0)], status="PASS")
+    )
+    cap = PriceIntegrityCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    assert result.output["verdict"] is True
+
+
+async def test_eligibility_tri_state_undetermined_on_data_gap():
+    upstream = FakeUpstream(
+        vet_response([simple_check("eligibility_check", "QUERY", "NO_ENROLLEE_DATA")])
+    )
+    cap = EligibilityCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    assert upstream.calls[0]["checks"] == ["eligibility"]
+    assert result.output["verdict"] is None
+    assert result.output["data_gaps"] == ["NO_ENROLLEE_DATA"]
+
+
+async def test_eligibility_fail_is_false():
+    upstream = FakeUpstream(
+        vet_response([simple_check("eligibility_check", "FAIL", "SERVICE_AFTER_TERMINATION")])
+    )
+    cap = EligibilityCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    assert result.output["verdict"] is False
+
+
+async def test_drug_safety_flags_and_counts():
+    upstream = FakeUpstream(
+        vet_response(
+            [
+                simple_check("dosage_validation", "QUERY", "HIGH_QUANTITY_PER_DAY"),
+                simple_check("drug_flag_check", "QUERY", "CONTROLLED_SUBSTANCE"),
+                simple_check("drug_flag_check", "PASS", "NO_RESTRICTIONS"),
+            ]
+        )
+    )
+    cap = DrugSafetyCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    out = result.output
+    assert upstream.calls[0]["checks"] == ["dosage", "drug_flags"]
+    assert out["restriction_flags"] == ["CONTROLLED_SUBSTANCE"]
+    assert out["dosage_issues"] == 1
+    assert out["restriction_issues"] == 1
+    assert out["verdict"] is None
+
+
+async def test_anomaly_surfaces_only_deviations():
+    upstream = FakeUpstream(
+        vet_response(
+            [
+                price_check("QUERY", "PRICE_ABOVE_TYPICAL", variance=35.0),
+                price_check("PASS", "PRICE_WITHIN_TOLERANCE", variance=0.0),
+                simple_check("dosage_validation", "QUERY", "HIGH_QUANTITY_PER_DAY"),
+                simple_check("eligibility_check", "PASS", "ELIGIBLE"),
+            ]
+        )
+    )
+    cap = AnomalyCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    out = result.output
+    assert out["anomaly_count"] == 2
+    assert out["max_price_variance_pct"] == 35.0
+    codes = {a["remark_code"] for a in out["anomalies"]}
+    assert codes == {"PRICE_ABOVE_TYPICAL", "HIGH_QUANTITY_PER_DAY"}
+
+
+async def test_quality_score_runs_full_suite_without_llm():
+    upstream = FakeUpstream(vet_response([simple_check("eligibility_check", "FAIL", "ENROLLEE_NOT_ACTIVE")]))
+    cap = QualityScoreCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    call = upstream.calls[0]
+    assert call["checks"] is None  # full suite
+    assert call["include_ai_recommendation"] is False  # derivations never pay for the LLM
+    assert result.output["quality"]["score"] == 60.0
+    assert result.output["quality"]["grade"] == "C"
+
+
+async def test_financial_impact_uses_summary_totals():
+    upstream = FakeUpstream(
+        vet_response([price_check("FAIL", "PRICE_EXCEEDS_TARIFF", submitted=2000.0, approved=1000.0)])
+    )
+    cap = FinancialImpactCapability(secrets=FakeSecrets(), upstream=upstream)
+    result = await cap.execute(request_for(), CTX)
+    impact = result.output["impact"]
+    assert impact["overbilled_exposure"] == 1000.0
+    assert impact["total_adjustment"] == 1000.0
+
+
+# ── credential and error translation ──────────────────────────────────────────
+
+
+async def test_missing_credential_is_permission_denied_with_guidance():
+    cap = ClaimsValidateCapability(
+        secrets=FakeSecrets(secret=None),
+        upstream=FakeUpstream(vet_response([])),
+    )
+    with pytest.raises(PermissionDenied, match="connector_type='claimify'"):
+        await cap.execute(request_for(), CTX)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (404, InvalidCapabilityInput),
+        (400, InvalidCapabilityInput),
+        (422, CapabilityUnavailable),
+        (401, PermissionDenied),
+        (429, CapabilityUnavailable),
+        (500, CapabilityUnavailable),
+    ],
+)
+async def test_upstream_status_translation(status, expected):
+    cap = PriceIntegrityCapability(
+        secrets=FakeSecrets(), upstream=FakeUpstream(error=status_error(status))
+    )
+    with pytest.raises(expected):
+        await cap.execute(request_for(), CTX)
+
+
+async def test_unreachable_upstream_is_capability_unavailable():
+    cap = EligibilityCapability(
+        secrets=FakeSecrets(), upstream=FakeUpstream(error=UpstreamUnreachable("connect refused"))
+    )
+    with pytest.raises(CapabilityUnavailable, match="could not be reached"):
+        await cap.execute(request_for(), CTX)
+
+
+async def test_invalid_payload_rejected_before_any_upstream_call():
+    upstream = FakeUpstream(vet_response([]))
+    cap = ClaimsValidateCapability(secrets=FakeSecrets(), upstream=upstream)
+    with pytest.raises(Exception):
+        await cap.execute(CapabilityRequest(payload={"claim_id": ""}), CTX)
+    assert upstream.calls == []

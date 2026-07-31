@@ -28,6 +28,7 @@ from app.tools.internal.chatbot_platform_client import ChatbotPlatformClient, ge
 from shared.fabric.contracts import (
     CapabilityContext,
     CapabilityDescriptor,
+    CapabilityDomain,
     CapabilityHealth,
     CapabilityPermissions,
     CapabilityRequest,
@@ -110,6 +111,9 @@ class ClaimifyCapability:
         ),
         tags=["claims", "vetting", "fraud-detection"],
         owner="chatbot-platform",
+        domain=CapabilityDomain.REVENUE_INTELLIGENCE,
+        supported_healthcare_domains=["revenue_cycle_management", "payer_claims_review"],
+        documentation="docs/platform/PHASE2.md §4 (Phase 2A — Claims Intelligence)",
         input_model=VetClaimInput,
         output_model=VetClaimOutput,
     )

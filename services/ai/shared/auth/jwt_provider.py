@@ -7,7 +7,7 @@ Supports key rotation with dual-key acceptance.
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any, Tuple
 import jwt
 from jwt.exceptions import ExpiredSignatureError, InvalidTokenError, InvalidKeyError
@@ -103,7 +103,7 @@ class JWTProvider:
         if not self.private_key:
             raise ValueError("Private key not configured - cannot issue tokens")
         
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         expires = now + (expires_delta or timedelta(minutes=self.ACCESS_TOKEN_EXPIRE_MINUTES))
         
         # Build payload
@@ -175,7 +175,7 @@ class JWTProvider:
         if not self.private_key:
             raise ValueError("Private key not configured - cannot issue tokens")
         
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         expires = now + timedelta(hours=self.REFRESH_TOKEN_EXPIRE_HOURS)
         
         payload = {
@@ -302,8 +302,8 @@ class JWTProvider:
         iat = payload.get("iat")
         exp = payload.get("exp")
         
-        issued_at = datetime.utcfromtimestamp(iat) if iat else None
-        expires_at = datetime.utcfromtimestamp(exp) if exp else None
+        issued_at = datetime.fromtimestamp(iat, tz=timezone.utc) if iat else None
+        expires_at = datetime.fromtimestamp(exp, tz=timezone.utc) if exp else None
         
         return TokenData(
             user_id=payload.get("sub", ""),

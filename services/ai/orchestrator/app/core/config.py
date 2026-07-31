@@ -42,6 +42,13 @@ class OrchestratorSettings(BaseSettings):
 
     HTTP_TIMEOUT_SECONDS: float = 30.0
 
+    # RC1 review (docs/platform/RC1-REVIEW.md §1): the capability invoke route — the one that can
+    # trigger real LLM calls, cross-service HTTP, and PHI processing — had no rate limiting at
+    # all. Keyed per-tenant (see app/api/v2/capabilities.py's use of these), not per-IP, since the
+    # thing worth bounding is one tenant's cost/load, not one network address's.
+    CAPABILITY_INVOKE_RATE_LIMIT_PER_MINUTE: float = 60.0
+    CAPABILITY_INVOKE_RATE_LIMIT_BURST: int = 20
+
     # Dedicated database — deliberately NOT chatbot_platform's or admin_chat's live DB, so
     # standing up conversation/artifact/connection persistence can never collide with or
     # destabilize tables actively serving production traffic. Same Postgres cluster/host.
