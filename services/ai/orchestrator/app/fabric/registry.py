@@ -18,6 +18,8 @@ from app.tools.registry import ConnectorRegistry, build_default_connector_regist
 from shared.fabric.contracts import Stability
 from shared.fabric.registry import CapabilityRegistry, discover_capabilities
 
+from app.fabric.adapters import ConnectionSecretResolver
+from app.fabric.claimify import ClaimifyCapability
 from app.fabric.connector_capability import ConnectorCapability
 
 logger = logging.getLogger("hiva.fabric.registry")
@@ -105,6 +107,17 @@ def register_connector_capabilities(
         capabilities.register(ConnectorCapability(connector, **descriptor_kwargs))
 
 
+def register_cross_service_capabilities(capabilities: CapabilityRegistry) -> None:
+    """Capabilities that live in another service and are reached over HTTP.
+
+    Kept separate from the connector-backed ones because the distinction is real: these have an
+    upstream that can be genuinely health-checked, they own their own input contract rather than
+    sharing `QueryInput`, and they demonstrate that a capability need not live in this repository's
+    orchestrator at all.
+    """
+    capabilities.register(ClaimifyCapability(secrets=ConnectionSecretResolver()))
+
+
 def build_capability_registry(connectors: ConnectorRegistry | None = None) -> CapabilityRegistry:
     """Assembles the full catalogue this host serves.
 
@@ -113,6 +126,7 @@ def build_capability_registry(connectors: ConnectorRegistry | None = None) -> Ca
     """
     registry = CapabilityRegistry()
     register_connector_capabilities(registry, connectors or build_default_connector_registry())
+    register_cross_service_capabilities(registry)
     discover_capabilities(registry)
 
     logger.info("Capability registry built with %d capabilities: %s", len(registry), registry.names())

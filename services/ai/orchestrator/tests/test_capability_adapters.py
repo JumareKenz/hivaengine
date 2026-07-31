@@ -218,6 +218,7 @@ class TestOrchestratorCatalogue:
         registry = build_capability_registry()
 
         assert registry.names() == [
+            "claimify.vet_claim",
             "data.query",
             "data.query_dhis2",
             "data.query_rest_api",
