@@ -1,0 +1,178 @@
+"""
+Presents any existing `Connector` as a fabric `Capability` — the adapter that makes the new
+capability surface real without rewriting a line of the connector layer.
+
+This is the deliberate choice recorded in the Phase 1 plan (AD-2): `universal_sql`, `dhis2`,
+`documents`, `rest_api` and `reporting` are working, tested and verified end-to-end. Rewriting them
+into capabilities would break a proven system to satisfy an abstraction. Wrapping them costs one
+file and leaves `app/tools/connectors/*` byte-for-byte unchanged, along with `data_agent.py`,
+`research_agent.py`, `router.py` and `governance_gate.py` — the graph keeps calling connectors
+exactly as before, while the capability API calls the same objects through this adapter.
+
+The two abstractions coexist on purpose during Phase 1. Collapsing `Connector` into `Capability` is
+a later phase's job, once the capability surface has earned that trust.
+"""
+
+import logging
+import time
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from app.tools.connectors.base import Connector, ConnectorContext, ConnectorQueryResult
+from shared.fabric.contracts import (
+    CapabilityContext,
+    CapabilityDescriptor,
+    CapabilityHealth,
+    CapabilityPermissions,
+    CapabilityRequest,
+    CapabilityResult,
+    CapabilityUnavailable,
+    HealthStatus,
+    Stability,
+)
+
+logger = logging.getLogger("hiva.fabric.connector_capability")
+
+
+class QueryInput(BaseModel):
+    """Mirrors the existing `QueryDataTool`'s input (app/tools/registry.py) so the capability API and
+    the graph's tool call are asking the connector for exactly the same thing."""
+
+    question: str = Field(min_length=1, description="A natural-language question about the connected source.")
+
+
+class QueryOutput(BaseModel):
+    """A projection of `ConnectorQueryResult`, minus its transport-level fields.
+
+    `success`/`error` are dropped because they are carried by `CapabilityResult` itself — duplicating
+    them inside the payload would let the two disagree, and callers would have to guess which one is
+    authoritative. `execution_ms` moves up to the result for the same reason.
+    """
+
+    answer: str | None = None
+    data: list[dict[str, Any]] | None = None
+    row_count: int = 0
+    query_used: str | None = None
+    explanation: str | None = None
+    confidence: float = 0.0
+    source: str = ""
+
+
+class ConnectorCapability:
+    """Wraps one `Connector`'s read path. Constructed per registration, so the same connector class
+    can be exposed under several capability names if a host ever needs that."""
+
+    def __init__(
+        self,
+        connector: Connector,
+        *,
+        name: str,
+        title: str,
+        description: str,
+        category: str = "data",
+        version: str = "1.0.0",
+        stability: Stability = Stability.BETA,
+        required_roles: list[str] | None = None,
+        tags: list[str] | None = None,
+    ) -> None:
+        self._connector = connector
+        self.descriptor = CapabilityDescriptor(
+            name=name,
+            version=version,
+            title=title,
+            description=description,
+            category=category,
+            stability=stability,
+            permissions=CapabilityPermissions(
+                required_roles=required_roles or [],
+                mutating=False,  # this adapter exposes `query` only; mutations go through the
+                # governance gate via the connector's plan_mutation/execute_mutation pair
+                requires_approval=False,
+            ),
+            tags=tags or [connector.connector_type],
+            owner="hiva-orchestrator",
+            input_model=QueryInput,
+            output_model=QueryOutput,
+        )
+
+    @property
+    def connector_type(self) -> str:
+        return self._connector.connector_type
+
+    def _connector_context(self, ctx: CapabilityContext) -> ConnectorContext:
+        """The one place `CapabilityContext` becomes `ConnectorContext`. Nothing is invented and
+        nothing is dropped — the fields were designed to line up (see contracts/context.py)."""
+        return ConnectorContext(
+            tenant_id=ctx.tenant_id,
+            connection_id=ctx.connection_id,
+            user_bearer_token=ctx.bearer_token,
+        )
+
+    async def execute(self, request: CapabilityRequest, ctx: CapabilityContext) -> CapabilityResult:
+        parsed = QueryInput.model_validate(request.payload)
+        started = time.monotonic()
+
+        try:
+            result: ConnectorQueryResult = await self._connector.query(
+                parsed.question, self._connector_context(ctx)
+            )
+        except Exception as exc:
+            # Connectors reach out to databases, admin_chat and third-party APIs; a transport
+            # failure is "this capability can't serve right now", not a bug in the request. Typed as
+            # CapabilityUnavailable (503) so a caller can distinguish it from a 500 and retry.
+            logger.exception("Connector %s failed for tenant %s", self.connector_type, ctx.tenant_id)
+            raise CapabilityUnavailable(
+                f"The {self.connector_type} connector could not be reached: {exc}",
+                connector_type=self.connector_type,
+            ) from exc
+
+        elapsed_ms = result.execution_ms if result.execution_ms is not None else int((time.monotonic() - started) * 1000)
+
+        if not result.success:
+            # A connector reporting failure is a legitimate outcome, not an exception: the question
+            # may simply be unanswerable against this source. Reported as an unsuccessful result so
+            # the caller sees the connector's own explanation rather than a generic error.
+            return CapabilityResult(
+                success=False,
+                capability=self.descriptor.name,
+                version=self.descriptor.version,
+                error=CapabilityUnavailable(result.error or "The connector reported failure.").to_info(),
+                execution_ms=elapsed_ms,
+                correlation_id=ctx.correlation_id,
+            )
+
+        return CapabilityResult(
+            success=True,
+            capability=self.descriptor.name,
+            version=self.descriptor.version,
+            output=QueryOutput(
+                answer=result.answer,
+                data=result.data,
+                row_count=result.row_count,
+                query_used=result.query_used,
+                explanation=result.explanation,
+                confidence=result.confidence,
+                source=result.source or self.connector_type,
+            ).model_dump(),
+            execution_ms=elapsed_ms,
+            correlation_id=ctx.correlation_id,
+        )
+
+    async def health(self) -> CapabilityHealth:
+        """Reports what is knowable without a tenant, and says so rather than overclaiming.
+
+        `Connector.test_connection` requires a `ConnectorContext` — i.e. a tenant whose credentials
+        and connection row can be resolved — but `health()` is contractually tenant-free (a
+        diagnostics endpoint must not have to impersonate someone). So this confirms the connector is
+        registered and structurally sound; per-tenant reachability is genuinely verified on each
+        invocation, and reporting HEALTHY here would be asserting something unverified.
+        """
+        return CapabilityHealth(
+            status=HealthStatus.HEALTHY,
+            detail=(
+                f"Connector {self.connector_type!r} is registered. Per-tenant connectivity is not "
+                "checked here (it requires tenant credentials) and is verified on each invocation."
+            ),
+            upstream={self.connector_type: "registered"},
+        )

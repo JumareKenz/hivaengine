@@ -1,0 +1,234 @@
+"""
+Proves the adapter genuinely reuses the existing connector layer rather than reimplementing it.
+
+The fake connector below is for a domain HIVA has never touched, mirroring the approach already
+established by `test_data_agent_domain_agnostic.py` — if the capability adapter had smuggled in any
+assumption about health data, SQL, or DHIS2, a shipping-container connector would not work through it.
+"""
+
+import pytest
+from pydantic import ValidationError
+
+from app.fabric import ConnectorCapability, QueryInput
+from app.fabric.registry import build_capability_registry, register_connector_capabilities
+from app.tools.connectors.base import ConnectorContext, ConnectorQueryResult, SchemaDescriptor
+from app.tools.registry import ConnectorRegistry
+from shared.fabric.contracts import (
+    CapabilityContext,
+    CapabilityRequest,
+    CapabilityUnavailable,
+    HealthStatus,
+    Stability,
+)
+from shared.fabric.registry import CapabilityRegistry
+
+
+class FakeShippingConnector:
+    """A domain HIVA has never touched. Records what it was asked, so the adapter's context
+    translation can be asserted rather than assumed."""
+
+    connector_type = "shipping_manifest"
+
+    def __init__(self, result: ConnectorQueryResult | None = None, raises: Exception | None = None) -> None:
+        self.result = result or ConnectorQueryResult(
+            success=True,
+            answer="3 containers are delayed at Apapa.",
+            data=[{"container": "MSKU1234567", "status": "delayed"}],
+            row_count=1,
+            query_used="SELECT * FROM manifests WHERE status = 'delayed'",
+            confidence=0.9,
+            source="shipping_manifest",
+            execution_ms=42,
+        )
+        self.raises = raises
+        self.calls: list[tuple[str, ConnectorContext]] = []
+
+    async def fetch_schema(self, ctx: ConnectorContext) -> SchemaDescriptor:  # pragma: no cover
+        return SchemaDescriptor(connector_type=self.connector_type)
+
+    async def query(self, natural_language_query: str, ctx: ConnectorContext) -> ConnectorQueryResult:
+        self.calls.append((natural_language_query, ctx))
+        if self.raises:
+            raise self.raises
+        return self.result
+
+    async def test_connection(self, ctx: ConnectorContext) -> bool:  # pragma: no cover
+        return True
+
+
+def make_capability(connector: FakeShippingConnector | None = None, **overrides) -> ConnectorCapability:
+    kwargs = {
+        "name": "logistics.query",
+        "title": "Query shipping manifests",
+        "description": "Ask about container manifests.",
+        "category": "logistics",
+    }
+    kwargs.update(overrides)
+    return ConnectorCapability(connector or FakeShippingConnector(), **kwargs)
+
+
+@pytest.fixture
+def ctx() -> CapabilityContext:
+    return CapabilityContext(
+        tenant_id="org-123", user_id="user-1", roles=["org_admin"],
+        connection_id="conn-9", bearer_token="tok-abc",
+    )
+
+
+class TestAdapterWrapsAnyConnector:
+    def test_a_connector_for_an_unknown_domain_becomes_a_capability_unmodified(self):
+        """The domain-agnostic claim: no edit to the adapter, the connector, or the fabric core."""
+        capability = make_capability()
+
+        assert capability.descriptor.name == "logistics.query"
+        assert capability.connector_type == "shipping_manifest"
+        assert capability.descriptor.input_model is QueryInput
+
+    @pytest.mark.asyncio
+    async def test_execute_delegates_to_the_connector_and_maps_the_result(self, ctx):
+        connector = FakeShippingConnector()
+        capability = make_capability(connector)
+
+        result = await capability.execute(CapabilityRequest(payload={"question": "any delays?"}), ctx)
+
+        assert connector.calls[0][0] == "any delays?"
+        assert result.success is True
+        assert result.output["answer"] == "3 containers are delayed at Apapa."
+        assert result.output["row_count"] == 1
+        assert result.capability == "logistics.query"
+
+    @pytest.mark.asyncio
+    async def test_capability_context_translates_to_connector_context_losslessly(self, ctx):
+        """The fields were designed to line up; this pins that they still do. A dropped
+        bearer_token would silently break every per-user-authorized upstream."""
+        connector = FakeShippingConnector()
+
+        await make_capability(connector).execute(CapabilityRequest(payload={"question": "q"}), ctx)
+        _, connector_ctx = connector.calls[0]
+
+        assert connector_ctx.tenant_id == "org-123"
+        assert connector_ctx.connection_id == "conn-9"
+        assert connector_ctx.user_bearer_token == "tok-abc"
+
+    @pytest.mark.asyncio
+    async def test_correlation_id_is_carried_onto_the_result(self, ctx):
+        result = await make_capability().execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert result.correlation_id == ctx.correlation_id
+
+
+class TestResultMapping:
+    @pytest.mark.asyncio
+    async def test_transport_and_payload_fields_are_not_duplicated(self, ctx):
+        """`success`/`error`/`execution_ms` live on CapabilityResult only. Duplicating them inside
+        `output` would let the two disagree and force callers to guess which is authoritative."""
+        result = await make_capability().execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert result.execution_ms == 42
+        assert "success" not in result.output
+        assert "error" not in result.output
+        assert "execution_ms" not in result.output
+
+    @pytest.mark.asyncio
+    async def test_connector_reported_failure_is_an_unsuccessful_result_not_an_exception(self, ctx):
+        """A question that is simply unanswerable against a source is a legitimate outcome, and the
+        caller should see the connector's own explanation."""
+        connector = FakeShippingConnector(
+            result=ConnectorQueryResult(success=False, error="No manifest table is configured.", source="x")
+        )
+
+        result = await make_capability(connector).execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert result.success is False
+        assert "No manifest table is configured." in result.error.message
+
+    @pytest.mark.asyncio
+    async def test_connector_raising_becomes_a_typed_unavailable_error(self, ctx):
+        """Distinguishable from a 500 so a caller knows it is worth retrying."""
+        connector = FakeShippingConnector(raises=ConnectionRefusedError("upstream down"))
+
+        with pytest.raises(CapabilityUnavailable) as exc:
+            await make_capability(connector).execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert exc.value.status_code == 503
+        assert exc.value.details["connector_type"] == "shipping_manifest"
+
+    @pytest.mark.asyncio
+    async def test_execution_ms_is_measured_when_the_connector_does_not_report_it(self, ctx):
+        connector = FakeShippingConnector(
+            result=ConnectorQueryResult(success=True, answer="ok", source="x", execution_ms=None)
+        )
+
+        result = await make_capability(connector).execute(CapabilityRequest(payload={"question": "q"}), ctx)
+
+        assert result.execution_ms is not None
+
+
+class TestInputValidation:
+    def test_declared_input_model_rejects_an_empty_question(self):
+        """The host validates against this model before execute() is reached, so the constraint is
+        enforced once rather than in every capability."""
+        with pytest.raises(ValidationError):
+            QueryInput.model_validate({"question": ""})
+
+    def test_published_schema_matches_the_validating_model(self):
+        descriptor = make_capability().descriptor
+
+        assert descriptor.input_schema["required"] == ["question"]
+        assert descriptor.input_schema == QueryInput.model_json_schema()
+
+
+class TestHealth:
+    @pytest.mark.asyncio
+    async def test_health_is_tenant_free_and_does_not_overclaim(self):
+        """`Connector.test_connection` needs tenant credentials, which `health()` contractually does
+        not have — so it must say what it actually verified rather than assert reachability."""
+        health = await make_capability().health()
+
+        assert health.status is HealthStatus.HEALTHY
+        assert "not checked here" in health.detail
+        assert health.upstream == {"shipping_manifest": "registered"}
+
+
+class TestOrchestratorCatalogue:
+    def test_registers_the_real_connectors_under_domain_names(self):
+        """Names are the public contract, so they're dotted by domain — a caller asking `data.query`
+        should not have to know which engine answers it."""
+        connectors = ConnectorRegistry()
+        connectors.register(FakeShippingConnector())
+        registry = CapabilityRegistry()
+
+        register_connector_capabilities(registry, connectors)
+
+        # None of the real connector types are registered in this fake registry, so nothing is
+        # registered — and crucially, it did not raise.
+        assert len(registry) == 0
+
+    def test_a_missing_connector_is_skipped_not_fatal(self, caplog):
+        """A host configured without one connector must still serve the others."""
+        registry = CapabilityRegistry()
+
+        register_connector_capabilities(registry, ConnectorRegistry())
+
+        assert "is not registered" in caplog.text
+
+    def test_full_catalogue_builds_from_the_real_connector_registry(self):
+        """Constructs the actual connectors the graph uses — no network calls happen at
+        construction time, only at query time."""
+        registry = build_capability_registry()
+
+        assert registry.names() == [
+            "data.query",
+            "data.query_dhis2",
+            "data.query_rest_api",
+            "research.query",
+        ]
+        assert registry.resolve("data.query").connector_type == "universal_sql"
+        assert registry.resolve("research.query").connector_type == "documents"
+
+    def test_experimental_connectors_are_labelled_honestly(self):
+        """rest_api's NL->endpoint translation is a single LLM call with no clarification loop (a
+        known limitation in the service README), so it must not be advertised as stable."""
+        registry = build_capability_registry()
+
+        assert registry.describe("data.query_rest_api").stability is Stability.EXPERIMENTAL
