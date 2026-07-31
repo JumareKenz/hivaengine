@@ -8,6 +8,7 @@ covered by tests/test_audit_chain.py and shared/tests/fabric/test_events_adapter
 What this file pins is that the host *calls* them, in the right order, with the right content.
 """
 
+import asyncio
 from typing import ClassVar
 
 import pytest
@@ -23,6 +24,7 @@ from shared.fabric.contracts import (
     CapabilityPermissions,
     CapabilityRequest,
     CapabilityResult,
+    CapabilityTimeout,
     CapabilityUnavailable,
     HealthStatus,
     InvalidCapabilityInput,
@@ -78,6 +80,27 @@ class EchoCapability:
     async def health(self) -> CapabilityHealth:
         if self._health_raises:
             raise RuntimeError("health probe exploded")
+        return CapabilityHealth(status=HealthStatus.HEALTHY)
+
+
+class SlowCapability:
+    """Genuinely sleeps — real cancellation is the claim under test, not a mocked TimeoutError."""
+
+    descriptor: ClassVar[CapabilityDescriptor] = _descriptor(name="test.slow", timeout_seconds=0.05)
+
+    def __init__(self, sleep_seconds: float = 1.0) -> None:
+        self._sleep_seconds = sleep_seconds
+        self.cancelled = False
+
+    async def execute(self, request: CapabilityRequest, ctx: CapabilityContext) -> CapabilityResult:
+        try:
+            await asyncio.sleep(self._sleep_seconds)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return CapabilityResult(success=True, capability=self.descriptor.name, version=self.descriptor.version)
+
+    async def health(self) -> CapabilityHealth:
         return CapabilityHealth(status=HealthStatus.HEALTHY)
 
 
@@ -352,3 +375,103 @@ class TestResultEnrichment:
 
         assert result.execution_ms is not None
         assert result.correlation_id == ctx.correlation_id
+
+
+class TestTimeoutEnforcement:
+    """`asyncio.wait_for` is the enforcement mechanism, so the claim worth proving is real
+    cancellation — that the capability's coroutine actually stops running, not merely that the
+    host stops waiting for it. Every test here drives a capability that genuinely sleeps."""
+
+    @pytest.mark.asyncio
+    async def test_a_capability_that_outruns_its_timeout_is_genuinely_cancelled(self, ctx):
+        slow = SlowCapability(sleep_seconds=1.0)
+        host, _, audit, events = build(slow, descriptor=slow.descriptor)
+
+        with pytest.raises(CapabilityTimeout) as exc:
+            await host.invoke("test.slow", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert slow.cancelled is True  # not just "the host moved on" — the coroutine truly stopped
+        assert exc.value.status_code == 504
+        assert exc.value.details["timeout_seconds"] == 0.05
+
+    @pytest.mark.asyncio
+    async def test_timeout_is_audited_and_published_like_any_other_failure(self, ctx):
+        slow = SlowCapability(sleep_seconds=1.0)
+        host, _, audit, events = build(slow, descriptor=slow.descriptor)
+
+        with pytest.raises(CapabilityTimeout):
+            await host.invoke("test.slow", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert audit.actions == ["capability.invoked", "capability.failed"]
+        assert audit.records[1].details["error"]["code"] == "capability_timeout"
+        assert events.types == ["capability.invoked", "capability.failed"]
+
+    @pytest.mark.asyncio
+    async def test_a_capability_that_finishes_within_its_timeout_succeeds_normally(self, ctx):
+        fast = SlowCapability(sleep_seconds=0.01)
+        descriptor = _descriptor(name="test.fast_enough", timeout_seconds=1.0)
+        host, _, _, _ = build(fast, descriptor=descriptor)
+
+        result = await host.invoke("test.fast_enough", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert result.success is True
+        assert fast.cancelled is False
+
+    @pytest.mark.asyncio
+    async def test_no_declared_timeout_means_no_ceiling(self, ctx):
+        """timeout_seconds=None is the default for every capability written before this feature
+        existed — confirms wait_for(..., timeout=None) really does behave as a plain await."""
+        slow = SlowCapability(sleep_seconds=0.1)
+        descriptor = _descriptor(name="test.unbounded")  # timeout_seconds defaults to None
+        host, _, _, _ = build(slow, descriptor=descriptor)
+
+        result = await host.invoke("test.unbounded", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert result.success is True
+
+    @pytest.mark.asyncio
+    async def test_a_capabilitys_own_bare_timeouterror_is_still_reported_as_capabilitytimeout(self, ctx):
+        """Python 3.11+ unifies asyncio.TimeoutError with the builtin TimeoutError, so a capability
+        whose own code raises a plain TimeoutError (its own upstream call timing out, say) is
+        indistinguishable from `wait_for`'s own deadline firing — both are caught by the same
+        clause. Confirmed by direct probe (asyncio.wait_for(bad(), timeout=None) really does let a
+        bare TimeoutError propagate through unconverted) rather than assumed. Still surfaces as the
+        SAME typed CapabilityTimeout, not a different, opaque execution_failed — a caller doesn't
+        need to know which of the two actually happened to react correctly."""
+        class RaisesBareTimeoutError:
+            descriptor: ClassVar[CapabilityDescriptor] = _descriptor(name="test.bare_timeout")
+
+            async def execute(self, request, ctx):
+                raise TimeoutError("upstream httpx call timed out")
+
+            async def health(self):
+                return CapabilityHealth(status=HealthStatus.HEALTHY)
+
+        host, _, audit, _ = build(RaisesBareTimeoutError())
+
+        with pytest.raises(CapabilityTimeout):
+            await host.invoke("test.bare_timeout", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert audit.actions == ["capability.invoked", "capability.failed"]
+
+    @pytest.mark.asyncio
+    async def test_no_declared_timeout_never_produces_a_nonsense_message(self, ctx):
+        """The first draft of this feature's error message read "exceeded its Nones timeout" for
+        exactly this case — a capability with no declared timeout_seconds that still raises a bare
+        TimeoutError has, by definition, not exceeded a fabric deadline that was never set."""
+        class RaisesBareTimeoutError:
+            descriptor: ClassVar[CapabilityDescriptor] = _descriptor(name="test.bare_timeout_unset")
+
+            async def execute(self, request, ctx):
+                raise TimeoutError("some internal timeout, unrelated to the fabric")
+
+            async def health(self):
+                return CapabilityHealth(status=HealthStatus.HEALTHY)
+
+        host, _, _, _ = build(RaisesBareTimeoutError())
+
+        with pytest.raises(CapabilityTimeout) as exc:
+            await host.invoke("test.bare_timeout_unset", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert "None" not in exc.value.message
+        assert exc.value.details["timeout_seconds"] is None

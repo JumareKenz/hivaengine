@@ -19,6 +19,7 @@ So an action always has a preceding audit row, and an emitted event always has a
 audit row behind it — but never the reverse, since a dropped event must not invalidate a real record.
 """
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -35,6 +36,7 @@ from shared.fabric.contracts import (
     CapabilityHealth,
     CapabilityRequest,
     CapabilityResult,
+    CapabilityTimeout,
     HealthStatus,
     InvalidCapabilityInput,
     PermissionDenied,
@@ -167,7 +169,39 @@ class CapabilityHost:
             await self._record_invoked(descriptor, ctx, validated)
 
             try:
-                result = await capability.execute(validated, ctx)
+                # `timeout=None` makes `wait_for` behave as a plain `await` — no conditional
+                # needed for the common case of a capability declaring no timeout at all.
+                result = await asyncio.wait_for(
+                    capability.execute(validated, ctx), timeout=descriptor.permissions.timeout_seconds
+                )
+            except TimeoutError as exc:
+                # Python 3.11+: asyncio.TimeoutError IS the builtin TimeoutError, so this one
+                # clause also catches asyncio's own timeout — but that unification cuts both ways.
+                # `wait_for` only converts ITS OWN deadline into TimeoutError; if the capability's
+                # own code raises a bare TimeoutError before that deadline (its own upstream call
+                # timing out, say), it propagates through `wait_for` completely undisturbed and
+                # lands here too — confirmed empirically, not assumed, because the two are provably
+                # indistinguishable from inside this except clause. So when `timeout_seconds` is
+                # None, this cannot be OUR deadline (there wasn't one) and the message below must
+                # not claim otherwise — "exceeded its Nones timeout" was the actual first draft of
+                # this message before that case was checked.
+                timeout_seconds = descriptor.permissions.timeout_seconds
+                if timeout_seconds is not None:
+                    message = f"{descriptor.qualified_name} exceeded its {timeout_seconds}s timeout."
+                else:
+                    message = (
+                        f"{descriptor.qualified_name} raised a timeout internally; no "
+                        "fabric-level timeout_seconds is declared for it, so this was not this "
+                        "host's own deadline."
+                    )
+                logger.warning("Capability %s timed out (declared timeout_seconds=%s)", descriptor.qualified_name, timeout_seconds)
+                wrapped_timeout = CapabilityTimeout(
+                    message, capability=descriptor.name, timeout_seconds=timeout_seconds
+                )
+                await self._record_outcome(
+                    descriptor, ctx, success=False, error=wrapped_timeout.to_info().model_dump()
+                )
+                raise wrapped_timeout from exc
             except CapabilityError as exc:
                 await self._record_outcome(descriptor, ctx, success=False, error=exc.to_info().model_dump())
                 raise
