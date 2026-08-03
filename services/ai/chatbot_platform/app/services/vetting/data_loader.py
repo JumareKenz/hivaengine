@@ -9,6 +9,8 @@ import logging
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
+from .stats_loader import VettingStatsLoader
+
 logger = logging.getLogger(__name__)
 
 
@@ -26,6 +28,7 @@ SELECT
     provider_id,
     diagnosis,
     authorization_code,
+    agency_id,
     id
 FROM claims
 WHERE claim_unique_id = %(claim_id)s
@@ -54,6 +57,19 @@ WHERE c.claim_unique_id = %(claim_id)s
    OR c.authorization_code = %(claim_id)s
    OR c.id = %(claim_id)s
 ORDER BY cs.id
+"""
+
+SQL_LIST_RECENT_CLAIMS = """
+SELECT
+    COALESCE(claim_unique_id, authorization_code, CAST(id AS CHAR)) as claim_id,
+    created_at,
+    status,
+    total_cost as total_amount
+FROM claims
+WHERE agency_id = %(agency_id)s
+  AND created_at >= %(since)s
+ORDER BY created_at DESC
+LIMIT %(limit)s
 """
 
 SQL_FETCH_ENROLLEE = """
@@ -96,6 +112,7 @@ SELECT
     NULL as expiry_date
 FROM services s
 WHERE s.id IN ({placeholders})
+  AND s.agency_id = %(agency_id)s
 ORDER BY s.created_at DESC
 """
 
@@ -116,6 +133,7 @@ SELECT
 FROM drugs d
 LEFT JOIN drug_categories dc ON d.category_id = dc.id
 WHERE d.id IN ({placeholders})
+  AND d.agency_id = %(agency_id)s
 """
 
 
@@ -126,6 +144,10 @@ class VettingDataLoader:
     Uses the existing DynamicConnectionManager to query org databases.
     All queries are async and read-only.
     """
+
+    def __init__(self):
+        """Initialize data loader with stats loader."""
+        self.stats_loader = VettingStatsLoader()
 
     async def load_claim_data(
         self,
@@ -158,7 +180,12 @@ class VettingDataLoader:
             from app.core.exceptions import PlatformError
             raise PlatformError(f"Claim {claim_id} not found", status_code=404)
 
-        logger.info(f"Loaded claim {claim_id}, enrollee {claim.get('enrollee_id')}")
+        # Extract agency_id for filtering tariffs and drugs
+        agency_id = claim.get("agency_id")
+        if not agency_id:
+            logger.warning(f"Claim {claim_id} has no agency_id - tariff/drug lookups may be incorrect")
+
+        logger.info(f"Loaded claim {claim_id}, enrollee {claim.get('enrollee_id')}, agency {agency_id}")
 
         # Step 2: Fetch service lines
         service_lines = await self._fetch_all(connection, SQL_FETCH_CLAIM_LINES, {"claim_id": claim_id})
@@ -183,7 +210,7 @@ class VettingDataLoader:
                     if plan:
                         logger.info(f"Loaded plan {plan_id}: {plan.get('plan_name')}")
 
-        # Step 5: Fetch tariffs (batch query)
+        # Step 5: Fetch tariffs (batch query with agency filter)
         service_codes = list({
             line.get("service_code")
             for line in service_lines
@@ -191,17 +218,19 @@ class VettingDataLoader:
         })
 
         tariffs = {}
-        if service_codes:
-            tariff_rows = await self._fetch_batch(connection, SQL_FETCH_TARIFFS, service_codes)
+        if service_codes and agency_id:
+            tariff_rows = await self._fetch_batch(connection, SQL_FETCH_TARIFFS, service_codes, agency_id)
             # Keep only the latest tariff per service_code
             for row in tariff_rows:
                 code = row.get("service_code")
                 if code and code not in tariffs:
                     tariffs[code] = row
 
-            logger.info(f"Loaded tariffs for {len(tariffs)}/{len(service_codes)} services")
+            logger.info(f"Loaded tariffs for {len(tariffs)}/{len(service_codes)} services (agency {agency_id})")
+        elif service_codes and not agency_id:
+            logger.warning(f"Skipping tariff lookup - no agency_id available for claim {claim_id}")
 
-        # Step 6: Fetch drugs (batch query)
+        # Step 6: Fetch drugs (batch query with agency filter)
         drug_codes = list({
             line.get("drug_code")
             for line in service_lines
@@ -209,11 +238,30 @@ class VettingDataLoader:
         })
 
         drugs = {}
-        if drug_codes:
-            drug_rows = await self._fetch_batch(connection, SQL_FETCH_DRUGS, drug_codes)
+        if drug_codes and agency_id:
+            drug_rows = await self._fetch_batch(connection, SQL_FETCH_DRUGS, drug_codes, agency_id)
             drugs = {row.get("drug_code"): row for row in drug_rows if row.get("drug_code")}
 
-            logger.info(f"Loaded drug catalog for {len(drugs)}/{len(drug_codes)} drugs")
+            logger.info(f"Loaded drug catalog for {len(drugs)}/{len(drug_codes)} drugs (agency {agency_id})")
+        elif drug_codes and not agency_id:
+            logger.warning(f"Skipping drug lookup - no agency_id available for claim {claim_id}")
+
+        # Step 7: Load historical vetting statistics for drugs
+        drug_stats = {}
+        if drug_codes and agency_id:
+            drug_stats = await self.stats_loader.load_drug_stats(connection, agency_id, drug_codes)
+            logger.info(f"Loaded historical stats for {len(drug_stats)}/{len(drug_codes)} drugs")
+
+        # Step 8: Load provider risk score (Phase 5)
+        provider_risk = None
+        provider_id = claim.get("provider_id")
+        if provider_id and agency_id:
+            provider_risk = await self.stats_loader.load_provider_risk(connection, provider_id, agency_id)
+            if provider_risk:
+                logger.info(
+                    f"Provider {provider_id} risk: {provider_risk['risk_level']} "
+                    f"(score {provider_risk['risk_score']:.1f})"
+                )
 
         return {
             "claim": claim,
@@ -222,7 +270,29 @@ class VettingDataLoader:
             "plan": plan,
             "tariffs": tariffs,
             "drugs": drugs,
+            "drug_stats": drug_stats,  # Historical statistics for intelligent vetting
+            "provider_risk": provider_risk,  # Provider risk profile (Phase 5)
         }
+
+    async def list_recent_claims(
+        self,
+        connection: Any,
+        agency_id: int,
+        since: Any,
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        """List claims for one agency created at or after `since`, most recent first.
+
+        Discovery index only (claim_id/created_at/status/total_amount) — a caller wanting the
+        full vetting picture still calls load_claim_data per claim_id. Scoped by agency_id so
+        this never returns another agency's claims (see GET /api/v1/vetting/claims for how
+        agency_id is resolved from the requesting org).
+        """
+        return await self._fetch_all(
+            connection,
+            SQL_LIST_RECENT_CLAIMS,
+            {"agency_id": agency_id, "since": since, "limit": limit},
+        )
 
     async def _fetch_one(
         self,
@@ -286,14 +356,16 @@ class VettingDataLoader:
         connection: Any,
         sql_template: str,
         codes: List[str],
+        agency_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Execute batch query with IN clause.
+        Execute batch query with IN clause and optional agency filter.
 
         Args:
             connection: Database connection
             sql_template: SQL with {placeholders} marker
             codes: List of codes to query
+            agency_id: Optional agency ID to filter results
 
         Returns:
             List of result rows
@@ -314,13 +386,21 @@ class VettingDataLoader:
                 logger.error(f"Batch query failed: {e}")
                 raise
         elif hasattr(connection, "cursor"):
-            # aiomysql uses %s
+            # aiomysql uses %s for positional, %(name)s for named params
             placeholders = ", ".join(["%s"] * len(codes))
             sql = sql_template.replace("{placeholders}", placeholders)
 
             try:
                 async with connection.cursor() as cursor:
-                    await cursor.execute(sql, codes)
+                    # If agency_id is in the SQL template, manually substitute it
+                    if "%(agency_id)s" in sql and agency_id is not None:
+                        # Replace the named parameter with %s and add to codes list
+                        sql = sql.replace("%(agency_id)s", "%s")
+                        params = codes + [agency_id]
+                        await cursor.execute(sql, params)
+                    else:
+                        await cursor.execute(sql, codes)
+
                     rows = await cursor.fetchall()
                     if rows:
                         columns = [desc[0] for desc in cursor.description]

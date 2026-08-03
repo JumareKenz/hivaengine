@@ -14,18 +14,25 @@ def check_price_variance(
     service_lines: List[Dict],
     tariffs: Dict[str, Dict],
     tolerance_pct: float = 0.0,
+    drug_stats: Optional[Dict[int, Dict]] = None,
+    provider_risk: Optional[Dict[str, any]] = None,
 ) -> List[CheckResult]:
     """
-    Compare submitted prices against approved tariffs.
+    Compare submitted prices against approved tariffs with intelligent thresholds.
 
     Args:
         service_lines: List of claim line items with service_code/drug_code and unit_price
         tariffs: Map of service_code -> {approved_price, effective_date}
-        tolerance_pct: Allowed variance as percentage (0.0 = exact match required)
+        tolerance_pct: Fallback tolerance percentage if no stats available
+        drug_stats: Optional historical statistics for intelligent thresholds
+        provider_risk: Optional provider risk profile for risk-based adjustment
 
     Returns:
         List of CheckResult, one per service line
     """
+    from ..stats_loader import VettingStatsLoader
+    stats_loader = VettingStatsLoader()
+
     results = []
 
     for line in service_lines:
@@ -99,17 +106,41 @@ def check_price_variance(
         line_total_submitted = submitted_price * quantity
         line_total_approved = approved_price * quantity
 
-        if variance_pct > Decimal(tolerance_pct):
-            status = CheckStatus.FAIL if variance_pct > 15 else CheckStatus.QUERY
-            remark_code = "PRICE_EXCEEDS_TARIFF"
+        # Get intelligent thresholds from stats (or fallback)
+        drug_code = line.get("drug_code")
+        stats = drug_stats.get(drug_code) if drug_stats and drug_code else None
+        thresholds = stats_loader.get_price_threshold(stats, tolerance_pct, provider_risk)
+
+        query_threshold = Decimal(str(thresholds["query_threshold"]))
+        fail_threshold = Decimal(str(thresholds["fail_threshold"]))
+
+        # Calculate price multiplier
+        price_multiplier = submitted_price / approved_price
+
+        if price_multiplier > query_threshold:
+            # Price exceeds historical patterns
+            if price_multiplier >= fail_threshold:
+                status = CheckStatus.FAIL
+                remark_code = "PRICE_EXCEEDS_TARIFF"
+            else:
+                status = CheckStatus.QUERY
+                remark_code = "PRICE_ABOVE_TYPICAL"
+
+            # Build reason with context
+            method_desc = (
+                f"based on historical data (P90: ₦{thresholds.get('p90_price', 0):,.2f})"
+                if thresholds['method'] == 'stats'
+                else f"using {tolerance_pct}% tolerance"
+            )
+
             remark_text = (
                 f"Line {line_id}: Submitted price {float(submitted_price):.2f} "
                 f"exceeds tariff {float(approved_price):.2f} by {float(variance_pct):.1f}%"
             )
             reason = (
                 f"The submitted price of ₦{float(submitted_price):,.2f} for {service_name} "
-                f"exceeds the approved tariff of ₦{float(approved_price):,.2f} by {float(variance_pct):.1f}%, "
-                f"resulting in an overcharge of ₦{float(variance_amount):,.2f} per unit."
+                f"exceeds the approved tariff of ₦{float(approved_price):,.2f} by {float(variance_pct):.1f}% "
+                f"({method_desc}), resulting in an overcharge of ₦{float(variance_amount):,.2f} per unit."
             )
         elif variance_pct < -10:  # Significantly under tariff
             status = CheckStatus.QUERY

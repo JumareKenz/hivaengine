@@ -15,8 +15,10 @@ Fixes applied (audit F1c, F1d, F1f, F11, F12, F16, HyDE):
   - HyDE: hypothetical document embedding for better recall (P4-3)
 """
 
+import asyncio
 import hashlib
 import logging
+import random
 import re
 import time
 import uuid
@@ -30,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.chatbot import Chatbot
 from app.models.document import DocumentChunk
-from app.safety.grounding_firewall import check_grounding
+from app.safety.grounding_firewall import check_grounding, shadow_check_nli_grounding
 from app.safety.query_classifier import classify_query
 from app.safety.response_integrity import clean_response, validate_response_integrity
 from app.safety.security_filter import check_response_security
@@ -767,6 +769,17 @@ async def query_chatbot(
                     if grounding_score < 0.3:
                         answer = chatbot.fallback_message
                         is_refusal = True
+
+                # Milestone 4 shadow measurement — fire-and-forget, sampled, never
+                # awaited, so it cannot add latency or fail this request. Compares
+                # NLI-with-reformat-retry against the real (term-overlap) decision
+                # above for later analysis only. See splendid-conjuring-dream.md.
+                if settings.SHADOW_NLI_GROUNDING and random.random() < settings.SHADOW_NLI_GROUNDING_SAMPLE_RATE:
+                    asyncio.create_task(
+                        shadow_check_nli_grounding(
+                            answer, chunk_texts, (is_grounded, grounding_score, reason), chatbot_id=str(chatbot.id)
+                        )
+                    )
 
             break
 

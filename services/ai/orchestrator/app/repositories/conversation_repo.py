@@ -15,9 +15,9 @@ class ConversationRepository:
         tenant_id: uuid.UUID,
         user_id: str,
         title: str | None = None,
-        project_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID | None = None,
     ) -> Conversation:
-        conversation = Conversation(tenant_id=tenant_id, user_id=user_id, title=title, project_id=project_id)
+        conversation = Conversation(tenant_id=tenant_id, user_id=user_id, title=title, workspace_id=workspace_id)
         self.session.add(conversation)
         await self.session.flush()
         return conversation
@@ -32,6 +32,7 @@ class ConversationRepository:
         content: dict,
         reasoning_trace: list | None = None,
         tool_calls: list | None = None,
+        execution_trace: dict | None = None,
     ) -> Message:
         message = Message(
             conversation_id=conversation_id,
@@ -39,6 +40,7 @@ class ConversationRepository:
             content=content,
             reasoning_trace=reasoning_trace,
             tool_calls=tool_calls,
+            execution_trace=execution_trace,
         )
         self.session.add(message)
         await self.session.flush()

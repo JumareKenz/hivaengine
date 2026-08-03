@@ -19,6 +19,7 @@ EXPECTED_NAMES = {
     "claims.anomaly",
     "claims.quality_score",
     "claims.financial_impact",
+    "claims.list_recent",
 }
 
 
@@ -55,13 +56,17 @@ def test_descriptors_are_uniform_and_honest():
 
 
 def test_schemas_derive_from_models_and_serialize():
+    # claim_id is universal across every *projection/derivation* capability (one claim in, one
+    # typed interpretation out) — claims.list_recent is the family's one discovery capability,
+    # genuinely claim_id-less by design (it finds claim_ids, it doesn't take one).
+    claim_id_exempt = {"claims.list_recent"}
     for cls in ALL_CAPABILITY_CLASSES:
         d = cls.descriptor
         dumped = d.model_dump(mode="json")
         assert dumped["input_schema"].get("properties"), d.name
         assert dumped["output_schema"].get("properties"), d.name
-        # claim_id is the family's universal input
-        assert "claim_id" in dumped["input_schema"]["properties"], d.name
+        if d.name not in claim_id_exempt:
+            assert "claim_id" in dumped["input_schema"]["properties"], d.name
 
 
 def test_no_gated_feature_is_registered_without_a_rulepack():

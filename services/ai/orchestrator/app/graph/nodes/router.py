@@ -47,6 +47,22 @@ async def route_node(state: GraphState) -> dict:
             ],
         }
 
+    if step.agent == AgentName.CAPABILITY:
+        # planner.py already resolved which capability/workflow and drafted its input
+        # (step.input_overrides) — nothing left to bind here. connection_id, if any, is read
+        # directly off turn_input by capability_agent_node itself, not via params.
+        decision = RoutingDecision(
+            agent=AgentName.CAPABILITY,
+            params={},
+            reason="Capability-selected step — no connector resolution needed.",
+        )
+        return {
+            "routing_decision": decision,
+            "reasoning_trace": [
+                ReasoningStep(step="routing", detail=decision.reason, agent=step.agent, confidence=1.0)
+            ],
+        }
+
     turn = state["turn_input"]
 
     if turn.wants_action:

@@ -62,3 +62,23 @@ async def test_unimplemented_agent_degrades_honestly():
 
     assert update["routing_decision"].agent == AgentName.REPORTING
     assert "no implemented node" in update["routing_decision"].reason
+
+
+async def test_capability_step_needs_no_connector_resolution():
+    """planner.py already resolved which capability/workflow and drafted its payload — router's
+    only job for this step is to route, not bind a connector."""
+    state = _state_with_text("assess this claim")
+    state["plan"] = ExecutionPlan(
+        steps=[
+            PlanStep(
+                step_id="s1", agent=AgentName.CAPABILITY, goal="assess this claim",
+                input_overrides={"kind": "capability", "name": "claims.validate", "payload": {"claim_id": "C1"}},
+            )
+        ],
+        rationale="r",
+    )
+
+    update = await route_node(state)
+
+    assert update["routing_decision"].agent == AgentName.CAPABILITY
+    assert update["routing_decision"].params == {}

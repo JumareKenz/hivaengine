@@ -88,6 +88,14 @@ def vet_response(checks: list[dict[str, Any]], *, status: str = "QUERY") -> dict
     }
 
 
+def list_claims_response(*, claims: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    claims = claims if claims is not None else [
+        {"claim_id": "CLM-TEST-1", "created_at": "2026-07-31T09:40:00+00:00", "status": None, "total_amount": 45000.0},
+        {"claim_id": "CLM-TEST-2", "created_at": "2026-07-30T08:10:00+00:00", "status": "submitted", "total_amount": 12000.0},
+    ]
+    return {"claims": claims, "count": len(claims)}
+
+
 class FakeUpstream(VettingUpstream):
     """Returns a canned response and records what it was asked, or raises a configured error."""
 
@@ -98,6 +106,13 @@ class FakeUpstream(VettingUpstream):
         self.calls: list[dict[str, Any]] = []
 
     async def vet_claim(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        if self._error is not None:
+            raise self._error
+        assert self._response is not None
+        return self._response
+
+    async def list_claims(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(kwargs)
         if self._error is not None:
             raise self._error

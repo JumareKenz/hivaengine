@@ -13,6 +13,7 @@ makes the orchestrator's audit chain append-only for real.
 
 from shared.fabric.ports.audit import AuditRecord, AuditSink
 from shared.fabric.ports.events import EventPublisher, EventType, PlatformEvent
+from shared.fabric.ports.introspection import CapabilityIntrospector
 from shared.fabric.ports.invoker import CapabilityInvoker
 from shared.fabric.ports.lifecycle import LifecycleState, LifecycleStore
 from shared.fabric.ports.secrets import ResolvedSecret, SecretResolver
@@ -20,6 +21,7 @@ from shared.fabric.ports.secrets import ResolvedSecret, SecretResolver
 __all__ = [
     "AuditRecord",
     "AuditSink",
+    "CapabilityIntrospector",
     "CapabilityInvoker",
     "EventPublisher",
     "EventType",

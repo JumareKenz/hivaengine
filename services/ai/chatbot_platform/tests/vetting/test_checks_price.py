@@ -40,7 +40,9 @@ def test_price_check_warn():
 
     assert len(results) == 1
     assert results[0].status == CheckStatus.QUERY
-    assert results[0].remark_code == "PRICE_EXCEEDS_TARIFF"
+    # Remark codes are split by severity: PRICE_ABOVE_TYPICAL for QUERY-level
+    # violations, PRICE_EXCEEDS_TARIFF reserved for FAIL-level only.
+    assert results[0].remark_code == "PRICE_ABOVE_TYPICAL"
     assert results[0].variance == pytest.approx(10.0)
 
 

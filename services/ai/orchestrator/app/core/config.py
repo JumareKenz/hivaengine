@@ -49,6 +49,12 @@ class OrchestratorSettings(BaseSettings):
     CAPABILITY_INVOKE_RATE_LIMIT_PER_MINUTE: float = 60.0
     CAPABILITY_INVOKE_RATE_LIMIT_BURST: int = 20
 
+    # Same reasoning as CAPABILITY_INVOKE_RATE_LIMIT_* above, keyed per (tenant, workflow_name):
+    # executing a workflow triggers several capability invocations at once, so its own bucket is
+    # deliberately tighter than a single capability invoke's.
+    WORKFLOW_EXECUTE_RATE_LIMIT_PER_MINUTE: float = 20.0
+    WORKFLOW_EXECUTE_RATE_LIMIT_BURST: int = 5
+
     # Dedicated database — deliberately NOT chatbot_platform's or admin_chat's live DB, so
     # standing up conversation/artifact/connection persistence can never collide with or
     # destabilize tables actively serving production traffic. Same Postgres cluster/host.

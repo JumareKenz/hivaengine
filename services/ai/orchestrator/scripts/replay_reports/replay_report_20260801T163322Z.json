@@ -1,0 +1,139 @@
+{
+  "baselines": [
+    {
+      "goal": "Thanks, that's all for now.",
+      "tenant_id": "6b3f3148-2c60-40b6-892b-0b28a3505519",
+      "user_id": "e2e-conversational-capabilities",
+      "roles": [
+        "org_admin"
+      ],
+      "identity_source": "fallback",
+      "replan_rounds": 0,
+      "capabilities_invoked": 0,
+      "total_tokens": 3247,
+      "total_latency_ms": 304,
+      "success": true
+    },
+    {
+      "goal": "What's the trend in immunization coverage in our DHIS2 data?",
+      "tenant_id": "6b3f3148-2c60-40b6-892b-0b28a3505519",
+      "user_id": "e2e-conversational-capabilities",
+      "roles": [
+        "org_admin"
+      ],
+      "identity_source": "fallback",
+      "replan_rounds": 0,
+      "capabilities_invoked": 1,
+      "total_tokens": 3837,
+      "total_latency_ms": 814,
+      "success": false
+    },
+    {
+      "goal": "Just run anomaly detection (pricing/dosage deviations only, not a full revenue assessment) on claim CLM0657298413, and give me a CSV report of whatever anomalies you find.",
+      "tenant_id": "6b3f3148-2c60-40b6-892b-0b28a3505519",
+      "user_id": "e2e-conversational-capabilities",
+      "roles": [
+        "org_admin"
+      ],
+      "identity_source": "fallback",
+      "replan_rounds": 0,
+      "capabilities_invoked": 1,
+      "total_tokens": 4334,
+      "total_latency_ms": 2336,
+      "success": true
+    },
+    {
+      "goal": "Do a full revenue integrity assessment on claim CLM0657298413, cross-check it against our knowledge base, and give me a CSV report of the outcome.",
+      "tenant_id": "6b3f3148-2c60-40b6-892b-0b28a3505519",
+      "user_id": "e2e-conversational-capabilities",
+      "roles": [
+        "org_admin"
+      ],
+      "identity_source": "fallback",
+      "replan_rounds": 0,
+      "capabilities_invoked": 1,
+      "total_tokens": 8685,
+      "total_latency_ms": 17033,
+      "success": true
+    },
+    {
+      "goal": "Is claim CLM0657298413 valid? Check it against the deterministic vetting rules.",
+      "tenant_id": "6b3f3148-2c60-40b6-892b-0b28a3505519",
+      "user_id": "e2e-conversational-capabilities",
+      "roles": [
+        "org_admin"
+      ],
+      "identity_source": "fallback",
+      "replan_rounds": 0,
+      "capabilities_invoked": 1,
+      "total_tokens": 5713,
+      "total_latency_ms": 2709,
+      "success": true
+    }
+  ],
+  "diffs": [
+    {
+      "goal": "Thanks, that's all for now.",
+      "replan_rounds_delta": 0,
+      "capabilities_invoked_delta": 0,
+      "total_tokens_delta": 0,
+      "total_latency_ms_delta": 268,
+      "baseline_success": true,
+      "replay_success": true,
+      "success_changed": false
+    },
+    {
+      "goal": "What's the trend in immunization coverage in our DHIS2 data?",
+      "replan_rounds_delta": 0,
+      "capabilities_invoked_delta": 0,
+      "total_tokens_delta": 68,
+      "total_latency_ms_delta": 593,
+      "baseline_success": false,
+      "replay_success": false,
+      "success_changed": false
+    },
+    {
+      "goal": "Just run anomaly detection (pricing/dosage deviations only, not a full revenue assessment) on claim CLM0657298413, and give me a CSV report of whatever anomalies you find.",
+      "replan_rounds_delta": 0,
+      "capabilities_invoked_delta": 0,
+      "total_tokens_delta": 0,
+      "total_latency_ms_delta": 340,
+      "baseline_success": true,
+      "replay_success": true,
+      "success_changed": false
+    },
+    {
+      "goal": "Do a full revenue integrity assessment on claim CLM0657298413, cross-check it against our knowledge base, and give me a CSV report of the outcome.",
+      "replan_rounds_delta": 0,
+      "capabilities_invoked_delta": 0,
+      "total_tokens_delta": -1555,
+      "total_latency_ms_delta": -923,
+      "baseline_success": true,
+      "replay_success": true,
+      "success_changed": false
+    },
+    {
+      "goal": "Is claim CLM0657298413 valid? Check it against the deterministic vetting rules.",
+      "replan_rounds_delta": 0,
+      "capabilities_invoked_delta": 0,
+      "total_tokens_delta": -20,
+      "total_latency_ms_delta": -676,
+      "baseline_success": true,
+      "replay_success": true,
+      "success_changed": false
+    }
+  ],
+  "metrics": {
+    "count": 5,
+    "mean_replan_rounds_delta": 0.0,
+    "mean_capabilities_invoked_delta": 0.0,
+    "mean_total_tokens_delta": -301.4,
+    "mean_total_latency_ms_delta": -79.6,
+    "baseline_completion_rate": 0.8,
+    "replay_completion_rate": 0.8,
+    "regressions": 0,
+    "improvements": 0,
+    "unchanged": 5
+  },
+  "unreplayable": []
+}

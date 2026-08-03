@@ -294,8 +294,15 @@ async def get_session(
             detail="Session does not belong to your user account",
         )
 
-    # Ensure messages is a proper list (asyncpg returns JSONB as parsed Python objects)
+    # asyncpg may return JSONB as a parsed list or as a raw JSON string
+    import json as _json
     messages = row["messages"] if row["messages"] is not None else []
+    if isinstance(messages, str):
+        try:
+            messages = _json.loads(messages)
+        except (ValueError, TypeError):
+            logger.error(f"Session {session_id} has unparseable messages string")
+            messages = []
     if not isinstance(messages, list):
         logger.error(f"Session {session_id} has invalid messages type: {type(messages)}")
         messages = []

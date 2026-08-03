@@ -17,7 +17,7 @@ every service benefits — tracked as a follow-up, not worked around here.
 
 from app.core import bootstrap  # noqa: F401  (must import before `shared.*`)
 from app.providers.task_types import TaskType  # noqa: F401 (re-exported for callers)
-from shared.llm import get_shared_llm_client
+from shared.llm import LLMResponse, get_shared_llm_client
 from shared.llm.errors import LLMError
 
 
@@ -68,6 +68,26 @@ class ModelRouter:
         client = self._client_for(task)
         try:
             return await client.chat(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except LLMError:
+            raise
+
+    async def chat_with_usage(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task: TaskType = TaskType.REASONING,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Same call as chat(), plus real token/latency numbers — for callers building
+        app/core/graph_state.py's `llm_calls` trace (see app/graph/nodes/trace.py)."""
+        client = self._client_for(task)
+        try:
+            return await client.chat_with_usage(
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,

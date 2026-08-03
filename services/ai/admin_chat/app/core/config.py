@@ -78,6 +78,14 @@ class AdminSettings(BaseSettings):
     USE_VANNA_AI: bool = True  # Set to True to enable Vanna AI for SQL generation
     VANNA_FALLBACK_TO_LEGACY: bool = True  # Fallback to legacy SQL generator if Vanna fails
 
+    # Shared LLM Client Migration Flag
+    # DISABLED by default: OpenRouterClient.generate() keeps using its private
+    # aiohttp + CircuitBreaker implementation. When True, it delegates to
+    # shared.llm.SharedLLMClient instead (see app/services/groq_client.py).
+    # Public interface and callers are unchanged either way.
+    # See /root/.claude/plans/splendid-conjuring-dream.md for the rollout plan.
+    USE_SHARED_LLM_CLIENT: bool = False
+
     # RS256 JWT verification — public key issued by Port 8400 via Vault Transit
     # Private key never enters this service; verification uses public key only.
     JWT_PUBLIC_KEY_PATH: str = "/opt/hiva/keys/jwt-public.pem"

@@ -16,6 +16,7 @@ blanket access. The mount path is confirmed against chatbot_platform's live incl
 (vetting router prefix "/vetting" under api_router prefix "/api/v1"), not assumed.
 """
 
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -85,6 +86,28 @@ class VettingUpstream:
             ) as client:
                 resp = await client.post(
                     "/api/v1/vetting/claim", json=payload, headers={"X-API-Key": api_key}
+                )
+        except httpx.HTTPError as exc:
+            raise UpstreamUnreachable(str(exc)) from exc
+
+        if resp.status_code >= 400:
+            raise UpstreamStatusError(resp.status_code, resp.text[:300])
+        return resp.json()
+
+    async def list_claims(self, *, api_key: str, since: datetime, limit: int) -> dict[str, Any]:
+        """Discovers recent claims for the tenant's linked HIP agency (GET /vetting/claims) — the
+        route that closes the "no upstream route exists to list a tenant's whole claim book" gap
+        `revenue_integrity.portfolio_report` documents. Same `X-API-Key` scoping as `vet_claim`;
+        the upstream route itself resolves the org's `hip_agency_id`, this client never sees it.
+        """
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url, timeout=self._timeout
+            ) as client:
+                resp = await client.get(
+                    "/api/v1/vetting/claims",
+                    params={"since": since.isoformat(), "limit": limit},
+                    headers={"X-API-Key": api_key},
                 )
         except httpx.HTTPError as exc:
             raise UpstreamUnreachable(str(exc)) from exc

@@ -27,6 +27,7 @@ class AgentName(str, Enum):
     ROUTER = "router"
     DATA = "data"
     RESEARCH = "research"
+    CAPABILITY = "capability"
     KNOWLEDGE_GRAPH = "knowledge_graph"
     CLINICAL = "clinical"
     REPORTING = "reporting"
@@ -113,6 +114,14 @@ class ArtifactRef(BaseModel):
     version: int = 1
     spec: dict[str, Any]
     created_by_agent: AgentName
+    parent_artifact_id: str | None = None
+    """Editable Artifacts (app/artifacts/context.py) — set when this turn's artifact is an edited
+    version of a prior one (from `PlanStep.input_overrides["edits_artifact_id"]`). `None` (the
+    default, every call site before this field existed) means a fresh, unrelated artifact — exactly
+    today's behavior. The real `version` bump/lineage row only happens at persistence time
+    (app/api/v2/conversations.py's `_persist_turn_outcome`), which re-resolves this id defensively
+    rather than trusting it — this field is just the carrier from graph node to that persistence
+    step."""
 
 
 class ReasoningStep(BaseModel):
@@ -178,3 +187,49 @@ class GraphState(TypedDict):
     approval: ApprovalState | None
     final_response: str | None
     error: str | None
+
+    # Re-planning loop (app/graph/nodes/observe.py) — plain fields, always read defensively via
+    # `.get(...)` at every call site (never `state[...]`) so no pre-existing initial-state dict
+    # anywhere (tests, conversations.py before this field existed) needs to supply them.
+    replan_count: int
+    """Rounds spent so far. Bumped only by observe_node; the graph's conditional edge after
+    capability_agent is what enforces the MAX_REPLAN_ROUNDS budget, not this field itself."""
+    replan_context: str | None
+    """The note from the last "replan" decision — fed to the next plan_node round so it tries
+    something different, not the same failing selection again."""
+    replan_decision: str | None
+    """Transient signal set by observe_node ("replan"|"ask_user"|"done") and read by the
+    conditional edge right after it. Harmless leftover state once consumed, same as
+    routing_decision already is between turns."""
+
+    # Planner observability (app/graph/nodes/trace.py) — same defensive-`.get(...)`-everywhere
+    # discipline as the replan fields above; no existing initial-state dict needs updating.
+    turn_started_at: datetime | None
+    """Set once, in conversations.py's initial_state — real wall-clock total-turn latency at
+    trace time, not a sum of component latencies (which would undercount scheduling/DB time)."""
+    plan_history: Annotated[list[dict], operator.add]
+    """Every round's plan (plan_node's own plan.model_dump()), appended alongside `plan`'s
+    plain overwrite — `plan` stays the router's single source of truth; this is the durable
+    round-by-round record for the trace. First entry is the turn's initial plan."""
+    observe_log: Annotated[list[dict], operator.add]
+    """Every round's observe_node decision ({"round","decision","note"}), appended alongside
+    replan_decision/replan_context's plain overwrite — same relationship as plan/plan_history."""
+    llm_calls: Annotated[list[dict], operator.add]
+    """One entry per LLM call this turn made (selection/observe/summarize), each carrying real
+    provider/model/token counts/latency from shared.llm.client.LLMUsage — never fabricated."""
+    execution_trace: dict | None
+    """Set once, by app/graph/nodes/trace.py, after governance_gate — the structured summary of
+    everything this turn did. Not written to the DB by the node itself; conversations.py persists
+    it alongside the assistant message, same as every other GraphState field."""
+
+    workspace_id: str | None
+    """Workspace Context (app/models/workspace.py) — the conversation's real workspace_id, set
+    once in conversations.py's initial_state from the conversation's own DB row. `None` means this
+    conversation isn't in any workspace (the default) — same defensive-`.get(...)`-everywhere
+    discipline as every other field added this session."""
+
+    target_artifact_id: str | None
+    """Editable Artifacts (app/artifacts/context.py) — explicit, non-inferred override from
+    `SendMessageRequest.target_artifact_id` (same precedent as `workspace_id`/`connector_hint`):
+    "edit THIS specific artifact" rather than "whatever I most recently produced in this
+    conversation" (the default `recent_artifact_context` falls back to when this is `None`)."""

@@ -353,7 +353,12 @@ class CapabilityHost:
     def _validate(self, descriptor: CapabilityDescriptor, request: CapabilityRequest) -> CapabilityRequest:
         """Validates the payload against the descriptor's declared input model, then hands the
         *coerced* payload onward — so defaults declared in the model are applied once, here, rather
-        than each capability re-deriving them."""
+        than each capability re-deriving them.
+
+        `mode="json"` is required, not cosmetic: this coerced payload is what `_record_invoked`
+        logs into the audit trail's JSONB `details` column. A non-JSON-primitive field (e.g. a
+        `datetime`, first introduced by claims.list_recent's `since`) surviving as a raw Python
+        object here crashes that insert — found live, not hypothetical."""
         try:
             parsed = descriptor.input_model.model_validate(request.payload)
         except Exception as exc:
@@ -361,7 +366,7 @@ class CapabilityHost:
                 f"Payload does not match {descriptor.qualified_name}'s input contract: {exc}",
                 capability=descriptor.name,
             ) from exc
-        return request.model_copy(update={"payload": parsed.model_dump()})
+        return request.model_copy(update={"payload": parsed.model_dump(mode="json")})
 
     async def _record_invoked(
         self, descriptor: CapabilityDescriptor, ctx: CapabilityContext, request: CapabilityRequest

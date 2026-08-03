@@ -14,6 +14,7 @@ Enhanced to handle:
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.dhis2_analytics import get_dhis2_analytics
@@ -21,7 +22,9 @@ from app.services.dhis2_metadata_cache import get_dhis2_metadata_cache
 
 logger = logging.getLogger("hiva.dhis2_nl_query")
 
-# Period patterns
+# Period patterns. Values here are DHIS2's built-in *relative* period
+# keywords (e.g. "LAST_4_QUARTERS") which the DHIS2 analytics API resolves
+# server-side against the current date — no local date math needed for these.
 PERIOD_PATTERNS = {
     "last month": "LAST_MONTH",
     "this month": "THIS_MONTH",
@@ -35,11 +38,26 @@ PERIOD_PATTERNS = {
     "last 4 quarters": "LAST_4_QUARTERS",
     "this financial year": "THIS_FINANCIAL_YEAR",
     "last financial year": "LAST_FINANCIAL_YEAR",
-    "q1": "2024Q1",
-    "q2": "2024Q2",
-    "q3": "2024Q3",
-    "q4": "2024Q4",
 }
+
+# Bare "q1".."q4" references need an explicit year to become a valid DHIS2
+# period identifier (unlike the relative keywords above) — resolved against
+# the current year at parse time rather than a fixed year (see
+# _resolve_bare_quarter_period). Previously hardcoded to "2024Qn", which
+# silently returned stale data once the year moved on; see Milestone 11 in
+# /root/.claude/plans/splendid-conjuring-dream.md.
+BARE_QUARTER_PATTERNS = {
+    "q1": 1,
+    "q2": 2,
+    "q3": 3,
+    "q4": 4,
+}
+
+
+def _resolve_bare_quarter_period(quarter: int, now: Optional[datetime] = None) -> str:
+    """Resolve a bare quarter reference ('q1'..'q4') to the current year's DHIS2 period code."""
+    year = (now or datetime.now()).year
+    return f"{year}Q{quarter}"
 
 # Program keywords mapping to common indicator patterns
 PROGRAM_KEYWORDS = {
@@ -104,14 +122,23 @@ class Dhis2NaturalLanguageQuery:
         if not matches:
             # No metadata matched the search terms — tell the user rather than
             # silently returning default/unrelated indicators.
+            search_terms_used = parsed.get("search_terms", [])
+            helpful_message = (
+                f"I couldn't find any indicators or data elements matching **{' '.join(search_terms_used[:3])}**. "
+                "\n\n**What you can try:**\n"
+                "• Use broader terms like 'malaria', 'immunization', 'ANC', 'deliveries', 'nutrition', or 'HIV'\n"
+                "• Check spelling - try 'antenatal' instead of 'prenatal', 'BCG' instead of 'tuberculosis vaccine'\n"
+                "• Use the dropdown selectors to browse available indicators\n"
+                "• Ask 'what data do we have?' to see all available indicators\n"
+                "\n**Common indicators:**\n"
+                "• ANC 1 coverage, ANC 4 coverage\n"
+                "• Deliveries, skilled birth attendance\n"
+                "• Malaria cases, malaria deaths\n"
+                "• BCG, Penta 3, Measles coverage"
+            )
             return {
                 "success": True,
-                "narration": (
-                    "I couldn't find indicators matching your question. "
-                    "Try asking about specific health programs like malaria, immunization, "
-                    "ANC, deliveries, nutrition, or HIV. You can also ask 'what data do we have' "
-                    "to see all available indicators."
-                ),
+                "narration": helpful_message,
                 "rows": [],
                 "headers": [],
                 "row_count": 0,
@@ -125,11 +152,17 @@ class Dhis2NaturalLanguageQuery:
                 "parsed": parsed,
             }
 
-        # Step 4: Build query with UIDs (more reliable than codes since some items lack codes)
+        # Step 4: Build query with UIDs (up to 100 indicators/data elements)
+        # Separate indicators from data elements for correct dx construction
         dx_codes = []
-        for match in matches[:5]:  # Up to 5 indicators
-            if match.get("uid"):
-                dx_codes.append(match["uid"])
+        has_data_elements = False
+        for match in matches[:100]:
+            uid = match.get("uid")
+            if not uid:
+                continue
+            dx_codes.append(uid)
+            if match.get("match_type") == "data_element":
+                has_data_elements = True
 
         if not dx_codes:
             return {
@@ -143,16 +176,60 @@ class Dhis2NaturalLanguageQuery:
         if parsed.get("is_trend"):
             pe_codes = ["LAST_4_QUARTERS"]
 
+        # Step 5b: Resolve org units from parsed location/level
+        ou_codes = await self._resolve_org_units(
+            connection_id, parsed.get("org_unit_names"), parsed.get("org_unit_level")
+        )
+
         # Step 6: Execute query using UIDs (default inputIdScheme)
         result = await self._analytics.query_analytics(
             connection_id=connection_id,
             org_id=org_id,
             dx=dx_codes,
             pe=pe_codes,
-            ou=["USER_ORGUNIT"],
+            ou=ou_codes,
             skip_meta=False,
             output_id_scheme="NAME",
+            include_num_den=has_data_elements,
         )
+
+        # Step 6b: If mixed query returned no rows and we have data elements,
+        # retry with only data element UIDs using aggregationType override.
+        # DHIS2 sometimes fails to aggregate data elements when mixed with indicators.
+        if result.get("success") and result.get("height", 0) == 0 and has_data_elements:
+            de_uids = [m["uid"] for m in matches[:100] if m.get("match_type") == "data_element" and m.get("uid")]
+            ind_uids = [m["uid"] for m in matches[:100] if m.get("match_type") == "indicator" and m.get("uid")]
+
+            # Try data elements alone first
+            if de_uids:
+                de_result = await self._analytics.query_analytics(
+                    connection_id=connection_id,
+                    org_id=org_id,
+                    dx=de_uids,
+                    pe=pe_codes,
+                    ou=ou_codes,
+                    skip_meta=False,
+                    output_id_scheme="NAME",
+                    include_num_den=True,
+                )
+                if de_result.get("success") and de_result.get("height", 0) > 0:
+                    result = de_result
+                    dx_codes = de_uids
+
+            # If still empty and we have indicators, try indicators alone
+            if result.get("height", 0) == 0 and ind_uids:
+                ind_result = await self._analytics.query_analytics(
+                    connection_id=connection_id,
+                    org_id=org_id,
+                    dx=ind_uids,
+                    pe=pe_codes,
+                    ou=ou_codes,
+                    skip_meta=False,
+                    output_id_scheme="NAME",
+                )
+                if ind_result.get("success") and ind_result.get("height", 0) > 0:
+                    result = ind_result
+                    dx_codes = ind_uids
 
         if not result.get("success"):
             raw_error = result.get("error", "")
@@ -276,6 +353,9 @@ class Dhis2NaturalLanguageQuery:
         for pattern, period_code in PERIOD_PATTERNS.items():
             if pattern in question_lower:
                 periods.append(period_code)
+        for pattern, quarter_num in BARE_QUARTER_PATTERNS.items():
+            if pattern in question_lower:
+                periods.append(_resolve_bare_quarter_period(quarter_num))
 
         # Detect if asking for trend
         is_trend = any(
@@ -296,6 +376,53 @@ class Dhis2NaturalLanguageQuery:
                 program_filter = program
                 break
 
+        # Extract org unit level references
+        import re
+        org_unit_level = None
+        org_unit_names = []
+
+        level_patterns = [
+            (r'\blevel\s*(\d)\b', lambda m: int(m.group(1))),
+            (r'\bhealth\s*facilit(y|ies)\b', lambda m: 6),
+            (r'\bfacility\s*level\b', lambda m: 6),
+            (r'\bfacilities\b', lambda m: 6),
+            (r'\bcommunity\s*level\b', lambda m: 5),
+            (r'\bcommunities\b', lambda m: 5),
+            (r'\bward\s*level\b', lambda m: 4),
+            (r'\bwards?\b', lambda m: 4),
+            (r'\blga\s*level\b', lambda m: 3),
+            (r'\blgas?\b', lambda m: 3),
+            (r'\bstate\s*level\b', lambda m: 2),
+            (r'\bstates?\b', lambda m: 2),
+            (r'\bnational\s*level\b', lambda m: 1),
+            (r'\bnational\b', lambda m: 1),
+        ]
+        for pattern, extractor in level_patterns:
+            match = re.search(pattern, question_lower)
+            if match:
+                org_unit_level = extractor(match)
+                break
+
+        # Extract location names (after "in" prepositions, only proper nouns before keywords or end)
+        # Match pattern: "in <Capitalized Word(s)>" followed by space and keyword OR end of text
+        # Use non-greedy matching and stop at first keyword
+        location_match = re.search(
+            r'\bin\s+([A-Z][A-Za-z\s]{2,25}?)(?:\s+(?:state|lga|ward|facility|level|for|in|at|during|over)|$)',
+            question,
+            re.IGNORECASE,
+        )
+        if location_match:
+            candidate = location_match.group(1).strip()
+            # Remove trailing "state", "lga" etc if captured
+            for suffix in [" state", " lga", " ward", " facility"]:
+                if candidate.lower().endswith(suffix):
+                    candidate = candidate[:-len(suffix)].strip()
+
+            # Exclude if it's just a time phrase or contains time words
+            time_words = {"last", "this", "current", "previous", "year", "month", "quarter", "week", "the"}
+            if candidate and not any(word in candidate.lower().split() for word in time_words):
+                org_unit_names = [candidate]
+
         # Extract search terms (all relevant words)
         stop_words = {
             "show", "what", "how", "many", "total", "give", "me", "the", "a", "an",
@@ -305,10 +432,16 @@ class Dhis2NaturalLanguageQuery:
             "last", "this", "next", "all", "every",
             "hello", "hi", "hey", "there", "thanks", "thank", "you",
             "tell", "about", "get", "number", "much", "data",
+            "level", "ward", "lga", "state", "national", "facility",
         }
 
         words = question_lower.split()
         search_terms = [w for w in words if w not in stop_words and len(w) > 2]
+
+        # Remove extracted location names from search terms
+        if org_unit_names:
+            location_words = set(org_unit_names[0].lower().split())
+            search_terms = [t for t in search_terms if t not in location_words]
 
         # Add program terms to search
         if program_filter:
@@ -323,6 +456,8 @@ class Dhis2NaturalLanguageQuery:
             "is_list_request": is_list_request,
             "is_vague": is_vague,
             "is_conversational": is_conversational,
+            "org_unit_level": org_unit_level,
+            "org_unit_names": org_unit_names,
         }
 
     async def _search_metadata(
@@ -370,6 +505,48 @@ class Dhis2NaturalLanguageQuery:
             all_matches.sort(key=sort_key)
 
         return all_matches[:limit]
+
+    async def _resolve_org_units(
+        self,
+        connection_id: str,
+        org_unit_names: Optional[List[str]],
+        org_unit_level: Optional[int],
+    ) -> List[str]:
+        """
+        Resolve parsed org unit names/levels to DHIS2 ou dimension values.
+
+        Returns a list of ou dimension tokens:
+        - Specific org unit UIDs if a name was matched
+        - "LEVEL-{n}" if a level was requested (optionally scoped to a matched parent)
+        - ["USER_ORGUNIT"] as fallback when nothing was specified
+        """
+        ou_codes: List[str] = []
+
+        # Try to resolve named org units from cache
+        if org_unit_names:
+            for name in org_unit_names:
+                matches = await self._cache.get_org_units(connection_id, search=name, limit=5)
+                if matches:
+                    # Take the best match (shortest name that contains the search = most specific)
+                    best = min(matches, key=lambda m: len(m.get("display_name", "")))
+                    uid = best.get("uid")
+                    matched_level = best.get("level")
+                    if uid:
+                        if org_unit_level and org_unit_level > (matched_level or 1):
+                            # User wants children at a deeper level within this parent
+                            ou_codes.append(f"LEVEL-{org_unit_level};{uid}")
+                        else:
+                            ou_codes.append(uid)
+
+        # If only a level was specified (no named org unit), use LEVEL-n
+        if not ou_codes and org_unit_level:
+            ou_codes.append(f"LEVEL-{org_unit_level}")
+
+        # Fallback
+        if not ou_codes:
+            ou_codes.append("USER_ORGUNIT")
+
+        return ou_codes
 
     async def _get_default_indicators(
         self, connection_id: str
@@ -569,10 +746,34 @@ class Dhis2NaturalLanguageQuery:
 
         if height == 0:
             logger.info("[NARRATE_DEBUG] height=0, returning early with fallback")
-            return (
-                "No data found. Try selecting different indicators, periods, or locations using the dropdowns.",
-                "fallback",
-            )
+
+            # Provide specific guidance based on what was queried
+            helpful_message = "No data found for your query. "
+
+            # Check what dimensions were used
+            dx_info = f"{len(matches)} indicator(s)" if matches else "no indicators"
+            pe_info = parsed.get("periods", ["LAST_4_QUARTERS"])[0] if parsed.get("periods") else "LAST_4_QUARTERS"
+            ou_info = parsed.get("org_unit_level") or parsed.get("org_unit_names") or "your org unit"
+
+            helpful_message += f"I searched for **{dx_info}** "
+            helpful_message += f"in **{pe_info}** "
+            helpful_message += f"at **{ou_info}**. "
+
+            # Suggest what to try
+            suggestions = []
+            if not parsed.get("periods"):
+                suggestions.append("try specifying a different time period (e.g., 'last year', 'this quarter')")
+            if parsed.get("org_unit_level"):
+                suggestions.append(f"check if data is reported at level {parsed.get('org_unit_level')} - try a different level")
+            if matches:
+                suggestions.append("verify these indicators have data for the selected period")
+            else:
+                suggestions.append("try different search terms or use the dropdown to select indicators")
+
+            if suggestions:
+                helpful_message += "\n\n**Try:**\n" + "\n".join(f"• {s}" for s in suggestions[:3])
+
+            return (helpful_message, "fallback")
 
         # Build structured context for LLM
         context = self._build_narration_context(question, parsed, query_result, matches)

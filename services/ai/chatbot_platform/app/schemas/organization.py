@@ -22,6 +22,9 @@ class OrganizationUpdate(BaseModel):
     is_public_facing: Optional[bool] = None
     max_chatbots: Optional[int] = Field(None, ge=1, le=100)
     plan_id: Optional[UUID] = None
+    hip_agency_id: Optional[int] = Field(
+        None, description="Links this org to a HIP MySQL claims database agency_id"
+    )
 
 
 class OrganizationResponse(BaseModel):
@@ -34,6 +37,7 @@ class OrganizationResponse(BaseModel):
     is_public_facing: bool = False
     max_chatbots: int
     plan_id: Optional[UUID]
+    hip_agency_id: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

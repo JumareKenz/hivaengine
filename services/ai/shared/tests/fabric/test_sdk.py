@@ -10,6 +10,7 @@ matters — that a server-side typed failure re-raises as the same exception cla
 import pytest
 from fastapi import FastAPI, HTTPException
 
+from shared.fabric.composition.errors import WorkflowNotFound, WorkflowValidationFailed
 from shared.fabric.contracts import (
     CapabilityError,
     CapabilityNotFound,
@@ -72,6 +73,38 @@ def build_app() -> FastAPI:
     @app.get("/health/diagnostics")
     async def diagnostics():
         return {"status": "healthy", "capabilities": {"data.query@1.0.0": {"status": "healthy"}}}
+
+    @app.get("/api/v2/workflows")
+    async def list_workflows():
+        return [{"name": "test.flow", "version": "0.1.0", "title": "Test flow"}]
+
+    @app.get("/api/v2/workflows/{name}")
+    async def describe_workflow(name: str, version: str | None = None):
+        if name != "test.flow":
+            raise HTTPException(404, detail={"code": "workflow_not_found", "message": f"No {name}"})
+        return {"name": "test.flow", "version": "0.1.0", "title": "Test flow", "steps": ["s1"]}
+
+    @app.post("/api/v2/workflows/validate")
+    async def validate_workflow(body: dict):
+        if body["name"] == "bad.flow":
+            raise HTTPException(422, detail={"code": "workflow_validation_failed", "message": "step unresolved"})
+        return {"workflow": "test.flow@0.1.0", "valid": True, "batches": [["s1"]], "resolved_steps": {"s1": "data.query@1.0.0"}}
+
+    @app.post("/api/v2/workflows/execute")
+    async def execute_workflow(body: dict):
+        return {
+            "workflow": "test.flow", "version": "0.1.0", "success": True, "correlation_id": "corr-1",
+            "halted_at": None, "halt_message": None,
+            "output": {"s1": {"answer": "ok"}},
+            "steps": {"s1": {"success": True, "capability": "data.query", "version": "1.0.0", "output": {"answer": "ok"}}},
+            "evidence": {
+                "s1": {
+                    "step_id": "s1", "capability": "data.query", "version": "1.0.0", "success": True,
+                    "input_hash": "abc", "output_hash": "def", "confidence": None, "execution_ms": 5,
+                    "correlation_id": "corr-1", "approval_required": False, "error": None, "skipped": False,
+                }
+            },
+        }
 
     return app
 
@@ -207,3 +240,42 @@ class TestConstruction:
 
     def test_token_is_sent_as_a_bearer_credential(self):
         assert HivaClient("http://test", token="abc")._client.headers["authorization"] == "Bearer abc"
+
+
+@pytest.mark.asyncio
+class TestWorkflows:
+    """Same style as TestDiscovery/TestInvocation above, for the four workflow methods."""
+
+    async def test_lists_workflows(self, client):
+        async with client:
+            assert (await client.list_workflows())[0]["name"] == "test.flow"
+
+    async def test_describes_a_workflow(self, client):
+        async with client:
+            detail = await client.describe_workflow("test.flow")
+        assert detail["steps"] == ["s1"]
+
+    async def test_describe_unknown_workflow_raises_workflow_not_found(self, client):
+        async with client:
+            with pytest.raises(WorkflowNotFound):
+                await client.describe_workflow("nope.missing")
+
+    async def test_validates_a_workflow_without_executing_it(self, client):
+        async with client:
+            plan = await client.validate_workflow("test.flow")
+        assert plan["valid"] is True
+        assert plan["batches"] == [["s1"]]
+
+    async def test_invalid_workflow_raises_workflow_validation_failed(self, client):
+        async with client:
+            with pytest.raises(WorkflowValidationFailed):
+                await client.validate_workflow("bad.flow")
+
+    async def test_executes_a_workflow_and_returns_a_typed_result(self, client):
+        async with client:
+            result = await client.execute_workflow("test.flow", {"claim_id": "CLM1"})
+
+        assert result.success is True
+        assert result.output["s1"]["answer"] == "ok"
+        assert result.evidence["s1"].confidence is None
+        assert result.steps["s1"]["output"]["answer"] == "ok"  # never lose provenance

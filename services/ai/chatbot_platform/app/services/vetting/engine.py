@@ -91,18 +91,29 @@ class VettingEngine:
             plan = data["plan"]
             tariffs = data["tariffs"]
             drugs = data["drugs"]
+            drug_stats = data.get("drug_stats", {})  # Historical statistics
+            provider_risk = data.get("provider_risk")  # Provider risk profile
 
-            # Step 2: Run deterministic checks
+            # Step 2: Run intelligent data-driven checks
             logger.info(f"[{vetting_id}] Running vetting checks: {enabled_checks}")
+            if drug_stats:
+                logger.info(f"[{vetting_id}] Using historical stats for {len(drug_stats)} drugs")
+            if provider_risk:
+                logger.info(
+                    f"[{vetting_id}] Provider risk: {provider_risk.get('risk_level', 'UNKNOWN')} "
+                    f"(score {provider_risk.get('risk_score', 0):.1f})"
+                )
 
             all_check_results = []
 
             if "price" in enabled_checks:
-                price_results = check_price_variance(service_lines, tariffs, price_tolerance)
+                price_results = check_price_variance(
+                    service_lines, tariffs, price_tolerance, drug_stats, provider_risk
+                )
                 all_check_results.extend(price_results)
 
             if "dosage" in enabled_checks:
-                dosage_results = check_dosage_validity(service_lines, drugs)
+                dosage_results = check_dosage_validity(service_lines, drugs, drug_stats)
                 all_check_results.extend(dosage_results)
 
             if "eligibility" in enabled_checks:
@@ -115,7 +126,7 @@ class VettingEngine:
 
             # Step 3: Calculate totals and status
             claim_summary = self._build_claim_summary(claim, service_lines, all_check_results)
-            overall_status = self._determine_overall_status(all_check_results)
+            overall_status = self._determine_overall_status(all_check_results, provider_risk)
 
             # Step 4: Generate AI recommendation
             ai_recommendation = None
@@ -221,20 +232,37 @@ class VettingEngine:
             ],
         }
 
-    def _determine_overall_status(self, check_results: List) -> str:
+    def _determine_overall_status(
+        self, check_results: List, provider_risk: Optional[Dict] = None
+    ) -> str:
         """
         Determine overall vetting status from check results.
+
+        Args:
+            check_results: List of check results
+            provider_risk: Optional provider risk profile
 
         Returns: PASS | QUERY | REJECT
         """
         fail_count = sum(1 for r in check_results if r.status.value == "FAIL")
         query_count = sum(1 for r in check_results if r.status.value == "QUERY")
+        pass_count = sum(1 for r in check_results if r.status.value == "PASS")
 
+        # PRIORITY 4: Risk-based routing for CRITICAL providers
+        if provider_risk and provider_risk.get('risk_level') == 'CRITICAL':
+            # CRITICAL providers always get manual review
+            if fail_count > 0:
+                return "REJECT"
+            else:
+                return "QUERY"  # Force QUERY even if all checks pass
+
+        # Standard logic
         if fail_count > 0:
             return "REJECT"
         elif query_count > 0:
             return "QUERY"
         else:
+            # PRIORITY 3: Allow PASS status for clean claims
             return "PASS"
 
     def _parse_decimal(self, value: Any) -> Decimal:

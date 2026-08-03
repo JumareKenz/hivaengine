@@ -48,6 +48,60 @@ async def _call_openai_compatible(
     return ""
 
 
+_shared_llm_client = None
+
+
+async def _call_llm_via_shared_client(
+    messages: List[Dict],
+    temperature: float,
+    max_tokens: int,
+) -> str:
+    """
+    USE_SHARED_LLM_CLIENT=True path: delegate to shared.llm.SharedLLMClient
+    (same Groq -> RunPod chain, plus retry-on-timeout and a circuit breaker
+    per provider) instead of this file's own implementation.
+
+    Imported lazily so the default (flag off) code path never requires
+    shared.llm's dependencies (tenacity) to be installed. Errors are
+    re-raised as this module's own LLMError so existing callers' except
+    clauses don't need to change.
+    """
+    global _shared_llm_client
+    if _shared_llm_client is None:
+        from shared.llm import ProviderSpec, SharedLLMClient
+
+        providers = []
+        openrouter_key = settings.OPENROUTER_API_KEY or settings.GROQ_API_KEY
+        if openrouter_key:
+            providers.append(
+                ProviderSpec(
+                    name="groq",
+                    kind="openai_compatible",
+                    api_key=openrouter_key,
+                    base_url=settings.OPENROUTER_BASE_URL,
+                    model=settings.OPENROUTER_MODEL or settings.GROQ_MODEL,
+                )
+            )
+        if settings.RUNPOD_API_URL and settings.RUNPOD_API_KEY:
+            providers.append(
+                ProviderSpec(
+                    name="runpod",
+                    kind="openai_compatible",
+                    api_key=settings.RUNPOD_API_KEY,
+                    base_url=settings.RUNPOD_API_URL,
+                    model=settings.RUNPOD_MODEL,
+                )
+            )
+        _shared_llm_client = SharedLLMClient(providers=providers, timeout=LLM_TIMEOUT)
+
+    from shared.llm.errors import LLMError as SharedLLMError
+
+    try:
+        return await _shared_llm_client.chat(messages, temperature=temperature, max_tokens=max_tokens)
+    except SharedLLMError as e:
+        raise LLMError(str(e)) from e
+
+
 async def call_llm(
     messages: List[Dict],
     temperature: float = 0.1,
@@ -57,6 +111,9 @@ async def call_llm(
     Call LLM with Groq → RunPod failover chain.
     Returns the generated text.
     """
+    if settings.USE_SHARED_LLM_CLIENT:
+        return await _call_llm_via_shared_client(messages, temperature, max_tokens)
+
     errors = []
 
     # 1. Try Groq

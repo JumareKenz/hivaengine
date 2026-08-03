@@ -2,6 +2,8 @@
 tri-state verdicts, and error translation. The real upstream round-trip is covered by the E2E
 verification script; what these pin is this package's own logic."""
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from shared.fabric.contracts import (
@@ -18,6 +20,7 @@ from hiva_claims_intelligence.capabilities import (
     DrugSafetyCapability,
     EligibilityCapability,
     FinancialImpactCapability,
+    ListRecentClaimsCapability,
     PriceIntegrityCapability,
     PriorAuthorizationFlagCapability,
     QualityScoreCapability,
@@ -27,6 +30,7 @@ from hiva_claims_intelligence.upstream import UpstreamUnreachable
 from tests.fixtures import (
     FakeSecrets,
     FakeUpstream,
+    list_claims_response,
     price_check,
     simple_check,
     status_error,
@@ -259,3 +263,51 @@ async def test_invalid_payload_rejected_before_any_upstream_call():
     with pytest.raises(Exception):
         await cap.execute(CapabilityRequest(payload={"claim_id": ""}), CTX)
     assert upstream.calls == []
+
+
+async def test_list_recent_forwards_explicit_since_and_limit():
+    upstream = FakeUpstream(list_claims_response())
+    cap = ListRecentClaimsCapability(secrets=FakeSecrets(), upstream=upstream)
+
+    result = await cap.execute(
+        CapabilityRequest(payload={"since": "2026-07-01T00:00:00+00:00", "limit": 5}), CTX
+    )
+
+    assert result.success
+    assert result.output["count"] == 2
+    assert [c["claim_id"] for c in result.output["claims"]] == ["CLM-TEST-1", "CLM-TEST-2"]
+    call = upstream.calls[0]
+    assert call["limit"] == 5
+    assert call["since"].isoformat() == "2026-07-01T00:00:00+00:00"
+    assert call["api_key"] == "org-api-key"
+
+
+async def test_list_recent_defaults_to_last_24_hours():
+    upstream = FakeUpstream(list_claims_response(claims=[]))
+    cap = ListRecentClaimsCapability(secrets=FakeSecrets(), upstream=upstream)
+
+    before = datetime.now(timezone.utc)
+    result = await cap.execute(CapabilityRequest(payload={}), CTX)
+    after = datetime.now(timezone.utc)
+
+    assert result.output["count"] == 0
+    call = upstream.calls[0]
+    assert call["limit"] == 20
+    assert before - timedelta(hours=24, seconds=5) <= call["since"] <= after - timedelta(hours=24) + timedelta(seconds=5)
+
+
+async def test_list_recent_rejects_limit_above_the_bound():
+    upstream = FakeUpstream(list_claims_response())
+    cap = ListRecentClaimsCapability(secrets=FakeSecrets(), upstream=upstream)
+    with pytest.raises(Exception):
+        await cap.execute(CapabilityRequest(payload={"limit": 51}), CTX)
+    assert upstream.calls == []
+
+
+async def test_list_recent_unmapped_org_is_capability_unavailable():
+    """422 from GET /vetting/claims means "org not linked to a HIP agency" — a distinct message
+    from the single-claim vetting route's 422 ("claim DB unreachable")."""
+    upstream = FakeUpstream(error=status_error(422))
+    cap = ListRecentClaimsCapability(secrets=FakeSecrets(), upstream=upstream)
+    with pytest.raises(CapabilityUnavailable, match="not linked to a HIP agency"):
+        await cap.execute(CapabilityRequest(payload={}), CTX)

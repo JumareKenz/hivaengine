@@ -84,10 +84,11 @@ class Dhis2AnalyticsQuery:
         filters: Optional[List[str]] = None,
         skip_meta: bool = True,
         output_id_scheme: str = "UID",
+        include_num_den: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute an analytics query against DHIS2.
-        
+
         Args:
             connection_id: The DHIS2 connection ID
             org_id: The organisation ID
@@ -97,7 +98,8 @@ class Dhis2AnalyticsQuery:
             filters: Optional filter dimensions
             skip_meta: Skip metadata in response (faster)
             output_id_scheme: Use UID, CODE, or NAME
-        
+            include_num_den: Include numerator/denominator columns (needed for data elements)
+
         Returns:
             Dict with success, data, metadata, error
         """
@@ -131,6 +133,8 @@ class Dhis2AnalyticsQuery:
             params["filter"] = filter_list
         if skip_meta:
             params["skipMeta"] = "true"
+        if include_num_den:
+            params["includeNumDen"] = "true"
         params["outputIdScheme"] = output_id_scheme
 
         # Make request
@@ -314,6 +318,82 @@ class Dhis2AnalyticsQuery:
             logger.error(f"Outlier detection failed: {e}")
             return {"success": False, "error": str(e)}
 
+    async def get_validation_rules_by_ids(
+        self,
+        connection_id: str,
+        org_id: str,
+        rule_ids: List[str],
+    ) -> Dict[str, Any]:
+        """
+        Fetch validation rules by their IDs with full details.
+
+        Returns:
+            Dict with success, validationRules (dict mapping id -> rule details), error
+        """
+        if not rule_ids:
+            return {"success": True, "validationRules": {}}
+
+        creds = await self.get_connection_credentials(connection_id, org_id)
+        if not creds:
+            return {"success": False, "error": "Connection not found or not active"}
+
+        dhis2_url, username, password = creds
+        client = await self._get_client()
+        base_url = _dhis2_base_url(dhis2_url)
+
+        # Fetch validation rules by ID
+        url = f"{base_url}/api/validationRules"
+        params = {
+            "filter": f"id:in:[{','.join(rule_ids)}]",
+            "fields": "id,name,description,instruction,importance,leftSide[expression,description],operator,rightSide[expression,description]",
+            "paging": "false",
+        }
+
+        try:
+            resp = await client.get(
+                url,
+                params=params,
+                auth=(username, password),
+            )
+
+            if resp.status_code == 401:
+                return {"success": False, "error": "Authentication failed - check credentials"}
+            if resp.status_code == 403:
+                return {"success": False, "error": "Access denied - insufficient permissions"}
+
+            resp.raise_for_status()
+            data = resp.json()
+
+            # Log the validation rules response (debug-only: this is a normal
+            # success path, not an error condition — see Milestone 13 in
+            # /root/.claude/plans/splendid-conjuring-dream.md)
+            import json
+            logger.debug(f"=== VALIDATION RULES API RESPONSE ===")
+            logger.debug(f"Fetched {len(data.get('validationRules', []))} validation rules")
+            if data.get("validationRules"):
+                sample = data["validationRules"][0]
+                logger.debug(f"Sample rule keys: {list(sample.keys())}")
+                logger.debug(f"Sample rule full: {json.dumps(sample, indent=2)[:1500]}")
+
+            # Convert list to dict keyed by rule ID
+            rules_dict = {
+                rule["id"]: rule
+                for rule in data.get("validationRules", [])
+            }
+
+            return {
+                "success": True,
+                "validationRules": rules_dict,
+            }
+
+        except httpx.TimeoutException:
+            return {"success": False, "error": "Request timed out"}
+        except httpx.HTTPStatusError as e:
+            return {"success": False, "error": f"HTTP error: {e.response.status_code}"}
+        except Exception as e:
+            logger.error(f"Fetch validation rules failed: {e}")
+            return {"success": False, "error": str(e)}
+
     async def get_validation_rule_groups(
         self,
         connection_id: str,
@@ -434,8 +514,36 @@ class Dhis2AnalyticsQuery:
             resp.raise_for_status()
             data = resp.json()
 
-            # The response is an array of violations
-            violations = data if isinstance(data, list) else []
+            # Log the raw response for debugging (debug-only: this is a normal
+            # success path, not an error condition — see Milestone 13 in
+            # /root/.claude/plans/splendid-conjuring-dream.md)
+            import json
+            logger.debug(f"=== DHIS2 VALIDATION RAW RESPONSE ===")
+            logger.debug(f"Response type: {type(data)}")
+            logger.debug(f"Response keys: {data.keys() if isinstance(data, dict) else 'not a dict'}")
+            logger.debug(f"Full response (first 2000 chars): {json.dumps(data, indent=2)[:2000]}")
+
+            # DHIS2 returns {"validationRuleViolations": [...]} structure
+            # Extract the violations array from the wrapper
+            if isinstance(data, dict) and "validationRuleViolations" in data:
+                violations = data.get("validationRuleViolations", [])
+                logger.debug(f"Extracted {len(violations)} violations from validationRuleViolations wrapper")
+            elif isinstance(data, list):
+                # Fallback: if response is already a list, use it directly
+                violations = data
+                logger.debug(f"Using {len(violations)} violations from direct list response")
+            else:
+                violations = []
+                # This one IS a genuine anomaly (DHIS2 returned neither the documented
+                # wrapper nor a bare list) — kept at warning, not demoted with the rest.
+                logger.warning(f"Unexpected validation response format: {type(data)}")
+
+            # Log first few violations with ALL their keys
+            if violations:
+                for i, v in enumerate(violations[:3]):
+                    if isinstance(v, dict):
+                        logger.debug(f"Violation {i} keys: {list(v.keys())}")
+                        logger.debug(f"Violation {i} full data: {json.dumps(v, indent=2)[:500]}")
 
             return {
                 "success": True,

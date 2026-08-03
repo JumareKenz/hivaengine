@@ -87,6 +87,8 @@ class GroundedGenerator:
     3. Citations are extracted for audit trails
     """
     
+    _shared_llm_client: Optional[Any] = None  # lazily built, see _call_llm_via_shared_client
+
     def __init__(self, config: Optional[Any] = None):
         self.config = config or provider_rag_config
         
@@ -198,8 +200,15 @@ class GroundedGenerator:
     ) -> str:
         """
         Call the LLM to generate a grounded response.
-        
+
         Uses the configured LLM API with strict temperature settings.
+
+        When settings.USE_SHARED_LLM_CLIENT is True, delegates to
+        shared.llm.SharedLLMClient instead (adds retry-on-timeout and a
+        circuit breaker around the same Groq call — this method otherwise
+        has neither and raises a bare Exception on any failure). The
+        enclosing generate() retry/fallback loop catches Exception broadly
+        already, so no error-type contract changes either way.
         """
         # Build the prompt
         user_prompt = f"""RETRIEVED CONTEXT:
@@ -208,12 +217,15 @@ class GroundedGenerator:
 USER QUESTION: {query}
 
 Based ONLY on the context above, provide a helpful answer. If the context doesn't contain the needed information, say so clearly."""
-        
+
         messages = [
             {"role": "system", "content": GROUNDED_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ]
-        
+
+        if settings.USE_SHARED_LLM_CLIENT:
+            return await self._call_llm_via_shared_client(messages)
+
         # Prepare API call — use Groq as the primary LLM
         api_key = settings.effective_llm_api_key
         base_url = settings.effective_llm_base_url.rstrip("/")
@@ -246,6 +258,29 @@ Based ONLY on the context above, provide a helpful answer. If the context doesn'
         if choices:
             return (choices[0].get("message", {}).get("content") or "").strip()
         return ""
+
+    async def _call_llm_via_shared_client(self, messages: list[dict]) -> str:
+        """USE_SHARED_LLM_CLIENT=True path. Imported lazily so the default
+        (flag off) path never requires shared.llm's dependencies (tenacity)."""
+        from shared.llm import ProviderSpec, SharedLLMClient
+
+        if GroundedGenerator._shared_llm_client is None:
+            GroundedGenerator._shared_llm_client = SharedLLMClient(
+                providers=[
+                    ProviderSpec(
+                        name="groq",
+                        kind="openai_compatible",
+                        api_key=settings.effective_llm_api_key,
+                        base_url=settings.effective_llm_base_url,
+                        model=settings.GROQ_MODELS[0] if settings.GROQ_MODELS else settings.LLM_MODEL,
+                    )
+                ],
+                timeout=float(settings.LLM_TIMEOUT_SECONDS),
+            )
+
+        return await GroundedGenerator._shared_llm_client.chat(
+            messages, temperature=self.config.temperature, max_tokens=self.config.max_response_tokens
+        )
 
     def _handle_token_truncation(self, response: str) -> str:
         """

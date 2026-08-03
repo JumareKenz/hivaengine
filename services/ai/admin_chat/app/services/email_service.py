@@ -143,6 +143,68 @@ class EmailService:
             logger.error(f"Failed to send report email: {exc}")
             return False
 
+    def send_email(self, recipients: List[str], subject: str, html_body: str) -> bool:
+        """Generic HTML email, no attachment, no DHIS2-report template — for arbitrary
+        agent-composed messages (see app/api/v1/portal/notifications.py). Kept separate from
+        send_report_email rather than generalizing that method in place, since
+        report_scheduler.py's production path already depends on its exact signature/template
+        and this shouldn't risk touching that."""
+        if not self.enabled:
+            logger.warning(f"Email service disabled — cannot send to {recipients}")
+            return False
+
+        if self.use_resend:
+            try:
+                return self._send_html_via_resend(recipients, subject, html_body)
+            except Exception as exc:
+                logger.error(f"Resend API failed: {exc}")
+                if not (self.smtp_host and self.smtp_user and self.smtp_password):
+                    return False
+                logger.info("Falling back to SMTP...")
+
+        try:
+            return self._send_html_via_smtp(recipients, subject, html_body)
+        except Exception as exc:
+            logger.error(f"Failed to send email: {exc}")
+            return False
+
+    def _send_html_via_resend(self, recipients: List[str], subject: str, html_body: str) -> bool:
+        import httpx
+
+        payload = {
+            "from": f"{self.from_name} <{self.from_email}>",
+            "to": recipients,
+            "subject": subject,
+            "html": html_body,
+        }
+        response = httpx.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {self.resend_api_key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=30.0,
+        )
+        if response.status_code in (200, 201):
+            email_id = response.json().get("id", "unknown")
+            logger.info(f"Email sent via Resend to {recipients} (id: {email_id})")
+            return True
+        logger.error(f"Resend API error {response.status_code}: {response.text}")
+        raise Exception(f"Resend API returned {response.status_code}")
+
+    def _send_html_via_smtp(self, recipients: List[str], subject: str, html_body: str) -> bool:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = f"{self.from_name} <{self.from_email}>"
+        msg["To"] = ", ".join(recipients)
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+        with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
+            server.starttls()
+            server.login(self.smtp_user, self.smtp_password)
+            server.send_message(msg)
+
+        logger.info(f"Email sent via SMTP to {recipients}")
+        return True
+
     def _send_via_resend(
         self,
         recipients: List[str],

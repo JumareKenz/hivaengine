@@ -313,6 +313,8 @@ class JWTProvider:
             roles=payload.get("roles", []),
             state_code=payload.get("state_code"),
             organization_id=payload.get("org_id"),
+            organization_name=payload.get("org_name"),
+            org_role=payload.get("org_role"),
             issued_at=issued_at,
             expires_at=expires_at,
             token_id=payload.get("jti")

@@ -84,6 +84,15 @@ class Settings(BaseSettings):
     # PostgreSQL for state configs
     POSTGRES_URL: Optional[str] = None
 
+    # Shared LLM client migration flag — DISABLED by default. When True,
+    # providers_rag/generator.py's GroundedGenerator._call_llm() delegates to
+    # shared.llm.SharedLLMClient (adds provider fallback + retry-on-timeout +
+    # circuit breaker; today this method has none of those, single provider,
+    # bare `raise Exception` on failure) instead of its own raw httpx call.
+    # Same pattern as admin_chat/chatbot_platform's USE_SHARED_LLM_CLIENT.
+    # See /root/.claude/plans/splendid-conjuring-dream.md.
+    USE_SHARED_LLM_CLIENT: bool = False
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

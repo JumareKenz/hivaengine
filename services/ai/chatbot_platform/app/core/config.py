@@ -118,9 +118,46 @@ class PlatformSettings(BaseSettings):
         default=True,
         description="Enable NLI-based grounding verification (semantic entailment)",
     )
+
+    # Shared query classifier migration flag — DISABLED by default.
+    # When True, app/safety/query_classifier.py's classify_query() delegates
+    # to shared.classification.adapters.classify_for_chatbot_platform instead
+    # of running its own regex logic. Return shape is unchanged either way —
+    # proven equivalent in shared/tests/test_classification_equivalence.py.
+    # See /root/.claude/plans/splendid-conjuring-dream.md ("Milestone 3").
+    USE_SHARED_CLASSIFIER: bool = Field(
+        default=False,
+        description="Delegate query classification to shared.classification instead of the private regex implementation",
+    )
+
+    # Shared LLM client migration flag — DISABLED by default. When True,
+    # app/services/llm_client.py's call_llm() delegates to
+    # shared.llm.SharedLLMClient (same Groq -> RunPod provider chain, plus
+    # retry-on-timeout and a circuit breaker per provider) instead of its own
+    # implementation. Public signature and error type are unchanged either
+    # way. Same pattern as admin_chat's USE_SHARED_LLM_CLIENT (Milestone 2).
+    # See /root/.claude/plans/splendid-conjuring-dream.md.
+    USE_SHARED_LLM_CLIENT: bool = Field(
+        default=False,
+        description="Delegate call_llm() to shared.llm.SharedLLMClient instead of the private Groq/RunPod implementation",
+    )
     NLI_MODEL: str = "cross-encoder/nli-deberta-v3-base"  # Efficient NLI model
     NLI_ENTAILMENT_THRESHOLD: float = 0.65  # Minimum entailment score
     NLI_BATCH_SIZE: int = 4  # Batch size for efficiency
+
+    # Shadow-mode NLI grounding measurement — DISABLED by default, independent
+    # of ENABLE_NLI_GROUNDING. When True, rag_engine.py fires a fire-and-forget
+    # comparison of NLI-with-reformat-retry grounding against the real
+    # (term-overlap) decision, logged for analysis only — never affects what's
+    # actually returned to the user. See splendid-conjuring-dream.md ("Milestone 4").
+    SHADOW_NLI_GROUNDING: bool = Field(
+        default=False,
+        description="Compute NLI grounding (with reformat-retry) in parallel for comparison logging only",
+    )
+    SHADOW_NLI_GROUNDING_SAMPLE_RATE: float = Field(
+        default=0.1,
+        description="Fraction of requests to run the shadow NLI grounding check on, when SHADOW_NLI_GROUNDING is enabled",
+    )
 
     # Adaptive retrieval weights - rebalance when keyword match is strong
     ADAPTIVE_RETRIEVAL_WEIGHTS: bool = Field(

@@ -106,6 +106,39 @@ def register_connector_capabilities(
                 "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
             },
         ),
+        (
+            "fhir",
+            {
+                "name": "data.query_fhir",
+                "title": "Query a FHIR server",
+                "description": (
+                    "Answer a natural-language question against the tenant's FHIR server by picking "
+                    "a real resource type and search params from its own live CapabilityStatement."
+                ),
+                "category": "data",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["health_information_exchange", "clinical_documentation"],
+                "documentation": "docs/platform/PHASE4-COMPOSITION-ENGINE.md (Phase 4 Connectors — FHIR)",
+            },
+        ),
+        (
+            "pubmed",
+            {
+                "name": "research.query_pubmed",
+                "title": "Search PubMed literature",
+                "description": (
+                    "Search NCBI PubMed for real published medical literature matching a "
+                    "natural-language question. External literature search, distinct from "
+                    "research.query (the tenant's own uploaded document corpus)."
+                ),
+                "category": "research",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
+                "supported_healthcare_domains": ["clinical_knowledge_management"],
+                "documentation": "docs/platform/PHASE2.md §6 (Phase 2C — Knowledge Intelligence)",
+            },
+        ),
     ]
 
     for connector_type, descriptor_kwargs in specs:
@@ -198,6 +231,40 @@ def register_schema_capabilities(
                 "domain": CapabilityDomain.DATA_INTELLIGENCE,
                 "supported_healthcare_domains": ["analytics"],
                 "documentation": "docs/platform/PHASE2.md §8 (Phase 2E — Universal Healthcare Query)",
+            },
+        ),
+        (
+            "fhir",
+            {
+                "name": "data.schema_fhir",
+                "title": "Describe the FHIR server's schema",
+                "description": (
+                    "The tenant's FHIR server's real, live-queried search-type-capable resource "
+                    "types and their search parameters, straight from its own CapabilityStatement."
+                ),
+                "category": "data",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["health_information_exchange", "clinical_documentation"],
+                "documentation": "docs/platform/PHASE4-COMPOSITION-ENGINE.md (Phase 4 Connectors — FHIR)",
+            },
+        ),
+        (
+            "pubmed",
+            {
+                "name": "research.schema_pubmed",
+                "title": "Describe the PubMed article schema",
+                "description": (
+                    "The fixed field set research.query_pubmed's results are shaped as (pmid, "
+                    "title, journal, pubdate, authors, doi, pubtypes) — NCBI's own esummary "
+                    "field set, not a live schema discovery (there is nothing to discover; the "
+                    "shape is fixed)."
+                ),
+                "category": "research",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
+                "supported_healthcare_domains": ["clinical_knowledge_management"],
+                "documentation": "docs/platform/PHASE2.md §6 (Phase 2C — Knowledge Intelligence)",
             },
         ),
     ]
@@ -331,6 +398,62 @@ def register_reporting(capabilities: CapabilityRegistry) -> None:
         capabilities.register(capability)
 
 
+def register_clinical_intelligence(capabilities: CapabilityRegistry) -> None:
+    """The Phase 2B cdi.* family (services/ai/capabilities/hiva_cdi).
+
+    Explicit registration for the same reason as `register_executive_capabilities`: neither
+    `cdi.terminology_lookup` nor `cdi.extract_concepts` needs a host-injected port — both are
+    pure local computation over data/models `hiva_cdi.build_capabilities()` loads itself. Unlike
+    every other family here, this package's own `build_capabilities()` already handles its
+    *internal* optional dependency (the `nlp` extra) gracefully — `cdi.terminology_lookup` still
+    registers even when `cdi.extract_concepts` can't. This try/except only covers the package
+    being absent entirely, same posture as every other family here.
+    """
+    try:
+        from hiva_cdi import build_capabilities as build_clinical_intelligence_capabilities
+    except ImportError:
+        logger.warning("hiva-cdi is not installed; skipping the cdi.* family.")
+        return
+
+    for capability in build_clinical_intelligence_capabilities():
+        capabilities.register(capability)
+
+
+def register_executive_capabilities(capabilities: CapabilityRegistry) -> None:
+    """`executive.*` — capabilities with no upstream at all, pure computation over other
+    capabilities' outputs. Kept apart from `register_cross_service_capabilities` because that
+    grouping's own docstring is specifically about capabilities reachable over HTTP with a real
+    health-checkable upstream; this one has neither.
+    """
+    from app.fabric.executive import PrioritizeClaimsRiskCapability
+
+    capabilities.register(PrioritizeClaimsRiskCapability())
+
+
+def register_collaboration_capabilities(capabilities: CapabilityRegistry) -> None:
+    """`collaboration.*` — same "no upstream at all" posture as `register_executive_capabilities`,
+    except each of these three makes its own LLM call (the model router, already an in-process
+    singleton) rather than being pure computation. See `app/fabric/collaboration.py`'s own
+    docstring for why this is the first capability family to do that.
+    """
+    from app.fabric.collaboration import build_capabilities as build_collaboration_capabilities
+
+    for capability in build_collaboration_capabilities():
+        capabilities.register(capability)
+
+
+def register_compliance_capabilities(capabilities: CapabilityRegistry) -> None:
+    """`compliance.*` — same "no upstream at all" posture as `register_executive_capabilities`:
+    both capabilities read only this host's own database (real audit_events rows), nothing
+    external to health-check. See `app/fabric/compliance.py`'s own docstring for the tenant-id
+    translation and `details`-exclusion reasoning.
+    """
+    from app.fabric.compliance import build_capabilities as build_compliance_capabilities
+
+    for capability in build_compliance_capabilities():
+        capabilities.register(capability)
+
+
 def build_capability_registry(connectors: ConnectorRegistry | None = None) -> CapabilityRegistry:
     """Assembles the full catalogue this host serves.
 
@@ -340,6 +463,10 @@ def build_capability_registry(connectors: ConnectorRegistry | None = None) -> Ca
     registry = CapabilityRegistry()
     register_connector_capabilities(registry, connectors or build_default_connector_registry())
     register_cross_service_capabilities(registry)
+    register_executive_capabilities(registry)
+    register_clinical_intelligence(registry)
+    register_collaboration_capabilities(registry)
+    register_compliance_capabilities(registry)
     discover_capabilities(registry)
 
     # Phase 1.5 built dependency validation but nothing called it: every capability up to Phase 2

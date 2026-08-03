@@ -26,7 +26,6 @@ from app.core.platform_db import get_platform_db, is_platform_db_available
 logger = logging.getLogger("hiva.dhis2_metadata_cache")
 
 PAGE_SIZE = 500
-CACHE_TTL_SECONDS = 24 * 60 * 60  # 24 hours
 
 
 class Dhis2MetadataCache:
@@ -309,18 +308,37 @@ class Dhis2MetadataCache:
         pool = get_platform_db()
         async with pool.acquire() as db:
             if search:
-                # Case-insensitive search
-                search_pattern = f"%{search}%"
-                rows = await db.fetch(
+                # Multi-word search: split search term and match each word
+                words = search.lower().split()
+                if len(words) > 1:
+                    # Build query with AND conditions for each word
+                    conditions = ["connection_id = $1"]
+                    params = [connection_id]
+                    for i, word in enumerate(words[:5], start=2):  # Limit to 5 words
+                        conditions.append(f"display_name ILIKE ${i}")
+                        params.append(f"%{word}%")
+
+                    query = f"""
+                        SELECT * FROM dhis2_indicator_cache
+                        WHERE {' AND '.join(conditions)}
+                        ORDER BY display_name
+                        LIMIT ${len(params) + 1}
                     """
-                    SELECT * FROM dhis2_indicator_cache
-                    WHERE connection_id = $1 
-                      AND (display_name ILIKE $2 OR code ILIKE $2)
-                    ORDER BY display_name
-                    LIMIT $3
-                    """,
-                    connection_id, search_pattern, limit,
-                )
+                    params.append(limit)
+                    rows = await db.fetch(query, *params)
+                else:
+                    # Single word search (original behavior)
+                    search_pattern = f"%{search}%"
+                    rows = await db.fetch(
+                        """
+                        SELECT * FROM dhis2_indicator_cache
+                        WHERE connection_id = $1
+                          AND (display_name ILIKE $2 OR code ILIKE $2)
+                        ORDER BY display_name
+                        LIMIT $3
+                        """,
+                        connection_id, search_pattern, limit,
+                    )
             else:
                 rows = await db.fetch(
                     """
@@ -344,17 +362,37 @@ class Dhis2MetadataCache:
         pool = get_platform_db()
         async with pool.acquire() as db:
             if search:
-                search_pattern = f"%{search}%"
-                rows = await db.fetch(
+                # Multi-word search: split search term and match each word
+                words = search.lower().split()
+                if len(words) > 1:
+                    # Build query with AND conditions for each word
+                    conditions = ["connection_id = $1"]
+                    params = [connection_id]
+                    for i, word in enumerate(words[:5], start=2):  # Limit to 5 words
+                        conditions.append(f"display_name ILIKE ${i}")
+                        params.append(f"%{word}%")
+
+                    query = f"""
+                        SELECT * FROM dhis2_data_element_cache
+                        WHERE {' AND '.join(conditions)}
+                        ORDER BY display_name
+                        LIMIT ${len(params) + 1}
                     """
-                    SELECT * FROM dhis2_data_element_cache
-                    WHERE connection_id = $1 
-                      AND (display_name ILIKE $2 OR code ILIKE $2)
-                    ORDER BY display_name
-                    LIMIT $3
-                    """,
-                    connection_id, search_pattern, limit,
-                )
+                    params.append(limit)
+                    rows = await db.fetch(query, *params)
+                else:
+                    # Single word search (original behavior)
+                    search_pattern = f"%{search}%"
+                    rows = await db.fetch(
+                        """
+                        SELECT * FROM dhis2_data_element_cache
+                        WHERE connection_id = $1
+                          AND (display_name ILIKE $2 OR code ILIKE $2)
+                        ORDER BY display_name
+                        LIMIT $3
+                        """,
+                        connection_id, search_pattern, limit,
+                    )
             else:
                 rows = await db.fetch(
                     """
@@ -401,6 +439,44 @@ class Dhis2MetadataCache:
                 )
 
         return [dict(r) for r in rows]
+
+    async def get_org_unit_by_uid(
+        self, connection_id: str, uid: str
+    ) -> List[Dict[str, Any]]:
+        """Get org unit by UID from cache."""
+        if not is_platform_db_available():
+            return []
+
+        pool = get_platform_db()
+        async with pool.acquire() as db:
+            rows = await db.fetch(
+                """
+                SELECT * FROM dhis2_org_unit_cache
+                WHERE connection_id = $1 AND uid = $2
+                LIMIT 1
+                """,
+                connection_id, uid,
+            )
+
+        return [dict(r) for r in rows]
+
+    async def search_org_units(
+        self, connection_id: str, search: str, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        """Search org units by name or code. Alias for get_org_units with search."""
+        return await self.get_org_units(connection_id, search, limit)
+
+    async def search_indicators(
+        self, connection_id: str, search: str, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        """Search indicators by name or code. Alias for get_indicators with search."""
+        return await self.get_indicators(connection_id, search, limit)
+
+    async def search_data_elements(
+        self, connection_id: str, search: str, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        """Search data elements by name or code. Alias for get_data_elements with search."""
+        return await self.get_data_elements(connection_id, search, limit)
 
 
 # Singleton instance

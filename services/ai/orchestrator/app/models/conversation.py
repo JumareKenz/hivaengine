@@ -15,7 +15,12 @@ class Conversation(Base):
     tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), index=True)
     user_id: Mapped[str] = mapped_column(String(128))
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # Was "project_id" — a column that existed since the first schema migration but was never
+    # once populated by any code path. Renamed, not duplicated: app/models/workspace.py::Workspace
+    # is the entity it always implied.
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workspaces.workspace_id"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -33,4 +38,5 @@ class Message(Base):
     content: Mapped[dict] = mapped_column(JSONB)
     reasoning_trace: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     tool_calls: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    execution_trace: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

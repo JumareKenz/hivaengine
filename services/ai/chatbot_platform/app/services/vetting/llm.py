@@ -144,12 +144,28 @@ Respond ONLY with valid JSON, no markdown formatting."""
 
         return prompt
 
-    async def _invoke_bedrock(self, prompt: str) -> Dict:
+    @staticmethod
+    def _use_shared_llm_client() -> bool:
         """
-        Call Bedrock Converse API.
+        DISABLED by default. When enabled, _invoke_bedrock delegates text
+        generation to shared.llm.SharedLLMClient's Bedrock provider instead
+        of this file's own boto3 call. Read directly via os.getenv (matching
+        this file's existing config style — it never used app.core.config)
+        rather than reusing chatbot_platform's USE_SHARED_LLM_CLIENT flag
+        (Milestone 6), so this call path can be tested/rolled back
+        independently of the general chat LLM migration.
+        See /root/.claude/plans/splendid-conjuring-dream.md ("Milestone 10").
 
-        Returns parsed JSON response or raises exception.
+        One known fidelity difference: the native path sends topP=0.95;
+        shared.llm's Bedrock provider only supports temperature/maxTokens
+        (no other caller needs topP), so that parameter is dropped on the
+        shared-client path. 0.95 barely constrains nucleus sampling, so this
+        is unlikely to matter in practice, but it's a real difference.
         """
+        return os.getenv("VETTING_USE_SHARED_LLM_CLIENT", "false").strip().lower() in ("true", "1", "yes")
+
+    async def _invoke_bedrock_native(self, prompt: str) -> str:
+        """Original boto3-direct implementation. Returns raw text."""
         client = self._get_client()
 
         # Run sync boto3 call in thread pool
@@ -180,7 +196,32 @@ Respond ONLY with valid JSON, no markdown formatting."""
         if not content:
             raise ValueError("Empty response from Bedrock")
 
-        text = content[0].get("text", "")
+        return content[0].get("text", "")
+
+    async def _invoke_bedrock_via_shared_client(self, prompt: str) -> str:
+        """USE_SHARED_LLM_CLIENT path. Imported lazily so the default (flag
+        off) path never requires shared.llm's dependencies (tenacity)."""
+        from shared.llm import ProviderSpec, SharedLLMClient
+
+        client = SharedLLMClient(
+            providers=[
+                ProviderSpec(name="bedrock", kind="bedrock", model=self.model_id, region=self.region)
+            ],
+            timeout=float(self.timeout_seconds),
+        )
+        return await client.generate(prompt, temperature=0.3, max_tokens=1000)
+
+    async def _invoke_bedrock(self, prompt: str) -> Dict:
+        """
+        Call Bedrock (native boto3 or shared.llm, per _use_shared_llm_client)
+        and parse the JSON recommendation out of the response text.
+
+        Returns parsed JSON response or raises exception.
+        """
+        if self._use_shared_llm_client():
+            text = await self._invoke_bedrock_via_shared_client(prompt)
+        else:
+            text = await self._invoke_bedrock_native(prompt)
 
         # Parse JSON
         # Handle markdown code blocks if model ignores instructions

@@ -202,6 +202,18 @@ class UniversalQueryResult:
     block_reason: Optional[str] = None
 
 
+@dataclass
+class SchemaResolutionResult:
+    """Structured counterpart to UniversalQueryResult, for callers that want the schema
+    snapshot itself (org_schema_cache's JSON shape — see schema_discovery.py's module
+    docstring) rather than a natural-language answer about it."""
+    success: bool
+    connection_id: Optional[str]
+    db_type: Optional[str]
+    schema: Optional[Dict[str, Any]]
+    error: Optional[str] = None
+
+
 # ── Session context store (for conversational follow-ups) ────────────────────
 
 _session_context_store: Dict[str, str] = {}
@@ -1943,6 +1955,88 @@ class UniversalNL2SQLEngine:
             block_reason=block_reason,
         )
 
+
+    async def resolve_schema(
+        self,
+        org_id: str,
+        connection_id: Optional[str] = None,
+    ) -> SchemaResolutionResult:
+        """Structured schema introspection — the same connection-resolution and cache-first
+        schema fetch `run()` does internally (steps "Resolve connection_id if not provided"
+        through "Schema (cache-first)"), factored out for callers that want the schema dict
+        itself rather than a natural-language query answered against it. Deliberately does not
+        alter `run()`'s own inline copy of this logic — additive only, so the existing query
+        path's behavior is unchanged.
+        """
+        if not self._platform_pool or not self._mgr:
+            return SchemaResolutionResult(
+                success=False, connection_id=None, db_type=None, schema=None,
+                error="Platform infrastructure not available",
+            )
+
+        resolved_conn_id = connection_id
+        if not resolved_conn_id:
+            try:
+                from app.repositories.synced_connection_repo import SyncedConnectionRepository
+                sync_repo = SyncedConnectionRepository(self._platform_pool)
+                primary = await sync_repo.get_primary(org_id)
+                if primary:
+                    resolved_conn_id = primary["connection_id"]
+            except Exception as exc:
+                logger.warning("Primary connection lookup failed for org %s: %s", org_id, exc)
+
+        if not resolved_conn_id:
+            try:
+                from app.repositories.org_connection_repo import OrgConnectionRepository
+                direct_repo = OrgConnectionRepository(self._platform_pool)
+                direct_rows = await direct_repo.list_by_org(org_id)
+                primary_row = next(
+                    (r for r in direct_rows if r.get("is_primary") and r.get("status") == "active"),
+                    None,
+                ) or next(
+                    (r for r in direct_rows if r.get("status") == "active"),
+                    None,
+                )
+                if primary_row:
+                    resolved_conn_id = primary_row["id"]
+            except Exception as exc:
+                logger.warning("Direct connection fallback failed for org %s: %s", org_id, exc)
+
+        if not resolved_conn_id:
+            return SchemaResolutionResult(
+                success=False, connection_id=None, db_type=None, schema=None,
+                error="No primary database is configured for your organisation. Register a database connection first.",
+            )
+
+        from app.repositories.org_connection_repo import OrgConnectionRepository
+        repo = OrgConnectionRepository(self._platform_pool)
+        conn_row = await repo.get_by_id(resolved_conn_id, org_id)
+        if not conn_row:
+            return SchemaResolutionResult(
+                success=False, connection_id=resolved_conn_id, db_type=None, schema=None,
+                error=f"Connection {resolved_conn_id!r} not found or access denied",
+            )
+
+        db_type = conn_row.get("db_type", "mysql")
+
+        try:
+            from app.services.schema_discovery import get_cached_schema, refresh_schema_cache
+            schema = await get_cached_schema(resolved_conn_id, self._platform_pool)
+            if not schema:
+                schema = await refresh_schema_cache(
+                    conn_row, org_id, self._mgr, self._platform_pool,
+                    ttl_seconds=settings.SCHEMA_CACHE_TTL_SECONDS,
+                )
+        except Exception as exc:
+            logger.warning("Schema fetch failed for conn %s: %s", resolved_conn_id, exc)
+            return SchemaResolutionResult(
+                success=False, connection_id=resolved_conn_id, db_type=db_type, schema=None,
+                error=f"Schema discovery failed: {exc}",
+            )
+
+        return SchemaResolutionResult(
+            success=True, connection_id=resolved_conn_id, db_type=db_type, schema=schema,
+        )
 
     # ── MongoDB NL-to-MQL pipeline ────────────────────────────────────────────
 

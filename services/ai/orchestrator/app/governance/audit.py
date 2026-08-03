@@ -14,6 +14,7 @@ row pointing at it, forking the chain — which would silently defeat the whole 
 import hashlib
 import json
 import uuid
+from datetime import datetime
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -110,3 +111,35 @@ class AuditRepository:
             expected_prev = event.row_hash
 
         return True, None
+
+    async def query_events(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        actor_id: str | None = None,
+        resource_type: str | None = None,
+        action: str | None = None,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        """Read path for compliance.access_report (app/fabric/compliance.py) — never used for
+        tamper-evidence itself (that's verify_chain's job), just filtered browsing of a tenant's own
+        history. Ordered by `seq` DESC (the real monotonic ordering key, same reasoning as
+        `record`'s own prev_hash lookup — never `created_at`, which can tie within one transaction)
+        so the most recent events come first, matching how an access report is actually read."""
+        stmt = select(AuditEvent).where(AuditEvent.tenant_id == tenant_id)
+        if since is not None:
+            stmt = stmt.where(AuditEvent.created_at >= since)
+        if until is not None:
+            stmt = stmt.where(AuditEvent.created_at <= until)
+        if actor_id is not None:
+            stmt = stmt.where(AuditEvent.actor_id == actor_id)
+        if resource_type is not None:
+            stmt = stmt.where(AuditEvent.resource_type == resource_type)
+        if action is not None:
+            stmt = stmt.where(AuditEvent.action == action)
+        stmt = stmt.order_by(AuditEvent.seq.desc()).limit(limit)
+
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())

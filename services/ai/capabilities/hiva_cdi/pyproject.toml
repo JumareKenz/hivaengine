@@ -4,19 +4,30 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hiva-cdi"
-version = "0.1.0"
-description = "HIVA Clinical Documentation Intelligence — protocol layer (cdi.*): swappable-backend contracts for terminology, clinical NLP, clinical rules and DRG grouping. No clinical content ships in this package; see docs/platform/PHASE2.md §5."
+version = "0.2.0"
+description = "HIVA Clinical Documentation Intelligence (cdi.*): real ICD-10-CM/PCS/LOINC terminology lookup and OpenMed+medspacy clinical concept extraction, plus swappable-backend protocol contracts for clinical rules and DRG grouping (still unimplemented — see docs/platform/PHASE2.md §5)."
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.5"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.23"]
+# Optional: only needed for the real ClinicalNlpEngine (OpenMedContextNlpEngine). The
+# TerminologyProvider needs none of this — kept separate so a terminology-only install doesn't
+# pull in a multi-hundred-MB ML dependency chain, matching hiva_reporting's/
+# hiva_claims_intelligence's own optional-dependency conventions.
+nlp = ["openmed[hf]>=2.0", "medspacy>=1.3", "spacy>=3.7"]
 
-# No `hiva.capabilities` entry point: no CDI capability is registered until a real backend for
-# at least one protocol (terminology/nlp/rules/grouper) is installed. See §5 of PHASE2.md.
+# No `hiva.capabilities` entry point: like hiva_claims_intelligence/hiva_revenue_integrity, this
+# package's capabilities need no host-injected port (pure local computation once data/models are
+# loaded), so they're registered explicitly in the host's registry
+# (orchestrator/app/fabric/registry.py's register_clinical_intelligence), not via plugin discovery.
+# ClinicalRulePack/GrouperService remain protocol-only — see rules.py/grouper.py.
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+hiva_cdi = ["data/*.csv", "data/NOTICE"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

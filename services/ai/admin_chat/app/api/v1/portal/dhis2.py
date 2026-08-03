@@ -330,7 +330,7 @@ async def list_indicators(
     _: None = Depends(_require_platform_db),
     search: Optional[str] = Query(None, description="Filter by display name (ILIKE)"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=500),
 ) -> MetadataIndicatorsOut:
     await _get_active_connection(connection_id, user.org_id)
 
@@ -438,7 +438,7 @@ async def list_org_units(
     parent_id: Optional[str] = Query(None, description="Filter by parent UID (for hierarchical loading)"),
     level: Optional[int] = Query(None, description="Filter by level (1=State, 2=LGA, etc.)"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=500),
 ) -> MetadataOrgUnitsOut:
     """
     List org units with optional hierarchical filtering.
@@ -640,7 +640,7 @@ async def list_data_elements(
     _: None = Depends(_require_platform_db),
     search: Optional[str] = Query(None, description="Filter by display name (ILIKE)"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=500),
 ) -> MetadataDataElementsOut:
     await _get_active_connection(connection_id, user.org_id)
 
@@ -954,6 +954,7 @@ class ValidationViolation(BaseModel):
     validation_rule: ValidationRule
     period: str
     organisation_unit: str
+    ou_name: Optional[str] = None
     left_side_value: float
     right_side_value: float
     attribute_option_combo: Optional[str] = None
@@ -1160,33 +1161,88 @@ async def run_validation_analysis(
             error=result.get("error", "Validation analysis failed"),
         )
 
+    # Log the structure for debugging
+    violations_data = result.get("violations", [])
+    logger.debug(f"Processing {len(violations_data)} violations from DHIS2")
+
     # Map DHIS2 response to our model
+    # DHIS2 returns flat structure with different field names:
+    # - periodId (not period)
+    # - organisationUnitId (not organisationUnit)
+    # - organisationUnitDisplayName (not organisationUnitName)
+    # - validationRuleId (not validationRule.id)
+    # - validationRuleDescription (not validationRule.name)
+    # - No leftSide/rightSide expressions in this API response
+
+    # Collect unique validation rule IDs to fetch full details
+    rule_ids = list(set(
+        item.get("validationRuleId", "")
+        for item in violations_data
+        if item.get("validationRuleId")
+    ))
+
+    # Fetch full validation rule details (with expressions)
+    validation_rules = {}
+    if rule_ids:
+        try:
+            rules_result = await analytics.get_validation_rules_by_ids(
+                connection_id=connection_id,
+                org_id=user.org_id,
+                rule_ids=rule_ids,
+            )
+            if rules_result.get("success"):
+                validation_rules = rules_result.get("validationRules", {})
+                logger.debug(f"Fetched {len(validation_rules)} validation rule details")
+        except Exception as e:
+            logger.warning(f"Failed to fetch validation rule details: {e}")
+
     violations = []
-    for item in result.get("violations", []):
-        rule_data = item.get("validationRule", {})
+    for item in violations_data:
+        # Extract fields using DHIS2's actual field names
+        rule_id = item.get("validationRuleId", "")
+        rule_description = item.get("validationRuleDescription", "")
+        period_id = item.get("periodId", "")
+        ou_uid = item.get("organisationUnitId", "")
+        ou_name = item.get("organisationUnitDisplayName", "")
+        operator = item.get("operator", "==")
+        importance = item.get("importance", "MEDIUM")
+
+        # Get full rule details if available
+        rule_details = validation_rules.get(rule_id, {})
+        rule_name = rule_details.get("name", rule_description)
+        rule_instruction = rule_details.get("instruction")
+        left_side_data = rule_details.get("leftSide", {})
+        right_side_data = rule_details.get("rightSide", {})
+
+        # Use description as the expression display value (human-readable)
+        # Fallback to expression ID if description is not available
+        left_expression_display = left_side_data.get("description") or left_side_data.get("expression", "")
+        right_expression_display = right_side_data.get("description") or right_side_data.get("expression", "")
+
         violations.append(
             ValidationViolation(
                 validation_rule=ValidationRule(
-                    id=rule_data.get("id", ""),
-                    name=rule_data.get("name", ""),
-                    description=rule_data.get("description"),
-                    instruction=rule_data.get("instruction"),
-                    importance=rule_data.get("importance"),
+                    id=rule_id,
+                    name=rule_name,
+                    description=rule_description,
+                    instruction=rule_instruction,
+                    importance=importance,
                     left_side=ValidationRuleSide(
-                        expression=rule_data.get("leftSide", {}).get("expression", ""),
-                        description=rule_data.get("leftSide", {}).get("description"),
+                        expression=left_expression_display,  # Show description, not ID
+                        description=left_side_data.get("description"),
                     ),
-                    operator=rule_data.get("operator", "=="),
+                    operator=operator,
                     right_side=ValidationRuleSide(
-                        expression=rule_data.get("rightSide", {}).get("expression", ""),
-                        description=rule_data.get("rightSide", {}).get("description"),
+                        expression=right_expression_display,  # Show description, not ID
+                        description=right_side_data.get("description"),
                     ),
                 ),
-                period=item.get("period", ""),
-                organisation_unit=item.get("organisationUnit", ""),
+                period=period_id,
+                organisation_unit=ou_uid,
+                ou_name=ou_name,
                 left_side_value=item.get("leftSideValue", 0.0),
                 right_side_value=item.get("rightSideValue", 0.0),
-                attribute_option_combo=item.get("attributeOptionCombo"),
+                attribute_option_combo=item.get("attributeOptionComboId"),
             )
         )
 

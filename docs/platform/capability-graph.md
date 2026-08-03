@@ -17,18 +17,35 @@ bypass).
 
 ```mermaid
 flowchart LR
+    subgraph clinical_intelligence["Clinical Intelligence"]
+        cdi_terminology_lookup["cdi.terminology_lookup"]
+        cdi_terminology_search["cdi.terminology_search"]
+    end
+    subgraph collaborative_intelligence["Collaborative Intelligence"]
+        collaboration_clinical_specialist_opinion["collaboration.clinical_specialist_opinion"]
+        collaboration_revenue_specialist_opinion["collaboration.revenue_specialist_opinion"]
+        collaboration_synthesize_opinions["collaboration.synthesize_opinions"]
+    end
+    subgraph compliance_intelligence["Compliance Intelligence"]
+        compliance_access_report["compliance.access_report"]
+        compliance_verify_audit_integrity["compliance.verify_audit_integrity"]
+    end
     subgraph data_intelligence["Data Intelligence"]
         data_query["data.query"]
         data_query_dhis2["data.query_dhis2"]
+        data_query_fhir["data.query_fhir"]
         data_query_rest_api["data.query_rest_api"]
         data_schema["data.schema"]
         data_schema_dhis2["data.schema_dhis2"]
+        data_schema_fhir["data.schema_fhir"]
         data_schema_rest_api["data.schema_rest_api"]
     end
     subgraph knowledge_intelligence["Knowledge Intelligence"]
         knowledge_answer["knowledge.answer"]
         research_query["research.query"]
+        research_query_pubmed["research.query_pubmed"]
         research_schema["research.schema"]
+        research_schema_pubmed["research.schema_pubmed"]
     end
     subgraph reporting_analytics["Reporting Analytics"]
         reporting_render["reporting.render"]
@@ -39,10 +56,12 @@ flowchart LR
         claims_drug_safety["claims.drug_safety"]
         claims_eligibility["claims.eligibility"]
         claims_financial_impact["claims.financial_impact"]
+        claims_list_recent["claims.list_recent"]
         claims_price_integrity["claims.price_integrity"]
         claims_prior_authorization_flag["claims.prior_authorization_flag"]
         claims_quality_score["claims.quality_score"]
         claims_validate["claims.validate"]
+        executive_prioritize_claims_risk["executive.prioritize_claims_risk"]
         revenue_integrity_assess_claim["revenue_integrity.assess_claim"]
         revenue_integrity_portfolio_report["revenue_integrity.portfolio_report"]
     end

@@ -69,8 +69,10 @@ class CapabilityDomain(str, Enum):
 
     CLINICAL_INTELLIGENCE = "clinical_intelligence"
     """Content-bearing clinical reasoning: terminology, clinical NLP, clinical rules, DRG/case-mix
-    grouping. Zero members today — hiva-cdi ships only the protocol layer (PHASE2.md §5); this
-    domain exists for the day a real terminology/NLP/grouper backend is installed."""
+    grouping. hiva-cdi's real terminology (ICD-10-CM/PCS, LOINC) and clinical NLP (OpenMed +
+    medspacy ConText) capabilities live here; DRG/case-mix grouping remains protocol-only
+    (confirmed dead end this session — no rule-content license, and real claims data has no
+    diagnosis/procedure/POA fields to feed a grouper even if one existed)."""
 
     REVENUE_INTELLIGENCE = "revenue_intelligence"
     """Claims validation/vetting and everything that composes over it toward the buying-center
@@ -111,6 +113,20 @@ class CapabilityDomain(str, Enum):
     INFRASTRUCTURE = "infrastructure"
     """Platform-operational capabilities (health/observability surfaces exposed as a capability
     rather than a side-channel route). No members yet."""
+
+    COLLABORATIVE_INTELLIGENCE = "collaborative_intelligence"
+    """Cross-domain synthesis where multiple domain specialists reason independently over the same
+    case and their findings are reconciled into one recommendation — distinct from a single
+    generalist capability_agent selecting tools, and distinct from `executive.*`'s deterministic
+    (non-LLM) merge of two capability outputs. First members: `collaboration.*`
+    (clinical_specialist_opinion, revenue_specialist_opinion, synthesize_opinions)."""
+
+    COMPLIANCE_INTELLIGENCE = "compliance_intelligence"
+    """Reporting and oversight over the platform's own operational history — who accessed what,
+    and whether that record has been tampered with. Distinct from `SECURITY` (identity/credential/
+    access-control enforcement, still unbuilt): this is read-only reporting on an already-enforced,
+    already-append-only audit trail, not the enforcement itself. First members: `compliance.*`
+    (access_report, verify_audit_integrity)."""
 
 
 class MarketplaceTier(str, Enum):

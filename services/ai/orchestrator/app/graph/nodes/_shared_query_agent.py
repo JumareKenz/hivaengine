@@ -12,28 +12,12 @@ import uuid
 from app.core.graph_state import (
     AgentName,
     AgentOutput,
-    ArtifactRef,
     GraphState,
     ReasoningStep,
     ToolCall,
 )
+from app.graph.nodes._artifacts import table_artifact
 from app.tools.registry import QueryDataOutput, ToolContext, get_tool_registry
-
-
-def _table_artifact(agent_output_source: QueryDataOutput, created_by: AgentName) -> ArtifactRef | None:
-    result = agent_output_source.result
-    if not result.success or not result.data:
-        return None
-    return ArtifactRef(
-        artifact_id=str(uuid.uuid4()),
-        type="table",
-        spec={
-            "columns": sorted({key for row in result.data for key in row.keys()}),
-            "rows": result.data,
-            "source_connector": agent_output_source.connector_type,
-        },
-        created_by_agent=created_by,
-    )
 
 
 async def run_query_data_agent(
@@ -82,7 +66,11 @@ async def run_query_data_agent(
                 evidence=[output.result.query_used] if output.result.query_used else [],
                 sources=[output.result.source],
                 confidence=output.result.confidence,
-                artifacts=[a for a in [_table_artifact(output, agent)] if a is not None],
+                artifacts=[
+                    a
+                    for a in [table_artifact(output.result.data, source=output.connector_type, created_by=agent)]
+                    if a is not None
+                ],
             )
             reasoning = ReasoningStep(
                 step="tool_execution",

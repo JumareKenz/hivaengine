@@ -116,6 +116,7 @@ class Dhis2ChatQueryOut(BaseModel):
     query_id: str
     error: Optional[str] = None
     row_count: int = 0
+    persistence_error: Optional[str] = None
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -162,12 +163,104 @@ def _guess_visualization(rows: List[List], headers: List[Dict]) -> Optional[str]
     """Guess appropriate visualization type based on data."""
     if not rows or not headers:
         return None
-    
+
     # If we have geo data (org units with coordinates), could be map
     # For now, default to table
     if len(rows) > 20:
         return "chart"  # Chart better for many rows
     return "table"
+
+
+async def _persist_chat_turn(
+    session_id: str,
+    user_id: str,
+    org_id: str,
+    connection_id: str,
+    user_message: str,
+    assistant_message: str,
+    query_id: str,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """
+    Persist a user+assistant message pair to the chat_sessions table.
+
+    Creates the session row if it doesn't exist (upsert on first turn).
+    Returns None on success, or an error string on failure.
+    """
+    import json
+    import re
+
+    if not is_platform_db_available():
+        return "Platform database unavailable"
+
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+
+    user_msg = {
+        "id": str(uuid.uuid4()),
+        "role": "user",
+        "content": user_message,
+        "timestamp": now_iso,
+    }
+    assistant_msg = {
+        "id": str(uuid.uuid4()),
+        "role": "assistant",
+        "content": assistant_message,
+        "timestamp": now_iso,
+        "metadata": {"query_id": query_id, **(metadata or {})},
+    }
+    messages_json = json.dumps([user_msg, assistant_msg])
+
+    pool = get_platform_db()
+
+    try:
+        async with pool.acquire() as db:
+            # Check if session exists
+            exists = await db.fetchval(
+                "SELECT 1 FROM chat_sessions WHERE id = $1 AND user_id = $2",
+                session_id,
+                user_id,
+            )
+
+            if exists:
+                # Append both messages
+                await db.execute(
+                    """
+                    UPDATE chat_sessions
+                    SET messages = messages || $1::jsonb,
+                        updated_at = $2
+                    WHERE id = $3
+                    """,
+                    messages_json,
+                    now,
+                    session_id,
+                )
+            else:
+                # Create session with these messages as the initial content
+                # Auto-generate title from first user message
+                text = re.sub(r'[*_#\[\]`]', '', user_message).strip()
+                title = (text[:60].rsplit(' ', 1)[0] + '...') if len(text) > 60 else text
+                title = title or "New Chat"
+
+                await db.execute(
+                    """
+                    INSERT INTO chat_sessions
+                        (id, user_id, org_id, connection_id, title, messages, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $7)
+                    """,
+                    session_id,
+                    user_id,
+                    org_id,
+                    connection_id,
+                    title,
+                    messages_json,
+                    now,
+                )
+    except Exception as exc:
+        logger.error("Failed to persist chat turn for session %s: %s", session_id, exc)
+        return str(exc)
+
+    return None
 
 
 # ── Chat Endpoint ───────────────────────────────────────────────────────────
@@ -242,11 +335,23 @@ async def chat_query(
         )
     except Exception as exc:
         logger.error(f"DHIS2 chat query failed for org {user.org_id}: {exc}", exc_info=True)
+        error_msg = "Unable to process your query at this time. Please try again or rephrase your question."
+        query_id = str(uuid.uuid4())
+        await _persist_chat_turn(
+            session_id=session_id,
+            user_id=user.user_id,
+            org_id=user.org_id,
+            connection_id=body.connection_id,
+            user_message=body.query,
+            assistant_message=error_msg,
+            query_id=query_id,
+            metadata={"error": True},
+        )
         return Dhis2ChatQueryOut(
             success=False,
             session_id=session_id,
-            query_id=str(uuid.uuid4()),
-            error="Unable to process your query at this time. Please try again or rephrase your question.",
+            query_id=query_id,
+            error=error_msg,
             execution_ms=int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000),
         )
 
@@ -255,12 +360,24 @@ async def chat_query(
 
     # Check if query succeeded
     if not result.get("success"):
+        error_answer = result.get("error") or "Query did not return results."
+        query_id = str(uuid.uuid4())
+        await _persist_chat_turn(
+            session_id=session_id,
+            user_id=user.user_id,
+            org_id=user.org_id,
+            connection_id=body.connection_id,
+            user_message=body.query,
+            assistant_message=error_answer,
+            query_id=query_id,
+            metadata={"error": True},
+        )
         return Dhis2ChatQueryOut(
             success=False,
-            answer=result.get("error"),
+            answer=error_answer,
             session_id=session_id,
-            query_id=str(uuid.uuid4()),
-            error=result.get("error"),
+            query_id=query_id,
+            error=error_answer,
             execution_ms=execution_ms,
             confidence=0.0,
         )
@@ -322,6 +439,21 @@ async def chat_query(
 
     include_table = _user_wants_table(body.query)
 
+    # Persist user question + assistant answer to chat_sessions table
+    assistant_content = answer if answer else (f"Found {row_count} data points." if row_count > 0 else "No results found.")
+    persist_err = await _persist_chat_turn(
+        session_id=session_id,
+        user_id=user.user_id,
+        org_id=user.org_id,
+        connection_id=body.connection_id,
+        user_message=body.query,
+        assistant_message=assistant_content,
+        query_id=query_id,
+        metadata={"row_count": row_count, "confidence": confidence},
+    )
+    if persist_err:
+        logger.warning("Chat persistence failed for session %s: %s", session_id, persist_err)
+
     return Dhis2ChatQueryOut(
         success=True,
         answer=answer if body.narrate else None,
@@ -336,6 +468,7 @@ async def chat_query(
         query_id=query_id,
         error=None,
         row_count=row_count,
+        persistence_error=persist_err,
     )
 
 

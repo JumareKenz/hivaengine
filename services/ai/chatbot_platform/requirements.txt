@@ -31,6 +31,7 @@ chardet>=5.2.0
 
 # LLM clients
 httpx>=0.26.0
+tenacity>=8.0.0  # required only if USE_SHARED_LLM_CLIENT=True (shared/llm/client.py)
 
 # Validation & config
 pydantic[email]>=2.5.0

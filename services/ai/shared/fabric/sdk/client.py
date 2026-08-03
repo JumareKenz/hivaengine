@@ -16,6 +16,14 @@ from typing import Any
 
 import httpx
 
+from shared.fabric.composition.composer import WorkflowResult
+from shared.fabric.composition.errors import (
+    InvalidWorkflowGraph,
+    WorkflowError,
+    WorkflowNotFound,
+    WorkflowValidationFailed,
+    WorkflowVersionNotFound,
+)
 from shared.fabric.contracts import (
     CapabilityError,
     CapabilityNotFound,
@@ -31,6 +39,13 @@ _ERROR_BY_CODE: dict[str, type[CapabilityError]] = {
     "invalid_input": InvalidCapabilityInput,
     "permission_denied": PermissionDenied,
     "capability_unavailable": CapabilityUnavailable,
+}
+
+_WORKFLOW_ERROR_BY_CODE: dict[str, type[WorkflowError]] = {
+    "workflow_not_found": WorkflowNotFound,
+    "workflow_version_not_found": WorkflowVersionNotFound,
+    "invalid_workflow_graph": InvalidWorkflowGraph,
+    "workflow_validation_failed": WorkflowValidationFailed,
 }
 
 
@@ -150,6 +165,39 @@ class HivaClient:
         response = await self._client.post(f"/api/v2/capabilities/{name}/invoke", json=body)
         return CapabilityResult.model_validate(self._unwrap(response))
 
+    async def list_workflows(self) -> list[dict[str, Any]]:
+        return self._unwrap(await self._client.get("/api/v2/workflows"))
+
+    async def describe_workflow(self, name: str, version: str | None = None) -> dict[str, Any]:
+        response = await self._client.get(f"/api/v2/workflows/{name}", params=self._version_params(version))
+        return self._unwrap(response)
+
+    async def validate_workflow(self, name: str, version: str | None = None) -> dict[str, Any]:
+        """Builds an execution plan for this token's own context without running anything —
+        reports exactly what this caller could execute, mirroring `describe()`'s pre-flight role."""
+        body: dict[str, Any] = {"name": name}
+        if version:
+            body["version"] = version
+        response = await self._client.post("/api/v2/workflows/validate", json=body)
+        return self._unwrap(response)
+
+    async def execute_workflow(
+        self,
+        name: str,
+        variables: dict[str, Any] | None = None,
+        *,
+        version: str | None = None,
+        connection_id: str | None = None,
+    ) -> WorkflowResult:
+        body: dict[str, Any] = {"name": name, "variables": variables or {}}
+        if version:
+            body["version"] = version
+        if connection_id:
+            body["connection_id"] = connection_id
+
+        response = await self._client.post("/api/v2/workflows/execute", json=body)
+        return WorkflowResult.model_validate(self._unwrap(response))
+
     @staticmethod
     def _version_params(version: str | None) -> dict[str, str]:
         return {"version": version} if version else {}
@@ -171,8 +219,13 @@ class HivaClient:
             detail = {}
 
         if isinstance(detail, dict) and detail.get("code"):
-            error_cls = _ERROR_BY_CODE.get(detail["code"], CapabilityError)
-            raise error_cls(detail.get("message", "Capability call failed."), **(detail.get("details") or {}))
+            code = detail["code"]
+            # Workflow codes and capability codes are disjoint strings (see errors.py's
+            # module docstrings), so checking workflow first and falling back to capability
+            # never picks the wrong hierarchy — a generic CapabilityError is the last resort for
+            # a genuinely unrecognised code, same as before this method knew about workflows.
+            error_cls = _WORKFLOW_ERROR_BY_CODE.get(code) or _ERROR_BY_CODE.get(code, CapabilityError)
+            raise error_cls(detail.get("message", "Request failed."), **(detail.get("details") or {}))
 
         response.raise_for_status()
         return None

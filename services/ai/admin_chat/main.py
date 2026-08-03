@@ -405,6 +405,21 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Add custom exception handler for validation errors to help debug
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    """Log validation errors with full details for debugging"""
+    logger.error(
+        f"Validation error on {request.method} {request.url.path}: {exc.errors()}"
+    )
+    return JSONResponse(
+        status_code=422,
+        content={"detail": exc.errors(), "body": exc.body if hasattr(exc, 'body') else None}
+    )
+
 # RC1 review (docs/platform/RC1-REVIEW.md §1): normalizes every other route's error response into
 # the same {"code", "message", "details"} shape orchestrator's capability API already uses,
 # without touching any of this service's existing `raise HTTPException(...)` call sites. Kept

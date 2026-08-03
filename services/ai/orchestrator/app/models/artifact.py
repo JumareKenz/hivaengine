@@ -16,6 +16,9 @@ class Artifact(Base):
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("conversations.conversation_id"), nullable=True, index=True
     )
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workspaces.workspace_id"), nullable=True, index=True
+    )
     parent_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("artifacts.artifact_id"), nullable=True
     )

@@ -19,5 +19,47 @@
     "original_sql": "SELECT diagnosis_code FROM diagnoses",
     "corrected_sql": "SELECT name FROM diagnoses",
     "correction_reason": "Must use name, not code"
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.493253",
+    "original_query": "show diagnosis codes",
+    "original_sql": "SELECT diagnosis_code FROM diagnoses",
+    "corrected_sql": "SELECT name FROM diagnoses",
+    "correction_reason": "Must use name, not code"
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.607415",
+    "original_query": "show diagnosis codes",
+    "original_sql": "SELECT diagnosis_code FROM diagnoses",
+    "corrected_sql": "SELECT name FROM diagnoses",
+    "correction_reason": "Must use name, not code"
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.357848",
+    "original_query": "show diagnosis codes",
+    "original_sql": "SELECT diagnosis_code FROM diagnoses",
+    "corrected_sql": "SELECT name FROM diagnoses",
+    "correction_reason": "Must use name, not code"
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.802612",
+    "original_query": "show diagnosis codes",
+    "original_sql": "SELECT diagnosis_code FROM diagnoses",
+    "corrected_sql": "SELECT name FROM diagnoses",
+    "correction_reason": "Must use name, not code"
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.420664",
+    "original_query": "show diagnosis codes",
+    "original_sql": "SELECT diagnosis_code FROM diagnoses",
+    "corrected_sql": "SELECT name FROM diagnoses",
+    "correction_reason": "Must use name, not code"
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.063423",
+    "original_query": "show diagnosis codes",
+    "original_sql": "SELECT diagnosis_code FROM diagnoses",
+    "corrected_sql": "SELECT name FROM diagnoses",
+    "correction_reason": "Must use name, not code"
   }
 ]

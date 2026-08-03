@@ -50,6 +50,9 @@ class OpenRouterClient:
         if not self.api_key:
             raise RuntimeError("OPENROUTER_API_KEY not configured")
 
+        if settings.USE_SHARED_LLM_CLIENT:
+            return await self._generate_via_shared_client(prompt, system_prompt, temperature, max_tokens)
+
         messages: List[Dict[str, str]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -61,6 +64,57 @@ class OpenRouterClient:
             temperature,
             max_tokens,
         )
+
+    async def _generate_via_shared_client(
+        self,
+        prompt: str,
+        system_prompt: Optional[str],
+        temperature: float,
+        max_tokens: int,
+    ) -> str:
+        """
+        USE_SHARED_LLM_CLIENT=True path: delegate to shared.llm.SharedLLMClient
+        instead of this file's private aiohttp + CircuitBreaker implementation.
+
+        Imported lazily so the default (flag off) code path never requires
+        shared.llm's dependencies (tenacity) to be installed.
+        """
+        from shared.llm import ProviderSpec, SharedLLMClient
+
+        if not hasattr(self, "_shared_client"):
+            self._shared_client = SharedLLMClient(
+                providers=[
+                    ProviderSpec(
+                        name="groq",
+                        kind="openai_compatible",
+                        api_key=self.api_key,
+                        base_url=self.base_url,
+                        model=self.model,
+                    )
+                ],
+                timeout=float(self.timeout),
+            )
+
+        try:
+            result = await self._shared_client.generate(
+                prompt, system_prompt=system_prompt, temperature=temperature, max_tokens=max_tokens
+            )
+            try:
+                from app.core.metrics import metrics
+                metrics.groq_calls.labels(model=self.model, status="success").inc()
+            except Exception:
+                pass
+            return result
+        except Exception as e:
+            try:
+                from app.core.metrics import metrics
+                metrics.groq_calls.labels(model=self.model, status="error").inc()
+            except Exception:
+                pass
+            # Preserve this file's existing error contract (RuntimeError), so
+            # callers written against the legacy path don't need to change
+            # their except clauses to switch the flag on.
+            raise RuntimeError(str(e)) from e
 
     async def _generate_with_fallback(
         self,

@@ -41,6 +41,7 @@ async def get_hip_pool() -> aiomysql.Pool:
             maxsize=5,
             autocommit=True,
             echo=False,
+            pool_recycle=3600,  # Recycle connections every hour to prevent stale connections
         )
 
         logger.info(
@@ -52,7 +53,7 @@ async def get_hip_pool() -> aiomysql.Pool:
 
 async def get_hip_connection():
     """
-    Get a connection from the HIP pool.
+    Get a connection from the HIP pool with health check.
 
     Returns a connection object that has both cursor() and execute() methods
     for compatibility with the data loader.
@@ -65,6 +66,17 @@ async def get_hip_connection():
     pool = await get_hip_pool()
     # Return a connection context that can be used directly
     conn = await pool.acquire()
+
+    # Health check: verify connection is alive
+    try:
+        await conn.ping()
+    except Exception as e:
+        logger.warning(f"Connection ping failed, releasing connection: {e}")
+        pool.release(conn)
+        # Try again with a fresh connection
+        conn = await pool.acquire()
+        await conn.ping()
+
     # Add a flag so data_loader knows this is aiomysql
     conn._connection_type = "aiomysql"
     return conn

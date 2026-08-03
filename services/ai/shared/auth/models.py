@@ -113,6 +113,13 @@ class TokenData(BaseModel):
     roles: List[str] = Field(default_factory=list)
     state_code: Optional[str] = Field(None)
     organization_id: Optional[str] = Field(None)
+    organization_name: Optional[str] = Field(None, description="org_name claim (org-scoped tokens)")
+    org_role: Optional[str] = Field(
+        None, description="org_role claim (org-scoped tokens, e.g. org_admin/org_viewer) — "
+        "distinct from `roles`, which is the domain:action permission list used by individual-"
+        "user tokens; org-scoped tokens (chatbot_platform's VaultTransitSigner) carry this "
+        "single role claim instead"
+    )
     issued_at: Optional[datetime] = Field(None)
     expires_at: Optional[datetime] = Field(None)
     token_id: Optional[str] = Field(None, description="JWT ID for tracking")

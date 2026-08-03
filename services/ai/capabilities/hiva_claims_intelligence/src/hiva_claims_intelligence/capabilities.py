@@ -22,6 +22,7 @@ platform's honest-gap policy), read-only (`mutating=False`), `org_admin`-gated l
 claimify.vet_claim, and an explicit `timeout_seconds` enforced by the host.
 """
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
@@ -632,6 +633,75 @@ class FinancialImpactCapability(ClaimsCapabilityBase):
         return self._result(output.model_dump(), ctx, started)
 
 
+# ── claims.list_recent ──────────────────────────────────────────────────────────
+
+MAX_LIST_RECENT_CLAIMS = 50
+"""Same bound chatbot_platform's GET /vetting/claims itself enforces server-side — checked again
+here so a bad input fails as InvalidCapabilityInput before an upstream round-trip, not just at the
+HTTP layer."""
+
+
+class ListRecentInput(BaseModel):
+    since: datetime | None = Field(
+        default=None,
+        description="Only claims created at or after this timestamp. Defaults to 24 hours ago.",
+    )
+    limit: int = Field(default=20, ge=1, le=MAX_LIST_RECENT_CLAIMS)
+    connection_id: str | None = Field(default=None)
+
+
+class ClaimListItem(BaseModel):
+    claim_id: str
+    created_at: datetime
+    status: str | None = None
+    total_amount: float | None = None
+
+
+class ListRecentOutput(BaseModel):
+    claims: list[ClaimListItem] = Field(default_factory=list)
+    count: int = 0
+
+
+class ListRecentClaimsCapability(ClaimsCapabilityBase):
+    """Discovers recent claims for the tenant's own HIP agency — the capability that closes the
+    "no upstream route exists to list a tenant's whole claim book" gap
+    (revenue_integrity.portfolio_report's own docstring). A dict output (not a bare list), so a
+    Composition Engine workflow can fan out over `claims` via `for_each="$steps.<id>.claims"` and
+    `$item.claim_id` (see app/fabric/workflows.py's executive.claims_risk_briefing)."""
+
+    descriptor: ClassVar[CapabilityDescriptor] = CapabilityDescriptor(
+        name="claims.list_recent",
+        version=FAMILY_VERSION,
+        title="List recently submitted claims",
+        description=(
+            "List claims created at or after a given timestamp for the tenant's linked HIP "
+            "agency — a discovery index (claim_id/created_at/status/total_amount), not a "
+            "vetting result. Requires the tenant's org to be linked to a HIP agency; raises a "
+            "clear error otherwise rather than guessing."
+        ),
+        category="claims",
+        stability=Stability.EXPERIMENTAL,
+        permissions=_permissions(timeout_seconds=30.0),
+        tags=["claims", "discovery", "revenue-leakage-detection"],
+        owner=OWNER,
+        domain=DOMAIN,
+        supported_healthcare_domains=HEALTHCARE_DOMAINS,
+        documentation=DOCUMENTATION,
+        input_model=ListRecentInput,
+        output_model=ListRecentOutput,
+    )
+
+    async def execute(self, request: CapabilityRequest, ctx: CapabilityContext) -> CapabilityResult:
+        parsed = ListRecentInput.model_validate(request.payload)
+        started = time.monotonic()
+        since = parsed.since or (datetime.now(timezone.utc) - timedelta(hours=24))
+        response = await self._list_claims(ctx, since=since, limit=parsed.limit)
+        output = ListRecentOutput(
+            claims=response.get("claims", []), count=response.get("count", 0)
+        )
+        return self._result(output.model_dump(mode="json"), ctx, started)
+
+
 # ── Factory ────────────────────────────────────────────────────────────────────
 
 ALL_CAPABILITY_CLASSES: list[type[ClaimsCapabilityBase]] = [
@@ -643,6 +713,7 @@ ALL_CAPABILITY_CLASSES: list[type[ClaimsCapabilityBase]] = [
     AnomalyCapability,
     QualityScoreCapability,
     FinancialImpactCapability,
+    ListRecentClaimsCapability,
 ]
 
 

@@ -462,3 +462,10 @@ Full writeup, evidence-based disposition of all 14 requested example workflows, 
 capabilities shipped (`claims.prior_authorization_flag`,
 `revenue_integrity.portfolio_report`) are in
 [`docs/platform/PHASE3-REVENUE-INTELLIGENCE.md`](PHASE3-REVENUE-INTELLIGENCE.md).
+
+## 14. Phase 4: Capability Composition Engine
+
+2026-08-01: a generic execution layer above the Intelligence Fabric — declarative multi-capability
+workflows (plan → execute → collect evidence → compose one response) in place of a hand-written
+composite class per workflow. Full writeup, architecture, and the two real example workflows are
+in [`docs/platform/PHASE4-COMPOSITION-ENGINE.md`](PHASE4-COMPOSITION-ENGINE.md).

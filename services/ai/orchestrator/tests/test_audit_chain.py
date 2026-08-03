@@ -65,6 +65,49 @@ async def test_verify_chain_detects_tampering(tenant_id):
         assert broken_id == str(e1.event_id)
 
 
+async def test_query_events_filters_by_actor_and_resource_type(tenant_id):
+    async with async_session() as session:
+        repo = AuditRepository(session)
+        await repo.record(tenant_id, "agent", "actor-a", "tool_call:query_data", resource_type="claim")
+        await repo.record(tenant_id, "agent", "actor-b", "tool_call:query_data", resource_type="claim")
+        await repo.record(tenant_id, "agent", "actor-a", "tool_call:query_data", resource_type="note")
+        await session.commit()
+
+        by_actor = await repo.query_events(tenant_id, actor_id="actor-a")
+        assert {e.resource_type for e in by_actor} == {"claim", "note"}
+
+        by_resource = await repo.query_events(tenant_id, resource_type="claim")
+        assert {e.actor_id for e in by_resource} == {"actor-a", "actor-b"}
+
+
+async def test_query_events_orders_most_recent_first_and_respects_limit(tenant_id):
+    async with async_session() as session:
+        repo = AuditRepository(session)
+        e1 = await repo.record(tenant_id, "agent", "data", "tool_call:query_data", details={"n": 1})
+        e2 = await repo.record(tenant_id, "agent", "data", "tool_call:query_data", details={"n": 2})
+        e3 = await repo.record(tenant_id, "agent", "data", "tool_call:query_data", details={"n": 3})
+        await session.commit()
+
+        events = await repo.query_events(tenant_id, limit=2)
+        assert [e.event_id for e in events] == [e3.event_id, e2.event_id]
+        assert e1.event_id not in [e.event_id for e in events]
+
+
+async def test_query_events_scoped_to_tenant_never_leaks_another_tenants_rows(tenant_id):
+    other_tenant_id = uuid.uuid4()
+    async with async_session() as session:
+        repo = AuditRepository(session)
+        await repo.record(tenant_id, "agent", "data", "tool_call:query_data")
+        await repo.record(other_tenant_id, "agent", "data", "tool_call:query_data")
+        await repo.record(other_tenant_id, "agent", "data", "tool_call:query_data")
+        await session.commit()
+
+        mine = await repo.query_events(tenant_id)
+        theirs = await repo.query_events(other_tenant_id)
+        assert len(mine) == 1
+        assert len(theirs) == 2
+
+
 async def test_concurrent_writes_for_same_tenant_do_not_fork_the_chain(tenant_id):
     async def write_one(n: int):
         async with async_session() as session:

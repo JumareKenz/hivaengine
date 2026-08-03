@@ -141,7 +141,15 @@ class LLMSettings(BaseSettings):
     # RunPod (optional)
     runpod_api_key: Optional[str] = Field(default=None, alias="RUNPOD_API_KEY")
     runpod_base_url: str = Field(default="", alias="RUNPOD_BASE_URL")
-    
+    runpod_model: str = Field(default="", alias="RUNPOD_MODEL")
+
+    # AWS Bedrock (optional — e.g. Claude via Bedrock, used today only by
+    # chatbot_platform/app/services/vetting/llm.py's private BedrockLLMClient).
+    # Credentials come from the standard AWS env vars / instance role, not
+    # from settings, so only the model id and region live here.
+    bedrock_model_id: Optional[str] = Field(default=None, alias="BEDROCK_MODEL_ID")
+    bedrock_region: str = Field(default="us-east-1", alias="AWS_REGION")
+
     # Temperature and parameters
     temperature: float = Field(default=0.1, alias="TEMPERATURE")
     max_tokens: int = Field(default=2000, alias="MAX_TOKENS")

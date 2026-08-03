@@ -101,6 +101,14 @@ class ProviderRAGConfig:
     
     # Enable strict refusal mode (refuse if confidence below threshold)
     strict_refusal_mode: bool = True
+
+    # Shared query classifier migration flag — DISABLED by default.
+    # When True, safety.QueryClassifier.classify() delegates to
+    # shared.classification.adapters.classify_for_providers_rag instead of
+    # running its own regex logic. Return shape is unchanged either way —
+    # proven equivalent in shared/tests/test_classification_equivalence.py.
+    # See /root/.claude/plans/splendid-conjuring-dream.md ("Milestone 3").
+    use_shared_classifier: bool = False
     
     # Enable citation mode (include document references)
     # MANDATORY for production - all responses must have citations

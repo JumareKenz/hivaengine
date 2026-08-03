@@ -9,6 +9,7 @@ who has configured Claimify is immediately entitled to the whole claims family.
 """
 
 import time
+from datetime import datetime
 from typing import Any
 
 from shared.fabric.contracts import (
@@ -78,6 +79,20 @@ class ClaimsCapabilityBase:
                 upstream="chatbot_platform",
             ) from exc
 
+    async def _list_claims(
+        self, ctx: CapabilityContext, *, since: datetime, limit: int
+    ) -> dict[str, Any]:
+        api_key = await self._api_key(ctx)
+        try:
+            return await self._upstream.list_claims(api_key=api_key, since=since, limit=limit)
+        except UpstreamStatusError as exc:
+            raise _translate_list_claims(exc) from exc
+        except UpstreamUnreachable as exc:
+            raise CapabilityUnavailable(
+                f"chatbot_platform could not be reached for claim discovery: {exc}",
+                upstream="chatbot_platform",
+            ) from exc
+
     def _result(
         self, output: dict[str, Any], ctx: CapabilityContext, started: float
     ) -> CapabilityResult:
@@ -129,5 +144,33 @@ def _translate(exc: UpstreamStatusError, claim_id: str) -> Exception:
         )
     return CapabilityUnavailable(
         f"chatbot_platform returned an unexpected status {status} for claim vetting.",
+        upstream="chatbot_platform",
+    )
+
+
+def _translate_list_claims(exc: UpstreamStatusError) -> Exception:
+    """GET /vetting/claims has a different error shape than /vetting/claim: no claim_id (so no
+    404), and its 422 means "this org has no hip_agency_id link" rather than "claim DB
+    unreachable" — a real, distinct config gap worth its own message."""
+    status = exc.status_code
+    if status == 422:
+        return CapabilityUnavailable(
+            "This tenant's org is not linked to a HIP agency, so claims cannot be discovered "
+            "automatically yet. Link it via chatbot_platform's PATCH /organizations/{id}.",
+            upstream="chatbot_platform",
+        )
+    if status == 400:
+        return InvalidCapabilityInput(f"The claim listing request was rejected: {exc.body_preview}")
+    if status in (401, 403):
+        return PermissionDenied(
+            "The tenant's Claimify credential was rejected by chatbot_platform (invalid, "
+            "expired, or revoked API key)."
+        )
+    if status == 429:
+        return CapabilityUnavailable(
+            "chatbot_platform rate-limited the claim listing request.", upstream="chatbot_platform"
+        )
+    return CapabilityUnavailable(
+        f"chatbot_platform returned an unexpected status {status} for claim listing.",
         upstream="chatbot_platform",
     )

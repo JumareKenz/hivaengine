@@ -335,28 +335,58 @@ class TestOrchestratorCatalogue:
         # family; Phase 2 added the revenue_integrity.* composite, the knowledge.* family, the
         # reporting.* family, and the data.schema*/research.schema family; Phase 3 added
         # claims.prior_authorization_flag and revenue_integrity.portfolio_report — see
-        # docs/platform/PHASE3-REVENUE-INTELLIGENCE.md), and a capability silently vanishing from
-        # the catalogue is a bug.
+        # docs/platform/PHASE3-REVENUE-INTELLIGENCE.md; the Executive Copilot increment added
+        # claims.list_recent, the claim-discovery capability; the Claims Risk Synthesis
+        # increment added executive.prioritize_claims_risk, the only capability with no
+        # upstream at all; the Clinical Documentation Intelligence increment added
+        # cdi.terminology_lookup, real ICD-10-CM/PCS/LOINC lookup, and the Clinical Note Review
+        # increment added cdi.terminology_search (free-text candidate search over the same real
+        # data) — cdi.extract_concepts is deliberately absent from this pin: it only registers
+        # when NLTK_DISABLE_IMPORT_SECURITY is set in the launch environment, which this test
+        # suite's normal run doesn't set — see nlp_openmed_context.py's own deployment note),
+        # and a capability silently vanishing from the catalogue is a bug. The Multi-Agent
+        # Collaboration increment added the collaboration.* family — the first capabilities whose
+        # own execute() makes an LLM call (app/fabric/collaboration.py). The Phase 4 Connectors
+        # (FHIR) increment added data.query_fhir/data.schema_fhir — a 6th connector on the
+        # existing generic Connector fabric (app/tools/connectors/fhir.py), zero new adapter code.
+        # The Research + Compliance Intelligence increment added research.query_pubmed/
+        # research.schema_pubmed — a 7th connector, the first with no per-tenant config at all
+        # (NCBI's E-utilities is a fixed, keyless public API) — and the compliance.* family,
+        # exposing the real, already-existing AuditRepository.verify_chain() tamper-evidence
+        # primitive as a capability for the first time (app/fabric/compliance.py).
         assert registry.names() == [
+            "cdi.terminology_lookup",
+            "cdi.terminology_search",
             "claimify.vet_claim",
             "claims.anomaly",
             "claims.drug_safety",
             "claims.eligibility",
             "claims.financial_impact",
+            "claims.list_recent",
             "claims.price_integrity",
             "claims.prior_authorization_flag",
             "claims.quality_score",
             "claims.validate",
+            "collaboration.clinical_specialist_opinion",
+            "collaboration.revenue_specialist_opinion",
+            "collaboration.synthesize_opinions",
+            "compliance.access_report",
+            "compliance.verify_audit_integrity",
             "data.query",
             "data.query_dhis2",
+            "data.query_fhir",
             "data.query_rest_api",
             "data.schema",
             "data.schema_dhis2",
+            "data.schema_fhir",
             "data.schema_rest_api",
+            "executive.prioritize_claims_risk",
             "knowledge.answer",
             "reporting.render",
             "research.query",
+            "research.query_pubmed",
             "research.schema",
+            "research.schema_pubmed",
             "revenue_integrity.assess_claim",
             "revenue_integrity.portfolio_report",
         ]

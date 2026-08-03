@@ -17,6 +17,7 @@ from .test_report import router as test_report_router
 from .dhis2 import router as dhis2_router
 from .users import router as users_router
 from .nlq import router as nlq_router
+from .notifications import router as notifications_router
 
 portal_router = APIRouter(prefix="/api/v1/portal", tags=["portal"])
 
@@ -32,3 +33,4 @@ portal_router.include_router(test_report_router)
 portal_router.include_router(dhis2_router)
 portal_router.include_router(users_router)
 portal_router.include_router(nlq_router)
+portal_router.include_router(notifications_router)

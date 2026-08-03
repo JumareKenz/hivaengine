@@ -14,6 +14,8 @@ from app.core.graph_state import UserContext
 from app.tools.connectors.base import Connector, ConnectorContext, ConnectorQueryResult
 from app.tools.connectors.dhis2 import Dhis2Connector
 from app.tools.connectors.documents import DocumentsConnector
+from app.tools.connectors.fhir import FhirConnector
+from app.tools.connectors.pubmed import PubmedConnector
 from app.tools.connectors.reporting import ReportingConnector
 from app.tools.connectors.rest_api import RestApiConnector
 from app.tools.connectors.universal_sql import UniversalSqlConnector
@@ -64,6 +66,8 @@ def build_default_connector_registry() -> ConnectorRegistry:
     registry.register(RestApiConnector())
     registry.register(DocumentsConnector())
     registry.register(ReportingConnector())
+    registry.register(FhirConnector())
+    registry.register(PubmedConnector())
     return registry
 
 

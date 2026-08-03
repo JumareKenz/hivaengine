@@ -12,7 +12,9 @@ the lifetime of the conversation. A fresh thread_id per turn keeps checkpointing
 it belongs: the `messages` table.
 """
 
+import logging
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -24,16 +26,25 @@ from app.core.database import get_db
 from app.core.graph_state import GraphState, TurnInput, UserContext
 from app.governance.audit import AuditRepository
 from app.graph.build import get_orchestrator_graph
+from app.memory.postgres_store import get_memory_store
 from app.repositories.artifact_repo import ArtifactRepository
 from app.repositories.conversation_repo import ConversationRepository
 from app.repositories.tenant_repo import TenantRepository
+from app.repositories.workspace_repo import WorkspaceRepository
 from app.streaming.sse import run_resume_stream, run_turn_stream
+
+logger = logging.getLogger("hiva.api.conversations")
 
 router = APIRouter(prefix="/api/v2", tags=["conversations"])
 
 
 class CreateConversationRequest(BaseModel):
     title: str | None = None
+    workspace_id: str | None = None
+    """Workspace Context (app/models/workspace.py) — explicit, non-inferred: this codebase never
+    text-sniffs a message to decide something that changes what the planner sees
+    (connector_hint/connection_id_hint's own precedent). Naming a workspace here is how a
+    conversation joins it; there is no "continue working on X" name-matching."""
 
 
 class CreateConversationResponse(BaseModel):
@@ -47,6 +58,10 @@ class SendMessageRequest(BaseModel):
     # Explicit action-request signal — see TurnInput.wants_action's docstring for why this is a
     # client-set flag, never inferred from `text` by the planner's LLM.
     action: bool = False
+    target_artifact_id: str | None = None
+    """Editable Artifacts (app/artifacts/context.py) — explicit, non-inferred: "edit THIS
+    artifact" rather than "whatever I most recently produced in this conversation" (the default
+    when omitted). Same precedent as workspace_id/connector_hint: never text-sniffed from `text`."""
 
 
 class ApprovalRequest(BaseModel):
@@ -58,6 +73,7 @@ class MessageOut(BaseModel):
     role: str
     content: dict
     reasoning_trace: list | None = None
+    execution_trace: dict | None = None
     created_at: str
 
 
@@ -75,8 +91,14 @@ async def create_conversation(
     tenant = await TenantRepository(db).get_or_create_by_chatbot_platform_org_id(
         user.tenant_id, display_name=user.display_name
     )
+    workspace_id: uuid.UUID | None = None
+    if body.workspace_id is not None:
+        workspace = await WorkspaceRepository(db).get(uuid.UUID(body.workspace_id))
+        if workspace is None or workspace.tenant_id != tenant.tenant_id:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        workspace_id = workspace.workspace_id
     conversation = await ConversationRepository(db).create(
-        tenant_id=tenant.tenant_id, user_id=user.user_id, title=body.title
+        tenant_id=tenant.tenant_id, user_id=user.user_id, title=body.title, workspace_id=workspace_id
     )
     await db.commit()
     return CreateConversationResponse(conversation_id=str(conversation.conversation_id))
@@ -103,6 +125,7 @@ async def get_conversation_history(
                 role=m.role,
                 content=m.content,
                 reasoning_trace=m.reasoning_trace,
+                execution_trace=m.execution_trace,
                 created_at=m.created_at.isoformat(),
             )
             for m in messages
@@ -124,6 +147,12 @@ async def send_message(
     conversation = await conv_repo.get(conversation_id)
     if conversation is None or conversation.tenant_id != tenant.tenant_id:
         raise HTTPException(status_code=404, detail="Conversation not found")
+
+    artifact_repo = ArtifactRepository(db)
+    if body.target_artifact_id is not None:
+        target_artifact = await artifact_repo.get(uuid.UUID(body.target_artifact_id))
+        if target_artifact is None or target_artifact.tenant_id != tenant.tenant_id:
+            raise HTTPException(status_code=404, detail="Artifact not found")
 
     await conv_repo.add_message(conversation_id, role="user", content={"text": body.text})
     await db.commit()
@@ -150,9 +179,17 @@ async def send_message(
         "approval": None,
         "final_response": None,
         "error": None,
+        "replan_count": 0,
+        "replan_context": None,
+        "replan_decision": None,
+        "turn_started_at": datetime.now(timezone.utc),
+        "plan_history": [],
+        "observe_log": [],
+        "llm_calls": [],
+        "workspace_id": str(conversation.workspace_id) if conversation.workspace_id else None,
+        "target_artifact_id": body.target_artifact_id,
     }
 
-    artifact_repo = ArtifactRepository(db)
     audit_repo = AuditRepository(db)
 
     async def stream_and_persist():
@@ -173,6 +210,7 @@ async def send_message(
                 audit_repo=audit_repo,
                 conversation_id=conversation_id,
                 tenant_id=tenant.tenant_id,
+                workspace_id=conversation.workspace_id,
                 turn_id=turn_id,
                 values=values,
                 pending_approval=True,
@@ -184,6 +222,7 @@ async def send_message(
                 audit_repo=audit_repo,
                 conversation_id=conversation_id,
                 tenant_id=tenant.tenant_id,
+                workspace_id=conversation.workspace_id,
                 turn_id=turn_id,
                 values=values,
                 pending_approval=False,
@@ -207,6 +246,7 @@ async def _persist_turn_outcome(
     turn_id: str,
     values: dict,
     pending_approval: bool,
+    workspace_id: uuid.UUID | None = None,
     tool_calls_override: list | None = None,
     reasoning_trace_override: list | None = None,
 ) -> None:
@@ -232,15 +272,62 @@ async def _persist_turn_outcome(
         content={"text": response_text, "turn_id": turn_id, "pending_approval": pending_approval},
         reasoning_trace=[step.model_dump(mode="json") for step in reasoning_trace],
         tool_calls=[call.model_dump(mode="json") for call in tool_calls],
+        # None for a paused (pending_approval) outcome — the graph interrupted before ever
+        # reaching trace_node, so there's genuinely nothing to report yet; the resume call gets
+        # its own real trace once the turn actually completes.
+        execution_trace=values.get("execution_trace"),
     )
+    artifact_ids: list[str] = []
     for artifact in values.get("artifacts", []):
-        await artifact_repo.create(
+        # Editable Artifacts: `artifact.parent_artifact_id` (if set) is the LLM's own
+        # `edits_artifact_id` selection — untrusted, same posture `_build_plan_selection`'s
+        # capability-name handling already takes for a hallucinated/unauthorized reference. Only a
+        # real, same-tenant artifact becomes real lineage; anything else is silently treated as "no
+        # parent," never trusted outright.
+        parent_id: uuid.UUID | None = None
+        version = 1
+        if artifact.parent_artifact_id:
+            try:
+                parent = await artifact_repo.get(uuid.UUID(artifact.parent_artifact_id))
+            except ValueError:
+                parent = None
+            if parent is not None and parent.tenant_id == tenant_id:
+                parent_id = parent.artifact_id
+                version = parent.version + 1
+
+        created = await artifact_repo.create(
             tenant_id=tenant_id,
             conversation_id=conversation_id,
+            workspace_id=workspace_id,
             type=artifact.type,
             spec=artifact.spec,
             created_by_agent=artifact.created_by_agent.value,
+            parent_artifact_id=parent_id,
+            version=version,
         )
+        artifact_ids.append(str(created.artifact_id))
+
+    # Memory Layer's one concrete auto-producer this increment ("previous analyses" — the exact
+    # kind the user's own "continue yesterday's revenue analysis" example demonstrates). Only for
+    # a turn that genuinely did something (>=1 capability invoked), never a plain chat reply, and
+    # never for a paused-for-approval outcome (execution_trace doesn't exist yet at that point —
+    # see the execution_trace=... comment above). A remember() failure must not break the turn:
+    # this is a real, optional side effect, same posture as every other auxiliary write here.
+    execution_trace = values.get("execution_trace") or {}
+    user: UserContext | None = values.get("user")
+    if not pending_approval and user is not None and execution_trace.get("capabilities_invoked", 0) >= 1:
+        try:
+            await get_memory_store().remember(
+                tenant_id=user.tenant_id,
+                user_id=user.user_id,
+                kind="analysis",
+                summary=response_text[:500],
+                references={"conversation_id": str(conversation_id), "artifact_ids": artifact_ids},
+                workspace_id=str(workspace_id) if workspace_id else None,
+            )
+        except Exception as exc:  # noqa: BLE001 — an optional memory write must not break the turn
+            logger.warning("Failed to remember this turn's analysis (%r); continuing without it.", exc)
+
     # Governance's durable half (app/graph/nodes/governance_gate.py's interrupt() is the
     # in-graph, checkpointed half) — one hash-chained AuditEvent per tool call outcome, written
     # in the same transaction as the message/artifacts above.
@@ -303,6 +390,7 @@ async def respond_to_approval(
             audit_repo=audit_repo,
             conversation_id=conversation_id,
             tenant_id=tenant.tenant_id,
+            workspace_id=conversation.workspace_id,
             turn_id=turn_id,
             values=values,
             pending_approval=False,

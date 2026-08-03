@@ -156,3 +156,20 @@ class VetClaimResponse(BaseModel):
     claim_summary: ClaimSummary
     ai_recommendation: Optional[AIRecommendation] = None
     metadata: VettingMetadata
+
+
+class ClaimListItem(BaseModel):
+    """One row of GET /api/v1/vetting/claims — deliberately lighter than ClaimSummary above
+    (no service lines/facility): this is a discovery index, not a vetting result."""
+
+    claim_id: str
+    created_at: datetime
+    status: Optional[str] = None
+    total_amount: Optional[float] = None
+
+
+class ListClaimsResponse(BaseModel):
+    """Response body for GET /api/v1/vetting/claims."""
+
+    claims: List[ClaimListItem]
+    count: int

@@ -4115,5 +4115,233 @@
       "row_count": 1,
       "execution_time_ms": 228.24573516845703
     }
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.500405",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.510391",
+    "metric_type": "sql_validity",
+    "value": false,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.518154",
+    "metric_type": "response_time",
+    "value": 150.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.535462",
+    "metric_type": "user_satisfaction",
+    "value": 4.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.545172",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.556558",
+    "metric_type": "integration_test",
+    "value": true,
+    "metadata": {
+      "query": "most common diagnosis last year"
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.627307",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.633146",
+    "metric_type": "sql_validity",
+    "value": false,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.640286",
+    "metric_type": "response_time",
+    "value": 150.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.647578",
+    "metric_type": "user_satisfaction",
+    "value": 4.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.658725",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.674814",
+    "metric_type": "integration_test",
+    "value": true,
+    "metadata": {
+      "query": "most common diagnosis last year"
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.364297",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.371015",
+    "metric_type": "sql_validity",
+    "value": false,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.376199",
+    "metric_type": "response_time",
+    "value": 150.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.384157",
+    "metric_type": "user_satisfaction",
+    "value": 4.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.388670",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.398391",
+    "metric_type": "integration_test",
+    "value": true,
+    "metadata": {
+      "query": "most common diagnosis last year"
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.806631",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.812218",
+    "metric_type": "sql_validity",
+    "value": false,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.817153",
+    "metric_type": "response_time",
+    "value": 150.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.821670",
+    "metric_type": "user_satisfaction",
+    "value": 4.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.826325",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.835441",
+    "metric_type": "integration_test",
+    "value": true,
+    "metadata": {
+      "query": "most common diagnosis last year"
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.423777",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.428619",
+    "metric_type": "sql_validity",
+    "value": false,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.434896",
+    "metric_type": "response_time",
+    "value": 150.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.440179",
+    "metric_type": "user_satisfaction",
+    "value": 4.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.444091",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.453835",
+    "metric_type": "integration_test",
+    "value": true,
+    "metadata": {
+      "query": "most common diagnosis last year"
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.066558",
+    "metric_type": "sql_validity",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.072166",
+    "metric_type": "sql_validity",
+    "value": false,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.077019",
+    "metric_type": "response_time",
+    "value": 150.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.082011",
+    "metric_type": "user_satisfaction",
+    "value": 4.5,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.087120",
+    "metric_type": "query_executed",
+    "value": true,
+    "metadata": {}
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.098843",
+    "metric_type": "integration_test",
+    "value": true,
+    "metadata": {
+      "query": "most common diagnosis last year"
+    }
   }
 ]

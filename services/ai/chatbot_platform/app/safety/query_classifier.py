@@ -74,7 +74,20 @@ def classify_query(query: str, domain_keywords: Optional[List[str]] = None) -> D
     Returns dict with keys:
         is_greeting, is_thanks, is_acknowledgment, is_farewell,
         is_offtopic, has_domain_relevance, needs_retrieval
+
+    When settings.USE_SHARED_CLASSIFIER is True, delegates to
+    shared.classification.adapters.classify_for_chatbot_platform instead of
+    running the logic below — proven to return an identical dict in
+    shared/tests/test_classification_equivalence.py. Imported lazily so the
+    default (flag off) path has no dependency on shared.classification.
     """
+    from app.core.config import settings
+
+    if settings.USE_SHARED_CLASSIFIER:
+        from shared.classification.adapters import classify_for_chatbot_platform
+
+        return classify_for_chatbot_platform(query, domain_keywords)
+
     q = query.strip()
 
     result = {

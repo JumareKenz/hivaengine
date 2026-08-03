@@ -8,9 +8,14 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from app.api.v2.analytics import router as analytics_router
+from app.api.v2.artifacts import router as artifacts_router
 from app.api.v2.capabilities import router as capabilities_router
 from app.api.v2.connections import router as connections_router
 from app.api.v2.conversations import router as conversations_router
+from app.api.v2.memories import router as memories_router
+from app.api.v2.workflows import router as workflows_router
+from app.api.v2.workspaces import router as workspaces_router
 from app.core import graph_state as graph_state_module
 from app.core.config import settings
 from app.fabric.events import build_event_publisher
@@ -100,6 +105,11 @@ app.add_middleware(CorrelationIdMiddleware)
 app.include_router(conversations_router)
 app.include_router(connections_router)
 app.include_router(capabilities_router)
+app.include_router(workflows_router)
+app.include_router(memories_router)
+app.include_router(analytics_router)
+app.include_router(workspaces_router)
+app.include_router(artifacts_router)
 
 Instrumentator().instrument(app).expose(app)
 

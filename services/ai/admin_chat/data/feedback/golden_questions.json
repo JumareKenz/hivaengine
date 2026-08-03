@@ -19,5 +19,47 @@
     "sql": "SELECT d.name, COUNT(*) FROM ...",
     "category": "operational",
     "validated_by": "test_user"
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.494830",
+    "question": "most common diagnosis",
+    "sql": "SELECT d.name, COUNT(*) FROM ...",
+    "category": "operational",
+    "validated_by": "test_user"
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.619732",
+    "question": "most common diagnosis",
+    "sql": "SELECT d.name, COUNT(*) FROM ...",
+    "category": "operational",
+    "validated_by": "test_user"
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.358887",
+    "question": "most common diagnosis",
+    "sql": "SELECT d.name, COUNT(*) FROM ...",
+    "category": "operational",
+    "validated_by": "test_user"
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.802969",
+    "question": "most common diagnosis",
+    "sql": "SELECT d.name, COUNT(*) FROM ...",
+    "category": "operational",
+    "validated_by": "test_user"
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.421029",
+    "question": "most common diagnosis",
+    "sql": "SELECT d.name, COUNT(*) FROM ...",
+    "category": "operational",
+    "validated_by": "test_user"
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.063765",
+    "question": "most common diagnosis",
+    "sql": "SELECT d.name, COUNT(*) FROM ...",
+    "category": "operational",
+    "validated_by": "test_user"
   }
 ]

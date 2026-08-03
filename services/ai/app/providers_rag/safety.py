@@ -439,7 +439,19 @@ class QueryClassifier:
 
         Returns dict with classification flags.
         STRICT: Off-topic and customer queries are refused with redirect.
+
+        When provider_rag_config.use_shared_classifier is True, delegates to
+        shared.classification.adapters.classify_for_providers_rag instead of
+        the logic below — proven to return an identical dict in
+        shared/tests/test_classification_equivalence.py. Imported lazily so
+        the default (flag off) path has no dependency on
+        shared.classification.
         """
+        if provider_rag_config.use_shared_classifier:
+            from shared.classification.adapters import classify_for_providers_rag
+
+            return classify_for_providers_rag(query)
+
         is_greeting = self.is_greeting(query)
         is_thanks = self.is_thanks(query)
         is_offtopic = self.is_offtopic(query)

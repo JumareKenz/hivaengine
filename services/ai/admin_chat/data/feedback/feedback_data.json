@@ -28,5 +28,65 @@
     "feedback_data": {
       "rating": 5
     }
+  },
+  {
+    "timestamp": "2026-07-29T00:28:30.489647",
+    "session_id": "test_session_1785281310",
+    "query": "most common diagnosis",
+    "sql": "SELECT ...",
+    "feedback_type": "positive",
+    "feedback_data": {
+      "rating": 5
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:30:56.504908",
+    "session_id": "test_session_1785281456",
+    "query": "most common diagnosis",
+    "sql": "SELECT ...",
+    "feedback_type": "positive",
+    "feedback_data": {
+      "rating": 5
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:36:54.356272",
+    "session_id": "test_session_1785281814",
+    "query": "most common diagnosis",
+    "sql": "SELECT ...",
+    "feedback_type": "positive",
+    "feedback_data": {
+      "rating": 5
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:40:26.801625",
+    "session_id": "test_session_1785282026",
+    "query": "most common diagnosis",
+    "sql": "SELECT ...",
+    "feedback_type": "positive",
+    "feedback_data": {
+      "rating": 5
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:44:09.419855",
+    "session_id": "test_session_1785282249",
+    "query": "most common diagnosis",
+    "sql": "SELECT ...",
+    "feedback_type": "positive",
+    "feedback_data": {
+      "rating": 5
+    }
+  },
+  {
+    "timestamp": "2026-07-29T00:47:20.062523",
+    "session_id": "test_session_1785282440",
+    "query": "most common diagnosis",
+    "sql": "SELECT ...",
+    "feedback_type": "positive",
+    "feedback_data": {
+      "rating": 5
+    }
   }
 ]

@@ -1,18 +1,41 @@
 """
 Assembles the LangGraph execution graph (blueprint 03-agent-orchestration.md §3.1).
 
-Phase B topology — still small, but every seam a later phase needs is already here:
-
-    START -> planner -> [router -> data_agent     -> governance_gate -> END]
-                      -> [router -> research_agent -> governance_gate -> END]
-                      -> [END]                     (planner answered directly, no data needed)
-                         [router -> unimplemented_agent -> governance_gate -> END]
+    START -> planner -> [router -> capability_agent -> governance_gate -> trace -> END]
+                                    (the primary path — planner selected a registered capability,
+                                     workflow, or ad hoc plan from the live Capability Registry/
+                                     Composition Engine; see app/graph/nodes/_capability_selection.py.
+                                     On failure, loops through observe (app/graph/nodes/observe.py)
+                                     back to planner instead of governance_gate — up to
+                                     MAX_REPLAN_ROUNDS times — which either retries with a
+                                     different selection, asks the user for what's missing via
+                                     final_response, or accepts the honest failure. Never invoked
+                                     on success: zero added cost on the normal path.)
+                      -> [router -> data_agent       -> governance_gate -> trace -> END]
+                      -> [router -> research_agent    -> governance_gate -> trace -> END]
+                                    (reached only via planner.py's _fallback_plan() — the
+                                     "capability selection itself failed" safety net, independent
+                                     of the capability/workflow registries being healthy)
+                      -> [router -> action_agent      -> governance_gate -> trace -> END]
+                                    (TurnInput.wants_action — real human approval via governance
+                                     gate's interrupt(), untouched by any of the above)
+                      -> [governance_gate -> trace -> END]   (planner answered directly, no
+                                     capability needed — still routed through governance_gate/trace,
+                                     not a special-cased shortcut, so it leaves a trace too)
+                         [router -> unimplemented_agent -> governance_gate -> trace -> END]
                                     (plan named an agent with no node yet — degrades honestly
                                      instead of crashing or silently no-op'ing)
 
-Adding KG/Clinical/Reporting/Workflow/Developer agents in later phases means: write the node, add
-it to app/graph/nodes/capabilities.py's IMPLEMENTED_AGENTS, add one `graph.add_node(...)` + one
-entry in `_AGENT_NODE_BY_VALUE`. Planner, Router, and GovernanceGate do not change.
+Every path converges on `governance_gate` then `trace` (app/graph/nodes/trace.py) — one structured
+`execution_trace` per completed turn (goal, plan history, every tool call, observe decisions,
+token/latency usage), persisted alongside the assistant message by conversations.py. Pure state
+summarization, no I/O, negligible cost.
+
+Adding KG/Clinical/Reporting/Developer agents in later phases (if a genuinely different execution
+shape is ever needed, not just a different domain — see PHASE4 alignment notes) means: write the
+node, add it to app/graph/nodes/capabilities.py's IMPLEMENTED_AGENTS, add one
+`graph.add_node(...)` + one entry in `_AGENT_NODE_BY_VALUE`. Planner, Router, and GovernanceGate
+do not change.
 """
 
 import inspect
@@ -39,21 +62,52 @@ def _msgpack_allowlist_for(module) -> list[tuple[str, str]]:
                 allowed.append((module.__name__, name))
     return allowed
 from app.graph.nodes.action_agent import action_agent_node
+from app.graph.nodes.capability_agent import capability_agent_node
 from app.graph.nodes.data_agent import data_agent_node
 from app.graph.nodes.governance_gate import governance_gate_node
+from app.graph.nodes.observe import observe_node
 from app.graph.nodes.planner import plan_node
 from app.graph.nodes.research_agent import research_agent_node
 from app.graph.nodes.router import route_node
+from app.graph.nodes.trace import trace_node
+
+MAX_REPLAN_ROUNDS = 2
+"""Caps the observe/replan loop at 3 total capability_agent executions per turn (this many
+retries + the original attempt) — a safety valve, not a target; most turns never touch it since
+observe is only reached after a failure. See app/graph/nodes/observe.py."""
 
 
 def _after_planning(state: GraphState) -> str:
     plan = state["plan"]
     if plan is None or not plan.steps:
-        return END
+        # Straight to governance_gate (a no-op here — no pending approval), then trace: a plain
+        # conversational reply is still an execution the user asked to leave a trace of, not a
+        # special case exempt from observability.
+        return "governance_gate"
     return "router"
 
 
-_AGENT_NODE_BY_VALUE = {"data": "data_agent", "research": "research_agent"}
+def _after_capability_execution(state: GraphState) -> str:
+    """Straight to governance_gate on success (observe is never even invoked — zero added cost on
+    the normal path). On failure, gives observe_node one look UNLESS the replan budget is already
+    spent, in which case the turn ends on the last honest failure apology rather than looping."""
+    calls = state.get("tool_calls") or []
+    if not calls or calls[-1].status != "failed":
+        return "governance_gate"
+    if state.get("replan_count", 0) >= MAX_REPLAN_ROUNDS:
+        return "governance_gate"
+    return "observe"
+
+
+def _after_observation(state: GraphState) -> str:
+    return "planner" if state.get("replan_decision") == "replan" else "governance_gate"
+
+
+_AGENT_NODE_BY_VALUE = {
+    "data": "data_agent",
+    "research": "research_agent",
+    "capability": "capability_agent",
+}
 
 
 def _after_routing(state: GraphState) -> str:
@@ -99,18 +153,24 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     graph.add_node("router", route_node)
     graph.add_node("data_agent", data_agent_node)
     graph.add_node("research_agent", research_agent_node)
+    graph.add_node("capability_agent", capability_agent_node)
+    graph.add_node("observe", observe_node)
     graph.add_node("action_agent", action_agent_node)
     graph.add_node("unimplemented_agent", _unimplemented_agent_node)
     graph.add_node("governance_gate", governance_gate_node)
+    graph.add_node("trace", trace_node)
 
     graph.add_edge(START, "planner")
-    graph.add_conditional_edges("planner", _after_planning, {"router": "router", END: END})
+    graph.add_conditional_edges(
+        "planner", _after_planning, {"router": "router", "governance_gate": "governance_gate"}
+    )
     graph.add_conditional_edges(
         "router",
         _after_routing,
         {
             "data_agent": "data_agent",
             "research_agent": "research_agent",
+            "capability_agent": "capability_agent",
             "action_agent": "action_agent",
             "unimplemented_agent": "unimplemented_agent",
             END: END,
@@ -118,9 +178,20 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     )
     graph.add_edge("data_agent", "governance_gate")
     graph.add_edge("research_agent", "governance_gate")
+    graph.add_conditional_edges(
+        "capability_agent",
+        _after_capability_execution,
+        {"governance_gate": "governance_gate", "observe": "observe"},
+    )
+    graph.add_conditional_edges(
+        "observe",
+        _after_observation,
+        {"planner": "planner", "governance_gate": "governance_gate"},
+    )
     graph.add_edge("action_agent", "governance_gate")
     graph.add_edge("unimplemented_agent", "governance_gate")
-    graph.add_edge("governance_gate", END)
+    graph.add_edge("governance_gate", "trace")
+    graph.add_edge("trace", END)
 
     return graph.compile(checkpointer=checkpointer)
 

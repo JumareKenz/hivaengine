@@ -37,6 +37,7 @@ from app.repositories.org_connection_repo import OrgConnectionRepository
 from app.models.universal_models import (
     UniversalQueryRequest,
     UniversalQueryResponse,
+    PlatformSchemaResponse,
     RegisterOrgRequest,
     RegisterOrgResponse,
     OrgOut,
@@ -669,6 +670,33 @@ async def platform_query(
         error=result.error,
         source=result.source,
         intent=result.intent,
+    )
+
+
+@router.get("/platform/schema", response_model=PlatformSchemaResponse)
+async def platform_schema(
+    connection_id: Optional[str] = None,
+    user: PlatformUser = Depends(require_platform_api_key),
+):
+    """
+    Return the structured schema snapshot (tables + columns) for an org-owned database —
+    the same cache-first schema UniversalNL2SQLEngine already builds internally for every
+    NL query, exposed directly instead of only ever being folded into a query's answer text.
+
+    Auth: X-API-Key header. The primary connection is auto-resolved if connection_id is omitted.
+    """
+    engine = get_universal_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Universal NL2SQL engine not initialised")
+
+    result = await engine.resolve_schema(org_id=user.org_id, connection_id=connection_id)
+
+    return PlatformSchemaResponse(
+        success=result.success,
+        connection_id=result.connection_id,
+        db_type=result.db_type,
+        schema_snapshot=result.schema,
+        error=result.error,
     )
 
 

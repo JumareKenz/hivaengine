@@ -19,17 +19,22 @@ DEFAULT_MAX_QUANTITY_PER_DAY = 10  # For most oral medications
 def check_dosage_validity(
     service_lines: List[Dict],
     drugs: Dict[str, Dict],
+    drug_stats: Optional[Dict[int, Dict]] = None,
 ) -> List[CheckResult]:
     """
-    Validate dosage, frequency, and days supply for drug items.
+    Validate dosage, frequency, and days supply for drug items with intelligent limits.
 
     Args:
         service_lines: List of claim line items
         drugs: Map of drug_code -> {drug_name, is_generic, max_daily_dose, ...}
+        drug_stats: Optional historical statistics for intelligent limits
 
     Returns:
         List of CheckResult, one per drug line
     """
+    from ..stats_loader import VettingStatsLoader
+    stats_loader = VettingStatsLoader()
+
     results = []
 
     for line in service_lines:
@@ -62,27 +67,43 @@ def check_dosage_validity(
         dosage = line.get("dosage")  # e.g., "500mg"
         frequency = line.get("frequency")  # e.g., "BID" (twice daily)
 
-        # Check 1: Days supply range
+        # Get intelligent dosage limits from stats (or fallback)
+        stats = drug_stats.get(drug_code) if drug_stats else None
+        limits = stats_loader.get_dosage_limits(stats, DEFAULT_MAX_DAYS_SUPPLY)
+
+        max_days = limits["max_days"]
+        typical_days = limits["typical_days"]
+
+        # Check 1: Days supply range (using intelligent limits)
         if days_supply is not None:
-            if days_supply < DEFAULT_MIN_DAYS_SUPPLY or days_supply > DEFAULT_MAX_DAYS_SUPPLY:
+            if days_supply < DEFAULT_MIN_DAYS_SUPPLY or days_supply > max_days:
+                # Build reason with context
+                method_desc = (
+                    f"historical max is {limits.get('historical_max', max_days)} days"
+                    if limits['method'] == 'stats'
+                    else f"using default {max_days}-day limit"
+                )
+
                 results.append(CheckResult(
                     check_name="dosage_validation",
                     status=CheckStatus.FAIL,
                     reason=(
                         f"The days supply of {days_supply} days for {drug_name} is outside "
-                        f"the valid range of {DEFAULT_MIN_DAYS_SUPPLY} to {DEFAULT_MAX_DAYS_SUPPLY} days."
+                        f"the valid range of {DEFAULT_MIN_DAYS_SUPPLY} to {max_days} days "
+                        f"({method_desc})."
                     ),
                     remark_code="INVALID_DAYS_SUPPLY",
                     remark_text=(
                         f"Line {line_id}: Days supply {days_supply} for {drug_name} "
-                        f"is outside valid range ({DEFAULT_MIN_DAYS_SUPPLY}-{DEFAULT_MAX_DAYS_SUPPLY})"
+                        f"is outside valid range ({DEFAULT_MIN_DAYS_SUPPLY}-{max_days})"
                     ),
                     submitted_value=days_supply,
-                    recommended_value=f"{DEFAULT_MIN_DAYS_SUPPLY}-{DEFAULT_MAX_DAYS_SUPPLY}",
+                    recommended_value=f"{DEFAULT_MIN_DAYS_SUPPLY}-{typical_days}",
                     details={
                         "line_id": line_id,
                         "drug_code": drug_code,
                         "drug_name": drug_name,
+                        "threshold_method": limits['method'],
                     },
                 ))
                 continue
