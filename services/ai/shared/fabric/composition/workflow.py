@@ -72,6 +72,17 @@ class WorkflowStep(BaseModel):
     input: dict[str, Any] = Field(default_factory=dict, description="A JSON template — see module docstring.")
     depends_on: list[str] = Field(default_factory=list)
 
+    connection_id: str | None = Field(
+        default=None,
+        description="Multi-Connection Querying foundation: overrides the whole-run default "
+        "connection for THIS step only — a literal connection id, or a \"$var.name\" reference "
+        "resolved from the workflow's own variables (connection ids are created dynamically, so a "
+        "workflow definition can't hardcode one). Lets two steps calling the same connector-backed "
+        "capability (e.g. two research.query steps) each target a different connection in one "
+        "run. None (the default, and every step before this field existed) means \"no override\" "
+        "— identical to today's single whole-run connection_id behavior.",
+    )
+
     for_each: str | None = Field(
         default=None,
         description="A \"$var.name\" or \"$steps.step_id[.path]\" reference to a list — when set, "

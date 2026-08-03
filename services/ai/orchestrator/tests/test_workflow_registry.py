@@ -43,6 +43,7 @@ class TestExampleWorkflowsRegisterCleanly:
             "executive.claims_risk_briefing",
             "fhir.observation_terminology_lookup",
             "knowledge.investigation",
+            "research.compare_corpora",
             "revenue_integrity.claim_assessment_and_report",
             "revenue_integrity.portfolio_briefing",
         ]
@@ -391,3 +392,46 @@ class TestAuditReviewPlansAgainstTheRealCatalogue:
         definition = registry.resolve("compliance.audit_review")
         with pytest.raises(WorkflowValidationFailed):
             await Planner(capability_host).plan(definition, _ctx(["org_viewer"]))
+
+
+class TestCompareCorporaPlansAgainstTheRealCatalogue:
+    """Multi-Connection Querying foundation — the first workflow whose steps carry a real
+    per-step `connection_id` ($var. references, resolved by the Execution Engine at run time, not
+    at plan time). `corpus_a`/`corpus_b` share a batch (no depends_on between them, genuinely
+    independent reads against two different document connections) — the engine-level proof lives
+    in shared/tests/fabric/test_composition_engine.py's TestPerStepConnectionId; this only proves
+    the workflow itself plans correctly against the real, live capability registry."""
+
+    async def _plan(self, capability_host, roles: list[str]):
+        registry = build_workflow_registry()
+        definition = registry.resolve("research.compare_corpora")
+        return definition, await Planner(capability_host).plan(definition, _ctx(roles))
+
+    async def test_plans_with_the_parallel_read_batch(self, capability_host):
+        _, plan = await self._plan(capability_host, ["org_viewer"])
+
+        assert plan.batches == [["corpus_a", "corpus_b"], ["report"]]
+        assert plan.steps["corpus_a"].descriptor.name == "research.query"
+        assert plan.steps["corpus_b"].descriptor.name == "research.query"
+        assert plan.steps["report"].descriptor.name == "reporting.render"
+
+    async def test_each_step_carries_its_own_connection_id_var_reference(self, capability_host):
+        _, plan = await self._plan(capability_host, ["org_viewer"])
+
+        assert plan.steps["corpus_a"].step.connection_id == "$var.connection_id_a"
+        assert plan.steps["corpus_b"].step.connection_id == "$var.connection_id_b"
+        assert plan.steps["report"].step.connection_id is None
+
+    async def test_every_step_is_confirmed_non_mutating(self, capability_host):
+        definition, plan = await self._plan(capability_host, ["org_viewer"])
+        assert definition.read_only is True
+        assert all(not step.descriptor.permissions.mutating for step in plan.steps.values())
+
+    async def test_org_viewer_alone_can_plan_it(self, capability_host):
+        """Real discrepancy `Planner.plan()`'s own cross-check caught live: the union of
+        research.query ([]) and reporting.render (['org_viewer']) is just ['org_viewer'], NOT the
+        usual ['org_admin', 'org_viewer'] pattern other workflows here declare — confirmed by
+        reading the live registry, not assumed from the pattern (see app/fabric/workflows.py's
+        _compare_corpora docstring)."""
+        _, plan = await self._plan(capability_host, ["org_viewer"])
+        assert plan.batches == [["corpus_a", "corpus_b"], ["report"]]

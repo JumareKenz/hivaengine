@@ -48,6 +48,17 @@ class TestWorkflowStep:
         with pytest.raises(ValidationError, match="for_each must start with"):
             _step("a", for_each="claim_ids")
 
+    def test_connection_id_defaults_to_none(self):
+        assert _step("a").connection_id is None
+
+    def test_connection_id_accepts_a_literal_value(self):
+        assert _step("a", connection_id="11111111-1111-1111-1111-111111111111").connection_id == (
+            "11111111-1111-1111-1111-111111111111"
+        )
+
+    def test_connection_id_accepts_a_var_reference(self):
+        assert _step("a", connection_id="$var.connection_id_a").connection_id == "$var.connection_id_a"
+
 
 class TestWorkflowDefinition:
     def test_round_trips_through_model_dump_and_validate(self):

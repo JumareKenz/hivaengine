@@ -77,6 +77,27 @@ def _resolve_placeholder(
     return _resolve_dotted(source, rest) if rest else source
 
 
+def _resolve_step_connection_id(
+    step_connection_id: str | None,
+    *,
+    variables: dict[str, Any],
+    raw_outputs: dict[str, dict[str, Any] | None],
+) -> str | None:
+    """Resolves `WorkflowStep.connection_id` to the real value `step_context`'s
+    `connection_id_override` needs — `None` means "no override" throughout: an unset field, a
+    `$var.` reference to a genuinely unsupplied variable (resolves to `_MISSING`, same sentinel
+    `_substitute` treats as "use the callee's own default" elsewhere), or a placeholder that
+    resolved to something that isn't a plain string all fall back to the run-level default rather
+    than crashing the step — a missing connection override degrades to today's existing behavior,
+    it doesn't fail closed the way a missing required capability input would."""
+    if step_connection_id is None:
+        return None
+    if step_connection_id.startswith(VAR_PREFIX) or step_connection_id.startswith(STEP_PREFIX):
+        resolved = _resolve_placeholder(step_connection_id, variables=variables, raw_outputs=raw_outputs)
+        return resolved if isinstance(resolved, str) else None
+    return step_connection_id
+
+
 def _substitute(
     value: Any,
     *,
@@ -190,7 +211,15 @@ class ExecutionEngine:
         descriptor = planned.descriptor
 
         payload = _substitute(step.input, variables=ctx.variables, raw_outputs=raw_outputs)
-        step_ctx = ctx.step_context(workflow_name=definition.name, workflow_version=definition.version, step_id=step.id)
+        connection_id_override = _resolve_step_connection_id(
+            step.connection_id, variables=ctx.variables, raw_outputs=raw_outputs
+        )
+        step_ctx = ctx.step_context(
+            workflow_name=definition.name,
+            workflow_version=definition.version,
+            step_id=step.id,
+            connection_id_override=connection_id_override,
+        )
 
         max_attempts = 1
         backoff = 0.0
@@ -291,7 +320,15 @@ class ExecutionEngine:
         """
         step = planned.step
         descriptor = planned.descriptor
-        step_ctx = ctx.step_context(workflow_name=definition.name, workflow_version=definition.version, step_id=step.id)
+        connection_id_override = _resolve_step_connection_id(
+            step.connection_id, variables=ctx.variables, raw_outputs=raw_outputs
+        )
+        step_ctx = ctx.step_context(
+            workflow_name=definition.name,
+            workflow_version=definition.version,
+            step_id=step.id,
+            connection_id_override=connection_id_override,
+        )
 
         items = _resolve_placeholder(step.for_each, variables=ctx.variables, raw_outputs=raw_outputs)
 

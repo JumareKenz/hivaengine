@@ -125,8 +125,10 @@ def fake_chatbot_platform():
 class _FakeCredentialResolver:
     def __init__(self, config: dict, secret: str | None = None) -> None:
         self._resolved = ResolvedConnection(config=config, secret=secret)
+        self.last_connection_id: str | None = None
 
-    async def resolve(self, tenant_id: str) -> ResolvedConnection:
+    async def resolve(self, tenant_id: str, *, connection_id: str | None = None) -> ResolvedConnection:
+        self.last_connection_id = connection_id
         return self._resolved
 
 
@@ -142,6 +144,19 @@ def _connector(
     )
     connector._client = ChatbotPlatformClient(base_url=fake_chatbot_platform)
     return connector
+
+
+def test_query_forwards_the_callers_connection_id_to_the_resolver(fake_chatbot_platform):
+    """Multi-Connection Querying foundation: a real regression this test would have caught
+    immediately — `ctx.connection_id` used to be silently dropped by every connector."""
+    from app.tools.internal.chatbot_platform_client import ChatbotPlatformClient
+
+    resolver = _FakeCredentialResolver(config={"chatbot_slug": "known-slug"})
+    connector = DocumentsConnector(credential_resolver=resolver)
+    connector._client = ChatbotPlatformClient(base_url=fake_chatbot_platform)
+
+    asyncio.run(connector.query("anything", ConnectorContext(tenant_id="t1", connection_id="conn-42")))
+    assert resolver.last_connection_id == "conn-42"
 
 
 def test_fetch_schema_returns_corpus_identity(fake_chatbot_platform):

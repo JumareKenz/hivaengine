@@ -102,10 +102,16 @@ class FakeInvoker:
         self._approval_on = approval_on or set()
         self._outputs = outputs or {}
         self.attempts: dict[str, int] = {}
+        # Separate from `calls` (a fixed 3-tuple many existing tests unpack positionally) so this
+        # addition can't break them — Multi-Connection Querying foundation: records each
+        # invocation's real ctx.connection_id, keyed by step_id, so a test can assert a specific
+        # step's CapabilityContext carried the right per-step connection override.
+        self.connection_ids_by_step: dict[str, str | None] = {}
 
     async def invoke(self, name, request, ctx, *, version=None) -> CapabilityResult:
         self.attempts[name] = self.attempts.get(name, 0) + 1
         self.calls.append((name, dict(request.payload), ctx.attributes.get("step_id")))
+        self.connection_ids_by_step[ctx.attributes.get("step_id")] = ctx.connection_id
 
         if name in self._approval_on:
             raise ApprovalRequired(f"{name} requires approval.", capability=name)

@@ -28,7 +28,7 @@ class _FakeCredentialResolver:
     def __init__(self, config: dict) -> None:
         self._resolved = ResolvedConnection(config=config)
 
-    async def resolve(self, tenant_id: str) -> ResolvedConnection:
+    async def resolve(self, tenant_id: str, *, connection_id: str | None = None) -> ResolvedConnection:
         return self._resolved
 
 

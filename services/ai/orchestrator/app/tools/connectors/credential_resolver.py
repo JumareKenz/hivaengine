@@ -29,7 +29,38 @@ class ConnectionCredentialResolver:
     def __init__(self, connector_type: str) -> None:
         self.connector_type = connector_type
 
-    async def resolve(self, tenant_id: str) -> ResolvedConnection:
+    async def resolve(self, tenant_id: str, *, connection_id: str | None = None) -> ResolvedConnection:
+        """`connection_id`, when given, resolves that SPECIFIC connection instead of the tenant's
+        default — the real fix for a long-standing gap: every connector already received
+        `ctx.connection_id` but this method silently ignored it, always resolving `get_default()`
+        regardless (confirmed live: a tenant's second, non-default connection of a given type was
+        completely unreachable no matter what connection_id a caller supplied). Both the tenant-
+        ownership and connector-type checks are required — a connection_id for the wrong tenant or
+        the wrong connector type must never silently resolve, which is exactly the kind of gap
+        `resolve_connection_type`'s own cross-check exists to catch at the capability layer; this
+        is the same discipline at the resolver layer, for callers (like the composition engine's
+        per-step connection_id) that go straight through a connector, not the capability API.
+        """
+        if connection_id is not None:
+            async with async_session() as session:
+                connection = await ConnectionRepository(session).get(uuid.UUID(connection_id))
+
+            if (
+                connection is None
+                or str(connection.tenant_id) != tenant_id
+                or connection.connector_type != self.connector_type
+            ):
+                raise RuntimeError(
+                    f"No {self.connector_type!r} connection {connection_id!r} found for "
+                    f"tenant={tenant_id!r}."
+                )
+            secret = (
+                get_connection_crypto().decrypt(connection.secret_encrypted)
+                if connection.secret_encrypted
+                else None
+            )
+            return ResolvedConnection(secret=secret, config=connection.config)
+
         async with async_session() as session:
             connection = await ConnectionRepository(session).get_default(
                 uuid.UUID(tenant_id), self.connector_type

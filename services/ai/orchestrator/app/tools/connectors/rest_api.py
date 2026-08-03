@@ -105,7 +105,7 @@ class RestApiConnector:
     async def _resolve_base_and_endpoints(
         self, ctx: ConnectorContext
     ) -> tuple[ResolvedConnection, str, list[dict[str, Any]]]:
-        resolved = await self._credentials.resolve(ctx.tenant_id)
+        resolved = await self._credentials.resolve(ctx.tenant_id, connection_id=ctx.connection_id)
         base_url = resolved.config.get("base_url")
         if not base_url:
             raise RuntimeError("This tenant's rest_api connection is missing 'base_url' in its config.")
@@ -126,7 +126,7 @@ class RestApiConnector:
         return {header_name: value}
 
     async def fetch_schema(self, ctx: ConnectorContext) -> SchemaDescriptor:
-        resolved = await self._credentials.resolve(ctx.tenant_id)
+        resolved = await self._credentials.resolve(ctx.tenant_id, connection_id=ctx.connection_id)
         endpoints = await self._load_endpoints(resolved)
         entities = [
             SchemaEntity(
@@ -217,7 +217,7 @@ class RestApiConnector:
 
     async def test_connection(self, ctx: ConnectorContext) -> bool:
         try:
-            resolved = await self._credentials.resolve(ctx.tenant_id)
+            resolved = await self._credentials.resolve(ctx.tenant_id, connection_id=ctx.connection_id)
             return bool(resolved.config.get("base_url"))
         except Exception:
             return False
@@ -266,7 +266,7 @@ class RestApiConnector:
         exactly after approval, by governance_gate_node's resume path."""
         plan = MutationPlan.model_validate(plan)
         started = time.monotonic()
-        resolved = await self._credentials.resolve(ctx.tenant_id)
+        resolved = await self._credentials.resolve(ctx.tenant_id, connection_id=ctx.connection_id)
         headers = self._auth_headers(resolved)
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:

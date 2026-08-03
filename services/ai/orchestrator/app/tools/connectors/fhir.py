@@ -87,7 +87,7 @@ class FhirConnector:
         self._credentials = credential_resolver or ConnectionCredentialResolver(connector_type="fhir")
 
     async def _resolve_base(self, ctx: ConnectorContext) -> tuple[ResolvedConnection, str]:
-        resolved = await self._credentials.resolve(ctx.tenant_id)
+        resolved = await self._credentials.resolve(ctx.tenant_id, connection_id=ctx.connection_id)
         base_url = resolved.config.get("base_url")
         if not base_url:
             raise RuntimeError("This tenant's fhir connection is missing 'base_url' in its config.")

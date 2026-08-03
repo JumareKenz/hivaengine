@@ -638,6 +638,87 @@ def _audit_review() -> WorkflowDefinition:
     )
 
 
+def _compare_corpora() -> WorkflowDefinition:
+    """Multi-Connection Querying foundation (layers 1-3): the first workflow whose steps target
+    two DIFFERENT connections of the same connector type in one run — proving the mechanism live,
+    not just as engine plumbing. Root cause and full design in
+    docs — a customer question ("can it answer from 2 unrelated data sources?") led to a live test
+    proving this was previously impossible: `ConnectionCredentialResolver.resolve()` always
+    resolved a tenant's single DEFAULT `documents` connection regardless of what `connection_id` a
+    caller supplied, and `WorkflowStep` had no per-step override at all.
+
+    `corpus_a`/`corpus_b` share a batch (no `depends_on` between them, genuinely independent reads
+    against two different document corpora) — same "two independent reads in one batch" shape
+    `collaboration.case_review`/`compliance.audit_review` already established. Each step's
+    `connection_id` is a `"$var."` reference, not a literal — connection ids are created
+    dynamically per tenant, so a workflow definition can never hardcode one; the caller supplies
+    which two connections to compare at execution time.
+
+    Deliberately narrow, real scope: this answers "compare these two KNOWN document sets" (the
+    caller already knows both connection ids) — NOT "figure out which of my documents mean X",
+    which would need the ad hoc plan composer to discover and choose between connections on its
+    own. That remains explicitly unbuilt (a separate, harder increment).
+
+    `required_permissions=["org_viewer"]` only — NOT the usual `[org_admin, org_viewer]` pattern
+    other workflows here declare. A real discrepancy `Planner.plan()`'s own cross-check caught
+    live (same class of bug `compliance.audit_review`'s own docstring already documents hitting):
+    `research.query` has `required_roles=[]` (any authenticated tenant member) and
+    `reporting.render`'s is `["org_viewer"]` alone here — the union of what THESE THREE STEPS
+    specifically require, confirmed by reading the live registry rather than assumed by pattern-
+    matching other workflows' declarations."""
+    return WorkflowDefinition(
+        name="research.compare_corpora",
+        version="0.1.0",
+        title="Compare an answer to the same question across two document corpora",
+        description=(
+            "Answers the same question against two different, caller-specified document "
+            "connections and renders both answers side by side in one CSV report — for comparing "
+            "two known document sets, not for discovering which corpus is relevant."
+        ),
+        required_permissions=["org_viewer"],
+        read_only=True,
+        expected_outputs=["corpus_a", "corpus_b", "report"],
+        owner="hiva-composition-engine",
+        tags=["research", "documents", "multi-connection", "example-workflow"],
+        steps=[
+            WorkflowStep(
+                id="corpus_a",
+                capability="research.query",
+                input={"question": "$var.question"},
+                connection_id="$var.connection_id_a",
+            ),
+            WorkflowStep(
+                id="corpus_b",
+                capability="research.query",
+                input={"question": "$var.question"},
+                connection_id="$var.connection_id_b",
+            ),
+            WorkflowStep(
+                id="report",
+                capability="reporting.render",
+                input={
+                    "title": "Corpus Comparison",
+                    "format": "csv",
+                    "columns": ["corpus", "answer", "confidence"],
+                    "data": [
+                        {
+                            "corpus": "a",
+                            "answer": "$steps.corpus_a.answer",
+                            "confidence": "$steps.corpus_a.confidence",
+                        },
+                        {
+                            "corpus": "b",
+                            "answer": "$steps.corpus_b.answer",
+                            "confidence": "$steps.corpus_b.confidence",
+                        },
+                    ],
+                },
+                depends_on=["corpus_a", "corpus_b"],
+            ),
+        ],
+    )
+
+
 def build_workflow_registry() -> WorkflowRegistry:
     registry = WorkflowRegistry()
     registry.register(_claim_assessment_and_report())
@@ -649,6 +730,7 @@ def build_workflow_registry() -> WorkflowRegistry:
     registry.register(_fhir_observation_terminology_lookup())
     registry.register(_literature_review())
     registry.register(_audit_review())
+    registry.register(_compare_corpora())
     logger.info("Workflow registry built with %d workflows: %s", len(registry), registry.names())
     return registry
 

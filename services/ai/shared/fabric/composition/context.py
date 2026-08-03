@@ -29,19 +29,34 @@ class WorkflowExecutionContext(BaseModel):
 
     variables: dict[str, Any] = Field(default_factory=dict)
 
-    def step_context(self, *, workflow_name: str, workflow_version: str, step_id: str) -> CapabilityContext:
+    def step_context(
+        self,
+        *,
+        workflow_name: str,
+        workflow_version: str,
+        step_id: str,
+        connection_id_override: str | None = None,
+    ) -> CapabilityContext:
         """Derives the per-step `CapabilityContext` every invocation actually runs under — same
         correlation id as the whole workflow run, so it reads as one tree in the audit log
         (the existing composite-capability precedent, e.g. `revenue_integrity.assess_claim`),
         plus workflow/step identity carried in `attributes`, which `CapabilityContext` already
-        documents as opaque host extras — no contract change needed to add this."""
+        documents as opaque host extras — no contract change needed to add this.
+
+        `connection_id_override`, when given, wins over `self.connection_id` — the Multi-
+        Connection Querying foundation's whole point: a single workflow run previously had exactly
+        ONE connection_id for every step (this method always copied `self.connection_id`
+        unconditionally); a `WorkflowStep`'s own `connection_id` (resolved by the Execution Engine
+        before calling this) lets two steps in the SAME run target two different connections of
+        the same connector type — e.g. two `research.query` steps, each against a different
+        document corpus."""
         return CapabilityContext(
             tenant_id=self.tenant_id,
             user_id=self.user_id,
             roles=self.roles,
             actor_type=self.actor_type,
             correlation_id=self.correlation_id,
-            connection_id=self.connection_id,
+            connection_id=connection_id_override if connection_id_override is not None else self.connection_id,
             bearer_token=self.bearer_token,
             attributes={
                 "workflow": workflow_name,

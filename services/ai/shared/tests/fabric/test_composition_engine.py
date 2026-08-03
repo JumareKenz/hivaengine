@@ -530,3 +530,104 @@ class TestForEachExecution:
 
         assert result.success
         assert [row["item"] for row in result.output["s1"]["items"]] == ["x", "y"]
+
+
+@pytest.mark.asyncio
+class TestPerStepConnectionId:
+    """Multi-Connection Querying foundation: `WorkflowStep.connection_id` overrides the whole-run
+    default for that one step — the real mechanism `research.compare_corpora` (two steps against
+    two different document connections in one run) depends on. Untested territory before this
+    increment (confirmed by search) — `step_context()` used to copy the SAME run-level
+    connection_id into every step unconditionally."""
+
+    async def test_step_without_connection_id_uses_the_run_level_default(self):
+        descriptors = {"a.cap": make_descriptor("a.cap")}
+        definition = WorkflowDefinition(
+            name="test.flow", version="0.1.0", title="t", description="d",
+            steps=[_step("s1", "a.cap")],
+        )
+        cap_ctx = make_capability_context()
+        wf_ctx = WorkflowExecutionContext.from_capability_context(cap_ctx, variables={}).model_copy(
+            update={"connection_id": "run-default-conn"}
+        )
+        plan = await Planner(FakeIntrospector(descriptors)).plan(definition, cap_ctx)
+        invoker = FakeInvoker()
+        result = await ExecutionEngine(invoker).execute(plan, wf_ctx)
+
+        assert result.success
+        assert invoker.connection_ids_by_step["s1"] == "run-default-conn"
+
+    async def test_step_with_a_literal_connection_id_overrides_the_run_level_default(self):
+        descriptors = {"a.cap": make_descriptor("a.cap")}
+        definition = WorkflowDefinition(
+            name="test.flow", version="0.1.0", title="t", description="d",
+            steps=[_step("s1", "a.cap", connection_id="literal-conn-id")],
+        )
+        cap_ctx = make_capability_context()
+        wf_ctx = WorkflowExecutionContext.from_capability_context(cap_ctx, variables={}).model_copy(
+            update={"connection_id": "run-default-conn"}
+        )
+        plan = await Planner(FakeIntrospector(descriptors)).plan(definition, cap_ctx)
+        invoker = FakeInvoker()
+        result = await ExecutionEngine(invoker).execute(plan, wf_ctx)
+
+        assert result.success
+        assert invoker.connection_ids_by_step["s1"] == "literal-conn-id"
+
+    async def test_two_steps_target_two_different_connections_via_var_references(self):
+        """The exact shape research.compare_corpora relies on: two independent steps, same batch,
+        each resolving its OWN connection_id from a different workflow variable."""
+        descriptors = {"a.cap": make_descriptor("a.cap")}
+        definition = WorkflowDefinition(
+            name="test.flow", version="0.1.0", title="t", description="d",
+            steps=[
+                _step("corpus_a", "a.cap", connection_id="$var.connection_id_a"),
+                _step("corpus_b", "a.cap", connection_id="$var.connection_id_b"),
+            ],
+        )
+        cap_ctx = make_capability_context()
+        wf_ctx = WorkflowExecutionContext.from_capability_context(
+            cap_ctx, variables={"connection_id_a": "conn-a", "connection_id_b": "conn-b"}
+        )
+        plan = await Planner(FakeIntrospector(descriptors)).plan(definition, cap_ctx)
+        invoker = FakeInvoker()
+        result = await ExecutionEngine(invoker).execute(plan, wf_ctx)
+
+        assert result.success
+        assert invoker.connection_ids_by_step["corpus_a"] == "conn-a"
+        assert invoker.connection_ids_by_step["corpus_b"] == "conn-b"
+
+    async def test_var_reference_to_a_genuinely_unsupplied_variable_falls_back_to_the_default(self):
+        """A missing connection_id override degrades to today's existing behavior (the run-level
+        default) rather than crashing the step — same fail-safe posture as an unsupplied $var. in
+        a step's own `input` dict."""
+        descriptors = {"a.cap": make_descriptor("a.cap")}
+        definition = WorkflowDefinition(
+            name="test.flow", version="0.1.0", title="t", description="d",
+            steps=[_step("s1", "a.cap", connection_id="$var.never_supplied")],
+        )
+        cap_ctx = make_capability_context()
+        wf_ctx = WorkflowExecutionContext.from_capability_context(cap_ctx, variables={}).model_copy(
+            update={"connection_id": "run-default-conn"}
+        )
+        plan = await Planner(FakeIntrospector(descriptors)).plan(definition, cap_ctx)
+        invoker = FakeInvoker()
+        result = await ExecutionEngine(invoker).execute(plan, wf_ctx)
+
+        assert result.success
+        assert invoker.connection_ids_by_step["s1"] == "run-default-conn"
+
+    async def test_for_each_step_also_honors_its_own_connection_id(self):
+        descriptors = {"a.cap": make_descriptor("a.cap")}
+        definition = WorkflowDefinition(
+            name="test.flow", version="0.1.0", title="t", description="d",
+            steps=[_step("s1", "a.cap", for_each="$var.ids", input={"value": "$item"}, connection_id="for-each-conn")],
+        )
+        cap_ctx = make_capability_context()
+        wf_ctx = WorkflowExecutionContext.from_capability_context(cap_ctx, variables={"ids": ["x", "y"]})
+        plan = await Planner(FakeIntrospector(descriptors)).plan(definition, cap_ctx)
+        invoker = FakeInvoker()
+        result = await ExecutionEngine(invoker).execute(plan, wf_ctx)
+
+        assert result.success
+        assert invoker.connection_ids_by_step["s1"] == "for-each-conn"

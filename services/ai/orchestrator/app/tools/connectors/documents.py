@@ -34,7 +34,7 @@ class DocumentsConnector:
         self._credentials = credential_resolver or ConnectionCredentialResolver(connector_type="documents")
 
     async def _slug(self, ctx: ConnectorContext) -> str:
-        resolved = await self._credentials.resolve(ctx.tenant_id)
+        resolved = await self._credentials.resolve(ctx.tenant_id, connection_id=ctx.connection_id)
         slug = resolved.config.get("chatbot_slug")
         if not slug:
             raise RuntimeError(
@@ -47,7 +47,7 @@ class DocumentsConnector:
         (best-effort corpus identity, never an actual file list) is closed here specifically,
         not by changing what `fetch_schema` promises, since research.schema's existing contract
         (and its tests) is exactly "identity, not inventory" and stays that way."""
-        resolved = await self._credentials.resolve(ctx.tenant_id)
+        resolved = await self._credentials.resolve(ctx.tenant_id, connection_id=ctx.connection_id)
         slug = resolved.config.get("chatbot_slug")
         if not slug:
             raise RuntimeError(

@@ -68,8 +68,10 @@ def fake_api_server():
 class _FakeCredentialResolver:
     def __init__(self, config: dict, secret: str | None = None) -> None:
         self._resolved = ResolvedConnection(secret=secret, config=config)
+        self.last_connection_id: str | None = None
 
-    async def resolve(self, tenant_id: str) -> ResolvedConnection:
+    async def resolve(self, tenant_id: str, *, connection_id: str | None = None) -> ResolvedConnection:
+        self.last_connection_id = connection_id
         return self._resolved
 
 
@@ -83,6 +85,16 @@ class _FakeRouter:
 
     async def generate(self, prompt, task, temperature=0.0):
         return self._answer
+
+
+def test_fetch_schema_forwards_the_callers_connection_id_to_the_resolver(fake_api_server):
+    """Multi-Connection Querying foundation: a real regression this test would have caught
+    immediately — `ctx.connection_id` used to be silently dropped by every connector."""
+    resolver = _FakeCredentialResolver(config={"base_url": fake_api_server, "endpoints": []})
+    connector = RestApiConnector(credential_resolver=resolver)
+
+    asyncio.run(connector.fetch_schema(ConnectorContext(tenant_id="t1", connection_id="conn-42")))
+    assert resolver.last_connection_id == "conn-42"
 
 
 def test_fetch_schema_from_explicit_endpoints(fake_api_server):
