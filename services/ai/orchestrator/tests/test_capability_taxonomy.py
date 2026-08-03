@@ -42,6 +42,7 @@ EXPECTED_DOMAIN_BY_NAME = {
     "research.schema": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
     "research.query_pubmed": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
     "research.schema_pubmed": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
+    "research.list_documents": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
     "knowledge.answer": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
     "reporting.render": CapabilityDomain.REPORTING_ANALYTICS,
     "compliance.access_report": CapabilityDomain.COMPLIANCE_INTELLIGENCE,

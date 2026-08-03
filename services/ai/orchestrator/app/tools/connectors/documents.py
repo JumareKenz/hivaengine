@@ -5,6 +5,12 @@ or citation logic here. A tenant's document corpus is scoped to one chatbot_plat
 (config.chatbot_slug on the `connections` row), matching how that platform actually organizes
 documents — per-chatbot, not per-org — confirmed by direct inspection of rag_engine.query_chatbot's
 signature.
+
+`query`/`fetch_schema`/`test_connection` only ever need `config.chatbot_slug` — they call
+chatbot_platform's deliberately-unauthenticated public chat route. `list_documents` is different:
+it calls chatbot_platform's real, org-admin-gated document-management routes, so it additionally
+requires the connection's `secret` to hold a real chatbot_platform org API key — a tenant who only
+ever wants query/schema never has to configure one.
 """
 
 from typing import ClassVar
@@ -17,7 +23,7 @@ from app.tools.connectors.base import (
     SchemaEntity,
 )
 from app.tools.connectors.credential_resolver import ConnectionCredentialResolver
-from app.tools.internal.chatbot_platform_client import get_chatbot_platform_client
+from app.tools.internal.chatbot_platform_client import DocumentSummary, get_chatbot_platform_client
 
 
 class DocumentsConnector:
@@ -36,10 +42,30 @@ class DocumentsConnector:
             )
         return slug
 
+    async def list_documents(self, ctx: ConnectorContext) -> list[DocumentSummary]:
+        """A real document inventory — the honest gap `fetch_schema`'s own docstring used to name
+        (best-effort corpus identity, never an actual file list) is closed here specifically,
+        not by changing what `fetch_schema` promises, since research.schema's existing contract
+        (and its tests) is exactly "identity, not inventory" and stays that way."""
+        resolved = await self._credentials.resolve(ctx.tenant_id)
+        slug = resolved.config.get("chatbot_slug")
+        if not slug:
+            raise RuntimeError(
+                "This tenant's documents connection is missing 'chatbot_slug' in its config."
+            )
+        if not resolved.secret:
+            raise RuntimeError(
+                "This tenant's documents connection has no API key configured. Listing real "
+                "documents requires chatbot_platform's org-admin-authenticated document "
+                "management routes, unlike querying — set 'secret' on the connection to a real "
+                "chatbot_platform org API key to enable this."
+            )
+        return await self._client.list_documents(org_api_key=resolved.secret, slug=slug)
+
     async def fetch_schema(self, ctx: ConnectorContext) -> SchemaDescriptor:
-        # No document-listing endpoint exists at chatbot_platform's public API layer (only the
-        # chat route and this config route) — best-effort: surface what identifies the corpus
-        # (name/welcome message) rather than fabricate a document list that isn't available.
+        # Best-effort corpus identity (name/welcome message) via the public chat-config route —
+        # for a real, per-file document inventory, see list_documents above, which needs a real
+        # org API key this route does not.
         slug = await self._slug(ctx)
         config = await self._client.get_config(slug=slug)
         return SchemaDescriptor(

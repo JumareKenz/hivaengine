@@ -42,6 +42,7 @@ flowchart LR
     end
     subgraph knowledge_intelligence["Knowledge Intelligence"]
         knowledge_answer["knowledge.answer"]
+        research_list_documents["research.list_documents"]
         research_query["research.query"]
         research_query_pubmed["research.query_pubmed"]
         research_schema["research.schema"]

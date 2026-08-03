@@ -153,6 +153,29 @@ def register_connector_capabilities(
         capabilities.register(ConnectorCapability(connector, **descriptor_kwargs))
 
     register_schema_capabilities(capabilities, connectors)
+    register_document_inventory_capabilities(capabilities, connectors)
+
+
+def register_document_inventory_capabilities(
+    capabilities: CapabilityRegistry, connectors: ConnectorRegistry
+) -> None:
+    """`research.list_documents` — a real document inventory, over the SAME `documents` connector
+    instance `research.query`/`research.schema` already use (one connection pool, one credential
+    cache). Not folded into the generic connector-capability `specs` loop above:
+    `ListDocumentsCapability` isn't a `ConnectorCapability`/`SchemaCapability` (those only ever
+    call `query`/`fetch_schema`) — it wraps `DocumentsConnector.list_documents` directly, a method
+    with no equivalent on any other connector. See app/fabric/document_inventory.py.
+    """
+    try:
+        documents_connector = connectors.get("documents")
+    except KeyError:
+        logger.warning("Connector 'documents' is not registered; skipping research.list_documents.")
+        return
+
+    from app.fabric.document_inventory import build_capabilities as build_document_inventory_capabilities
+
+    for capability in build_document_inventory_capabilities(documents_connector):
+        capabilities.register(capability)
 
 
 def register_schema_capabilities(

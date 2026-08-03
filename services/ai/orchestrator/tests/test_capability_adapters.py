@@ -353,7 +353,11 @@ class TestOrchestratorCatalogue:
         # research.schema_pubmed — a 7th connector, the first with no per-tenant config at all
         # (NCBI's E-utilities is a fixed, keyless public API) — and the compliance.* family,
         # exposing the real, already-existing AuditRepository.verify_chain() tamper-evidence
-        # primitive as a capability for the first time (app/fabric/compliance.py).
+        # primitive as a capability for the first time (app/fabric/compliance.py). A later,
+        # customer-question-driven addition wired research.list_documents onto the SAME documents
+        # connector — a real inventory (filename/status/size) over chatbot_platform's org-admin
+        # document-management routes, distinct from research.schema's corpus-identity-only
+        # contract (app/fabric/document_inventory.py).
         assert registry.names() == [
             "cdi.terminology_lookup",
             "cdi.terminology_search",
@@ -383,6 +387,7 @@ class TestOrchestratorCatalogue:
             "executive.prioritize_claims_risk",
             "knowledge.answer",
             "reporting.render",
+            "research.list_documents",
             "research.query",
             "research.query_pubmed",
             "research.schema",

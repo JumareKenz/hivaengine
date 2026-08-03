@@ -1,17 +1,26 @@
 """
-Thin HTTP client over chatbot_platform's existing public chat route (app/api/v1/query.py:
-`POST /chat/{slug}`, `GET /chat/{slug}/config`) — confirmed by direct inspection to be the only
-HTTP-reachable wrapper around `rag_engine.query_chatbot()`; that function itself takes a live
-DB session/ORM Chatbot row/Redis client, so it can't be called any other way from a separate
-service.
+Thin HTTP client over chatbot_platform's existing routes: the public chat route
+(app/api/v1/query.py: `POST /chat/{slug}`, `GET /chat/{slug}/config`) — confirmed by direct
+inspection to be the only HTTP-reachable wrapper around `rag_engine.query_chatbot()`; that function
+itself takes a live DB session/ORM Chatbot row/Redis client, so it can't be called any other way
+from a separate service — and the org-admin-authenticated chatbot/document management routes
+(app/api/v1/chatbots.py, app/api/v1/documents.py), reached the same way `vet_claim` already reaches
+`/api/v1/vetting/claim`: `X-API-Key` -> chatbot_platform's own `get_current_org`.
 
-That route is deliberately unauthenticated (identified only by chatbot slug — "no auth" per its
-own module docstring, since it's built for public website-widget embeds). Calling it from the
-orchestrator is not a security downgrade: the slug is the entire access control chatbot_platform
+The chat/config route is deliberately unauthenticated (identified only by chatbot slug — "no auth"
+per its own module docstring, since it's built for public website-widget embeds). Calling it from
+the orchestrator is not a security downgrade: the slug is the entire access control chatbot_platform
 already applies to this data, so a per-tenant `connections` row storing that slug (rather than a
-credential) is the honest reflection of what's actually being gated on.
+credential) is the honest reflection of what's actually being gated on for THAT route.
+
+`list_documents`, by contrast, calls org-admin-gated routes (listing a tenant's real document
+inventory is a materially more sensitive read than answering one grounded question against it) —
+so it requires the tenant's `documents` connection to carry a real chatbot_platform org API key as
+its `secret`, same as `vet_claim` requires one for Claimify. A tenant who only ever wants
+research.query/research.schema never needs to configure one; only document.inventory needs it.
 """
 
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -49,6 +58,22 @@ class ChatbotPublicConfig(BaseModel):
     slug: str
     welcome_message: str
     brand_color: str
+
+
+class DocumentSummary(BaseModel):
+    """Mirrors chatbot_platform.app.schemas.document.DocumentResponse, minus `file_hash`
+    (an internal dedup key, not user-relevant) — `error_message` is kept, since "why did this one
+    fail" is exactly what a real inventory should be able to answer."""
+
+    id: UUID
+    filename: str
+    content_type: str
+    file_size: int
+    status: str
+    error_message: str | None = None
+    chunk_count: int
+    page_count: int | None = None
+    created_at: datetime
 
 
 class ChatbotPlatformClient:
@@ -122,6 +147,39 @@ class ChatbotPlatformClient:
             )
             resp.raise_for_status()
             return resp.json()
+
+    async def list_documents(self, *, org_api_key: str, slug: str) -> list[DocumentSummary]:
+        """A real document inventory — closes the gap `documents.py`'s own `fetch_schema` docstring
+        names ("no document-listing endpoint exists at chatbot_platform's public API layer" — true
+        of the PUBLIC layer `research.query`/`research.schema` use, not of chatbot_platform as a
+        whole, which has real list/get/delete/reprocess document management routes gated behind
+        org-admin auth).
+
+        `GET /api/v1/chatbots` has no slug filter (confirmed by reading app/api/v1/chatbots.py's
+        `list_chatbots` — only a `status` filter exists), so this pages through the org's own
+        chatbots to find the one matching `slug`. For THAT lookup, `page_size=100` is not a
+        heuristic bound: a chatbot's own `max_chatbots` field is itself capped at 100 at creation
+        time (the quota check in `create_chatbot` + `OrganizationCreate.max_chatbots`'s own
+        `le=100`), so one page is provably exhaustive. The DOCUMENT list itself has no such cap —
+        `page_size=100` there is a real, generous bound (matching this codebase's other
+        "bound generously" caps), not a provable exhaustiveness guarantee for a corpus with more
+        than 100 files.
+        """
+        headers = platform_api_key_headers(org_api_key)
+        async with new_client(self._base_url) as client:
+            chatbots_resp = await client.get("/api/v1/chatbots", headers=headers, params={"page_size": 100})
+            chatbots_resp.raise_for_status()
+            chatbot = next(
+                (c for c in chatbots_resp.json()["items"] if c["slug"] == slug), None
+            )
+            if chatbot is None:
+                raise RuntimeError(f"No chatbot with slug={slug!r} found for this org.")
+
+            docs_resp = await client.get(
+                f"/api/v1/chatbots/{chatbot['id']}/documents", headers=headers, params={"page_size": 100}
+            )
+            docs_resp.raise_for_status()
+            return [DocumentSummary.model_validate(d) for d in docs_resp.json()["items"]]
 
 
 _chatbot_platform_client: ChatbotPlatformClient | None = None
