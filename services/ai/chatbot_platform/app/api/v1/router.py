@@ -15,7 +15,6 @@ from app.api.v1.agency import router as agency_router
 from app.api.v1.agent import router as agent_router
 from app.api.v1.connections import router as connections_router
 from app.api.v1.languages import router as languages_router
-from app.api.v1.voice import router as voice_router
 from app.api.v1.whatsapp import router as whatsapp_router
 from app.api.v1.vetting import router as vetting_router
 
@@ -36,7 +35,6 @@ api_router.include_router(agent_router)
 # (all paths are /agency/connections/* so no conflicts with existing /agency/* routes)
 api_router.include_router(connections_router)
 api_router.include_router(languages_router)
-api_router.include_router(voice_router)
 api_router.include_router(whatsapp_router)
 # AI Vetting service for claims processing
 api_router.include_router(vetting_router)
