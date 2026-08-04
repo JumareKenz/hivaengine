@@ -76,6 +76,51 @@ async def resolve_connection_type(connection_id: str) -> str | None:
     return connection.connector_type if connection else None
 
 
+async def list_tenant_connections(external_org_id: str) -> dict[str, list[dict]]:
+    """Layer 4: LLM Ad Hoc Connection Disambiguation — every one of a tenant's real registered
+    connections, grouped by `connector_type`, for the selection catalogue to offer the LLM when a
+    connector-backed capability/workflow has more than one candidate connection.
+
+    Mirrors `resolve_internal_tenant_id`'s exact pattern: external org_id -> internal tenant UUID,
+    one query, close. Groups client-side rather than issuing one type-filtered query per type —
+    `ConnectionRepository.list_for_tenant` has no type filter today, and a tenant's connection
+    count is small enough that grouping a single already-fetched list in Python is simpler than
+    adding a new repository method for this alone. Returns `{}` for an unknown tenant (mirrors
+    `resolve_internal_tenant_id`'s own "let the caller decide what that means" contract) — never
+    raises for a merely-absent tenant.
+    """
+    async with async_session() as session:
+        tenant = await TenantRepository(session).get_by_chatbot_platform_org_id(external_org_id)
+        if tenant is None:
+            return {}
+        connections = await ConnectionRepository(session).list_for_tenant(tenant.tenant_id)
+
+    grouped: dict[str, list[dict]] = {}
+    for conn in connections:
+        grouped.setdefault(conn.connector_type, []).append(
+            {"connection_id": str(conn.connection_id), "display_name": conn.display_name}
+        )
+    return grouped
+
+
+async def get_connection_display_name(connection_id: str) -> str | None:
+    """Layer 4's transparency backstop: the human-readable name of a specific connection, for
+    annotating a final response with "(Answered using connection: '<name>')" whenever a
+    `connection_id` override resolved a genuine ambiguity. Mirrors `resolve_connection_type`'s
+    exact by-id-lookup shape (no tenant check here for the same reason that function has none —
+    this only ever runs against an id the guardrail already validated came from THIS tenant's own
+    connection list). Returns None for an unknown/malformed id; the caller decides whether that's
+    fatal (it isn't — the annotation is simply omitted)."""
+    try:
+        parsed_id = uuid.UUID(connection_id)
+    except ValueError:
+        return None
+
+    async with async_session() as session:
+        connection = await ConnectionRepository(session).get(parsed_id)
+    return connection.display_name if connection else None
+
+
 class PostgresAuditSink:
     """Satisfies `AuditSink` by forwarding to the existing `AuditRepository`.
 

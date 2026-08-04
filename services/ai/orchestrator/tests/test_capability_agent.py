@@ -38,10 +38,15 @@ def _fake_llm_response(content: str) -> LLMResponse:
     )
 
 
-def _state(kind: str, name: str, payload: dict | None = None, *, plan_definition: dict | None = None) -> dict:
+def _state(
+    kind: str, name: str, payload: dict | None = None, *,
+    plan_definition: dict | None = None, connection_id: str | None = None,
+) -> dict:
     overrides = {"kind": kind, "name": name, "payload": payload or {}}
     if plan_definition is not None:
         overrides["plan_definition"] = plan_definition
+    if connection_id is not None:
+        overrides["connection_id"] = connection_id
     return {
         "conversation_id": "conv-1",
         "tenant_id": "tenant-1",
@@ -184,6 +189,94 @@ class TestCapabilityInvocation:
         assert update["tool_calls"][0].requires_approval is False  # governance_gate stays untouched
 
 
+class _ContextCapturingInvoker:
+    """Records the real `ctx` each invocation received — `_FakeInvoker` above only records the
+    payload, which can't prove `connection_id` actually reached the capability."""
+
+    def __init__(self, result: CapabilityResult) -> None:
+        self._result = result
+        self.contexts: list = []
+
+    async def invoke(self, name, request, ctx, *, version=None):
+        self.contexts.append(ctx)
+        return self._result
+
+
+@pytest.mark.asyncio
+class TestConnectionIdOverride:
+    """Layer 4: LLM Ad Hoc Connection Disambiguation, §7 — kind="capability" is the only branch
+    that needed a code change: `step.input_overrides["connection_id"]`, when set, must reach the
+    capability via `ctx.with_connection_id(...)`, and the transparency backstop must annotate the
+    final response naming which real connection was used."""
+
+    async def test_no_connection_id_override_leaves_ctx_unchanged(self, patch_invoker):
+        """The overwhelming common case — every capability call before this field existed, and
+        every capability with 0-1 connections of its type today — must be byte-identical."""
+        result = CapabilityResult(
+            success=True, capability="research.query", version="0.1.0",
+            output={"answer": "Here's the answer."}, correlation_id="c1",
+        )
+        invoker = _ContextCapturingInvoker(result)
+        _set_invoker(patch_invoker, invoker)
+
+        update = await capability_agent_node(_state("capability", "research.query", {"question": "x"}))
+
+        assert invoker.contexts[0].connection_id is None
+        assert update["final_response"] == "Here's the answer."  # no annotation appended
+
+    async def test_connection_id_override_reaches_the_capability_context(self, patch_invoker):
+        result = CapabilityResult(
+            success=True, capability="research.query", version="0.1.0",
+            output={"answer": "Here's the answer."}, correlation_id="c1",
+        )
+        invoker = _ContextCapturingInvoker(result)
+        _set_invoker(patch_invoker, invoker)
+
+        await capability_agent_node(
+            _state("capability", "research.query", {"question": "x"}, connection_id="conn-alpha")
+        )
+
+        assert invoker.contexts[0].connection_id == "conn-alpha"
+
+    async def test_connection_id_override_annotates_the_final_response(self, patch_invoker, monkeypatch):
+        result = CapabilityResult(
+            success=True, capability="research.query", version="0.1.0",
+            output={"answer": "The secret code is ABC."}, correlation_id="c1",
+        )
+        _set_invoker(patch_invoker, _ContextCapturingInvoker(result))
+
+        async def fake_display_name(connection_id: str) -> str | None:
+            assert connection_id == "conn-alpha"
+            return "Corpus Alpha"
+        monkeypatch.setattr("app.graph.nodes.capability_agent.get_connection_display_name", fake_display_name)
+
+        update = await capability_agent_node(
+            _state("capability", "research.query", {"question": "x"}, connection_id="conn-alpha")
+        )
+
+        assert update["final_response"] == "The secret code is ABC. (Answered using connection: 'Corpus Alpha')"
+        assert update["agent_outputs"]["capability"].summary == update["final_response"]
+
+    async def test_unresolvable_connection_id_annotates_nothing_rather_than_crash(self, patch_invoker, monkeypatch):
+        """Defensive only — the guardrail already validated this id before it ever reached here,
+        so this path is not expected to fire in practice; must degrade silently, never crash."""
+        result = CapabilityResult(
+            success=True, capability="research.query", version="0.1.0",
+            output={"answer": "Here's the answer."}, correlation_id="c1",
+        )
+        _set_invoker(patch_invoker, _ContextCapturingInvoker(result))
+
+        async def fake_display_name(connection_id: str) -> str | None:
+            return None
+        monkeypatch.setattr("app.graph.nodes.capability_agent.get_connection_display_name", fake_display_name)
+
+        update = await capability_agent_node(
+            _state("capability", "research.query", {"question": "x"}, connection_id="conn-unknown")
+        )
+
+        assert update["final_response"] == "Here's the answer."
+
+
 class _PlanFakeInput(BaseModel):
     value: str = ""
 
@@ -293,3 +386,74 @@ class TestPlanInvocation:
         update = await capability_agent_node(_state("plan", None, {}, plan_definition=plan_definition))
         assert update["tool_calls"][0].status == "failed"
         assert "wasn't able to do that" in update["final_response"]
+
+
+@pytest.mark.asyncio
+class TestWorkflowConnectionAnnotation:
+    """Layer 4 §7 — kind in ("workflow", "plan") needed NO invocation-path code changes (per-step
+    `connection_id` already flows through the real ExecutionEngine, Multi-Connection Querying
+    foundation), but DOES need the required transparency backstop:
+    `_workflow_connection_ids_used` + `_connection_annotations`."""
+
+    @pytest.fixture(autouse=True)
+    def _no_db_lifecycle(self, monkeypatch):
+        async def always_enabled(self, name, version):
+            return True
+        monkeypatch.setattr("app.fabric.adapters.PostgresLifecycleStore.is_enabled", always_enabled)
+
+    async def test_two_steps_targeting_two_non_default_connections_are_both_named(self, patch_invoker, monkeypatch):
+        registry = CapabilityRegistry()
+        registry.register(_FakeCapability("research.query"))
+        monkeypatch.setattr("app.graph.nodes.capability_agent.get_capability_registry", lambda: registry)
+
+        steps = [
+            WorkflowStep(id="a", capability="research.query", input={"question": "x"}, connection_id="$var.connection_id_a"),
+            WorkflowStep(id="b", capability="research.query", input={"question": "x"}, connection_id="$var.connection_id_b"),
+        ]
+        plan_definition = _plan_definition(steps)
+
+        class _MultiInvoker:
+            async def invoke(self, name, request, ctx, *, version=None):
+                return CapabilityResult(success=True, capability=name, version="0.1.0", output={"answer": "ok"}, correlation_id="c")
+        _set_invoker(patch_invoker, _MultiInvoker())
+
+        class _FakeRouter:
+            async def chat_with_usage(self, messages, task, temperature=0.0):
+                return _fake_llm_response("Both corpora say ok.")
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: _FakeRouter())
+
+        names = {"conn-a": "Corpus Alpha", "conn-b": "Corpus Beta"}
+
+        async def fake_display_name(connection_id: str) -> str | None:
+            return names.get(connection_id)
+        monkeypatch.setattr("app.graph.nodes.capability_agent.get_connection_display_name", fake_display_name)
+
+        update = await capability_agent_node(
+            _state("plan", None, {"connection_id_a": "conn-a", "connection_id_b": "conn-b"}, plan_definition=plan_definition)
+        )
+
+        assert "Corpus Alpha" in update["final_response"]
+        assert "Corpus Beta" in update["final_response"]
+
+    async def test_no_step_override_annotates_nothing(self, patch_invoker, monkeypatch):
+        """The overwhelming common case — every workflow/plan before per-step connection_id
+        existed, and every step that doesn't set one today — must be byte-identical."""
+        registry = CapabilityRegistry()
+        registry.register(_FakeCapability("research.query"))
+        monkeypatch.setattr("app.graph.nodes.capability_agent.get_capability_registry", lambda: registry)
+
+        steps = [WorkflowStep(id="a", capability="research.query", input={"question": "x"})]
+        plan_definition = _plan_definition(steps)
+
+        class _MultiInvoker:
+            async def invoke(self, name, request, ctx, *, version=None):
+                return CapabilityResult(success=True, capability=name, version="0.1.0", output={"answer": "ok"}, correlation_id="c")
+        _set_invoker(patch_invoker, _MultiInvoker())
+
+        class _FakeRouter:
+            async def chat_with_usage(self, messages, task, temperature=0.0):
+                return _fake_llm_response("It's ok.")
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: _FakeRouter())
+
+        update = await capability_agent_node(_state("plan", None, {}, plan_definition=plan_definition))
+        assert update["final_response"] == "It's ok."

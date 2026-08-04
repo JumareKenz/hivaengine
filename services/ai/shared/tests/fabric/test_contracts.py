@@ -180,6 +180,16 @@ class TestCapabilityContext:
         assert adopted.tenant_id == ctx.tenant_id
         assert ctx.correlation_id != "inbound-trace-id"
 
+    def test_with_connection_id_derives_a_copy_and_leaves_the_original_alone(self, ctx):
+        """Layer 4: LLM Ad Hoc Connection Disambiguation — sibling of with_correlation_id above,
+        same immutability contract."""
+        adopted = ctx.with_connection_id("conn-42")
+
+        assert adopted.connection_id == "conn-42"
+        assert adopted.tenant_id == ctx.tenant_id
+        assert adopted.correlation_id == ctx.correlation_id
+        assert ctx.connection_id != "conn-42"
+
     def test_attributes_stay_opaque(self):
         """Hosts enrich context without a core change; the core must not interpret what they add."""
         ctx = CapabilityContext(tenant_id="t", attributes={"conversation_id": "c1", "turn_id": "t1"})

@@ -77,6 +77,7 @@ async def plan_node(state: GraphState) -> dict:
             "name": selection.name,
             "payload": selection.payload,
             "edits_artifact_id": selection.edits_artifact_id,
+            "connection_id": selection.connection_id,
         }
         if selection.kind == "plan":
             overrides["plan_definition"] = selection.plan_definition

@@ -54,3 +54,10 @@ class CapabilityContext(BaseModel):
         """The one sanctioned way to derive a modified context — used when a host adopts an
         inbound correlation id (e.g. from a traceparent header) after construction."""
         return self.model_copy(update={"correlation_id": correlation_id})
+
+    def with_connection_id(self, connection_id: str) -> "CapabilityContext":
+        """Sibling to `with_correlation_id` (Layer 4: LLM Ad Hoc Connection Disambiguation) — used
+        when a single-capability ad hoc selection carries its own `connection_id` (an LLM-chosen,
+        deterministically re-validated override, never trusted outright), distinct from the
+        whole-turn default already on `self.connection_id`."""
+        return self.model_copy(update={"connection_id": connection_id})

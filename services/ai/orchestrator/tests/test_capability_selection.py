@@ -96,27 +96,27 @@ class _FakeRouter:
 
 
 class TestCatalogueFilter:
-    def test_requires_approval_capability_is_excluded(self, monkeypatch):
+    async def test_requires_approval_capability_is_excluded(self, monkeypatch):
         registry = CapabilityRegistry()
         registry.register(_FakeCapability("safe.cap"))
         registry.register(_FakeCapability("gated.cap", requires_approval=True))
         monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
         monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
 
-        capabilities, _ = _build_catalogue(_ctx())
+        capabilities, _, _, _ = await _build_catalogue(_ctx())
         assert {c.name for c in capabilities} == {"safe.cap"}
 
-    def test_mutating_capability_is_excluded(self, monkeypatch):
+    async def test_mutating_capability_is_excluded(self, monkeypatch):
         registry = CapabilityRegistry()
         registry.register(_FakeCapability("safe.cap"))
         registry.register(_FakeCapability("mutating.cap", mutating=True))
         monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
         monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
 
-        capabilities, _ = _build_catalogue(_ctx())
+        capabilities, _, _, _ = await _build_catalogue(_ctx())
         assert {c.name for c in capabilities} == {"safe.cap"}
 
-    def test_non_read_only_workflow_is_excluded(self, monkeypatch):
+    async def test_non_read_only_workflow_is_excluded(self, monkeypatch):
         capability_registry = CapabilityRegistry()
         monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: capability_registry)
         workflow_registry = WorkflowRegistry()
@@ -124,7 +124,7 @@ class TestCatalogueFilter:
         workflow_registry.register(_flow("mutating.flow", read_only=False))
         monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: workflow_registry)
 
-        _, workflows = _build_catalogue(_ctx())
+        _, workflows, _, _ = await _build_catalogue(_ctx())
         assert {w.name for w in workflows} == {"read_only.flow"}
 
     def test_role_filtered_workflow_visibility(self):

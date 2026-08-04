@@ -59,6 +59,7 @@ class TestCapabilitySelectionDelegation:
         assert step.agent == AgentName.CAPABILITY
         assert step.input_overrides == {
             "kind": "capability", "name": "claims.validate", "payload": {"claim_id": "C1"}, "edits_artifact_id": None,
+            "connection_id": None,
         }
 
     async def test_workflow_selection_becomes_a_capability_step(self, monkeypatch):

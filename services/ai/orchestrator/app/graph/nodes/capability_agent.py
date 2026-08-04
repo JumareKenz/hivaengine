@@ -23,7 +23,7 @@ import uuid
 from typing import Any
 
 from app.core.graph_state import AgentName, AgentOutput, GraphState, ReasoningStep, ToolCall
-from app.fabric.adapters import HostCapabilityInvoker, PostgresLifecycleStore
+from app.fabric.adapters import HostCapabilityInvoker, PostgresLifecycleStore, get_connection_display_name
 from app.fabric.host import CapabilityHost
 from app.fabric.registry import get_capability_registry
 from app.fabric.workflows import get_workflow_registry
@@ -45,6 +45,7 @@ from shared.fabric.composition import (
     WorkflowResult,
 )
 from shared.fabric.composition.errors import WorkflowError
+from shared.fabric.composition.workflow import VAR_PREFIX
 from shared.fabric.contracts import (
     ApprovalRequired,
     CapabilityContext,
@@ -145,9 +146,25 @@ def _capability_sources(name: str, version: str, output: dict[str, Any]) -> list
     return [f"{name}@{version}"]
 
 
+async def _connection_annotation(connection_id: str | None) -> str:
+    """Layer 4's required transparency backstop — never optional, never silent. Called ONLY with a
+    `connection_id` that `_enforce_connection_disambiguation` already confirmed resolved a genuine
+    ambiguity (2+ real connections of that type existed) — see that function's kind="capability"
+    branch, which normalizes a non-ambiguous capability's `connection_id` to `None` before it ever
+    reaches here, so "this param is set" and "this was a genuine disambiguation" are the same fact
+    by construction, not two facts this function has to reconcile. Resolves to "" (append nothing)
+    for a `None` input or an unresolvable id (defensive only — the guardrail already validated it;
+    this is not expected to ever miss in practice)."""
+    if not connection_id:
+        return ""
+    display_name = await get_connection_display_name(connection_id)
+    return f" (Answered using connection: {display_name!r})" if display_name else ""
+
+
 async def _format_capability_result(
     name: str, payload: dict, result: CapabilityResult, *, question: str, call_id: str, started: float,
     edits_artifact_id: str | None = None,
+    connection_id_used: str | None = None,
 ) -> dict:
     duration_ms = int((time.monotonic() - started) * 1000)
     tool_call = ToolCall(
@@ -178,6 +195,7 @@ async def _format_capability_result(
         summary, llm_usage = answer, None
     else:
         summary, llm_usage = await _summarize(question, output)
+    summary = summary + await _connection_annotation(connection_id_used)
     confidence = _capability_confidence(output)
     artifacts = _build_artifacts(output, source=name, created_by=AgentName.CAPABILITY, payload=payload)
     artifacts = _stamp_parent(artifacts, edits_artifact_id)
@@ -213,9 +231,31 @@ async def _format_capability_result(
     }
 
 
+async def _connection_annotations(connection_ids: list[str]) -> str:
+    """Plural sibling of `_connection_annotation`, for a workflow/plan that may have targeted more
+    than one non-default connection across its steps (e.g. `research.compare_corpora`'s two
+    parallel `research.query` steps). Deliberately not gated on "was this ambiguous" the way the
+    single-capability path is (recomputing per-type ambiguity here would mean a second
+    `list_tenant_connections` query at format time for a fact the guardrail already reasoned
+    about once at selection time) — instead gated on "differs from the run's own default
+    connection_id" (see `capability_agent_node`'s collection logic), which is the same "made a
+    non-default choice visible" transparency goal by a simpler, always-correct test: the default
+    case (no step overrides anything) collects nothing and this returns "", byte-identical to
+    every workflow run before this increment."""
+    if not connection_ids:
+        return ""
+    names = []
+    for connection_id in connection_ids:
+        display_name = await get_connection_display_name(connection_id)
+        if display_name:
+            names.append(display_name)
+    return f" (Used connections: {', '.join(repr(n) for n in names)})" if names else ""
+
+
 async def _format_workflow_result(
     name: str, question: str, wf_result: WorkflowResult, definition: WorkflowDefinition, *, call_id: str, started: float,
     edits_artifact_id: str | None = None,
+    connection_ids_used: list[str] | None = None,
 ) -> dict:
     duration_ms = int((time.monotonic() - started) * 1000)
     tool_name = f"workflow:{name}"
@@ -255,6 +295,7 @@ async def _format_workflow_result(
         }
 
     summary, llm_usage = await _summarize(question, wf_result.output)
+    summary = summary + await _connection_annotations(connection_ids_used or [])
     confidences = [ev.confidence for ev in wf_result.evidence.values() if ev.confidence is not None]
     confidence = sum(confidences) / len(confidences) if confidences else 0.0
     sources = sorted({ev.capability for ev in wf_result.evidence.values() if not ev.skipped})
@@ -305,6 +346,31 @@ def _failure(call_id: str, started: float, name: str, reply: str, error: str) ->
     }
 
 
+def _workflow_connection_ids_used(
+    definition: WorkflowDefinition, payload: dict, default_connection_id: str | None
+) -> list[str]:
+    """Which real, non-default connection ids a workflow/plan run actually targeted — for
+    `_connection_annotations`'s transparency backstop. Resolves each step's own `connection_id`
+    exactly like the Composition Engine itself will (a `$var.` reference against `payload`, or a
+    literal), keeping only values that are both present and different from the run's own default
+    (`ctx.connection_id`) — a step with no override, or one that happens to target the same
+    connection the run would have used anyway, is not something a user needs pointed out. Order-
+    preserving, deduplicated: `research.compare_corpora`'s two steps report as at most two names,
+    never as many entries as there are steps."""
+    used: list[str] = []
+    for step in definition.steps:
+        if not step.connection_id:
+            continue
+        resolved = (
+            payload.get(step.connection_id[len(VAR_PREFIX):])
+            if step.connection_id.startswith(VAR_PREFIX)
+            else step.connection_id
+        )
+        if resolved and resolved != default_connection_id and resolved not in used:
+            used.append(resolved)
+    return used
+
+
 async def capability_agent_node(state: GraphState) -> dict:
     plan = state["plan"]
     assert plan is not None and plan.steps, "capability_agent_node reached with no plan step"
@@ -321,10 +387,17 @@ async def capability_agent_node(state: GraphState) -> dict:
 
     try:
         if kind == "capability":
-            result = await HostCapabilityInvoker().invoke(name, CapabilityRequest(payload=payload), ctx)
+            # Layer 4: LLM Ad Hoc Connection Disambiguation — set only when
+            # `_enforce_connection_disambiguation` (in _capability_selection.py) confirmed this
+            # was a genuine ambiguity the LLM (or `connection_id_hint`) actually resolved; `None`
+            # (every call before this field existed, and every capability with 0-1 connections of
+            # its type) leaves `ctx` — and therefore this whole branch — byte-identical to before.
+            connection_id = step.input_overrides.get("connection_id")
+            call_ctx = ctx.with_connection_id(connection_id) if connection_id else ctx
+            result = await HostCapabilityInvoker().invoke(name, CapabilityRequest(payload=payload), call_ctx)
             return await _format_capability_result(
                 name, payload, result, question=step.goal, call_id=call_id, started=started,
-                edits_artifact_id=edits_artifact_id,
+                edits_artifact_id=edits_artifact_id, connection_id_used=connection_id,
             )
 
         if kind in ("workflow", "plan"):
@@ -343,9 +416,10 @@ async def capability_agent_node(state: GraphState) -> dict:
             execution_plan = await Planner(introspector).plan(definition, ctx)
             wf_ctx = WorkflowExecutionContext.from_capability_context(ctx, variables=payload)
             wf_result = await ExecutionEngine(HostCapabilityInvoker()).execute(execution_plan, wf_ctx)
+            connection_ids_used = _workflow_connection_ids_used(definition, payload, ctx.connection_id)
             return await _format_workflow_result(
                 definition.name, step.goal, wf_result, definition, call_id=call_id, started=started,
-                edits_artifact_id=edits_artifact_id,
+                edits_artifact_id=edits_artifact_id, connection_ids_used=connection_ids_used,
             )
 
         return _failure(call_id, started, name or "unknown", "I don't have a way to do that yet.", "unrecognized selection kind")

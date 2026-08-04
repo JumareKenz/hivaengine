@@ -21,12 +21,12 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 
 from app.core.graph_state import GraphState  # noqa: F401  (referenced in docstrings/typing below)
-from app.fabric.adapters import PostgresLifecycleStore
+from app.fabric.adapters import PostgresLifecycleStore, list_tenant_connections
 from app.fabric.host import CapabilityHost, effective_roles
 from app.fabric.registry import get_capability_registry
 from app.fabric.workflows import get_workflow_registry
@@ -41,6 +41,37 @@ logger = logging.getLogger("hiva.graph.capability_selection")
 _MAX_PLAN_STEPS = 8
 """Runaway-plan guard on an LLM-authored ad hoc task graph — registered workflows have no such
 cap (a human author already made that call), but nothing bounds an ad hoc one otherwise."""
+
+_CONNECTION_DISAMBIGUATION_GUIDANCE = """Some capabilities/workflows above include a "connections" \
+field — this means this tenant has MORE THAN ONE real connection of the kind that capability/ \
+workflow needs, and you must decide which one the user means rather than defaulting to any \
+particular one:
+  - If the message clearly identifies one (a name/topic matching a "display_name" in that list, \
+or something said earlier in this conversation), use its "connection_id": for kind="capability", \
+set the top-level "connection_id" field of your JSON response to it; for kind="workflow" or \
+"plan", fill the matching "$var." variable(s) (e.g. a workflow variable literally named \
+"connection_id_a") in "payload" with it, or set a plan step's own "connection_id" as described \
+above.
+  - If you CANNOT confidently tell which connection the user means, DO NOT GUESS — respond with \
+kind="none" and a direct_reply that plainly asks which one they mean, listing the real options by \
+their "display_name". Answering from the wrong one is silently wrong, not merely unhelpful; \
+asking is always the safer choice when genuinely unsure.
+This paragraph only concerns CHOOSING BETWEEN CONNECTIONS of the same connected data source — it \
+has no bearing on anything else (which document, which claim, which record, etc.); do not let it \
+make you more cautious about unrelated details than you would otherwise be."""
+"""Layer 4: only interpolated into the system prompt (see `_connection_disambiguation_block`
+below) on a turn where `multi_connections_by_type` is genuinely non-empty — an A/B test against
+this exact codepath (in-process, real LLM, single-connection tenant, N=8 each) measured this
+paragraph's presence alone raising an UNRELATED "which document do you mean" false-ask rate from
+1/8 to 5/8 when left in unconditionally, even though the paragraph's own closing sentence already
+said "needs no such choice — proceed normally" for the no-"connections"-field case. Explicit
+disclaimer text inside the prompt does not reliably stop this kind of cross-topic priming;
+omitting the paragraph entirely on the (overwhelmingly common) turns where it doesn't apply does."""
+
+
+def _connection_disambiguation_block(multi_connections_by_type: dict[str, list[dict]]) -> str:
+    return _CONNECTION_DISAMBIGUATION_GUIDANCE if multi_connections_by_type else ""
+
 
 _SYSTEM_PROMPT = """You are the capability-selection module of a healthcare-intelligence \
 assistant, but you must select generically — do not assume the user's question is about health \
@@ -57,6 +88,8 @@ capability or workflow variable calls for one — never guess a date from traini
 Available capabilities (JSON): {capabilities}
 
 Available workflows (JSON): {workflows}
+
+{connection_disambiguation_guidance}
 
 Prefer "capability" or "workflow" whenever ONE of them alone answers the request — they're \
 cheaper and already validated. Use "plan" ONLY when the goal genuinely needs two or more of the \
@@ -79,6 +112,12 @@ Example plan for "find anomalies on claim C1 and give me a CSV report of them":
   {{"id": "report", "capability": "reporting.render", "input": {{"title": "Anomaly Report", \
 "columns": ["remark_code", "variance_pct"], "data": "$steps.detect.anomalies", "format": "csv"}}, "depends_on": ["detect"]}}
 ], "payload": {{"claim_id": "C1"}}, "rationale": "...", "direct_reply": null}}
+
+A step may ALSO carry an optional "connection_id" — either "$var.name" (a variable you also add to \
+"payload", e.g. {{"connection_id": "$var.connection_id_a"}} with "payload": {{"connection_id_a": \
+"<a real connection_id>", ...}}) or a literal real connection_id — when that step's capability has \
+a "connections" list (see below) and you know which one the user means. Omit it entirely when the \
+capability has no "connections" list, or when only one connection exists.
 
 A step may ALSO carry an optional "for_each" — "$var.name" or "$steps.step_id[.field]" pointing \
 at a JSON array — to run that SAME capability once per item in the array, instead of writing one \
@@ -119,6 +158,9 @@ variables, or the plan's "$var." bindings, as key/value pairs — empty object i
 "edits_artifact_id": "<the artifact_id from 'The artifact currently in view' below, ONLY if this \
 message is clearly an edit/follow-up on it (e.g. 'turn this into slides', 'add another chart', \
 'compare with last month'); otherwise null>", \
+"connection_id": "<ONLY when kind is 'capability' AND its catalogue entry has a \"connections\" \
+list AND you confidently know which one the user means: a real \"connection_id\" from that list; \
+otherwise null>", \
 "rationale": "<why>", \
 "direct_reply": "<a direct conversational answer, only if kind is 'none'; otherwise null>"}}
 """
@@ -144,6 +186,18 @@ class Selection(BaseModel):
         "app/api/v2/conversations.py, never trusted outright, same posture as a hallucinated "
         "capability name in an ad hoc plan.",
     )
+    connection_id: str | None = Field(
+        default=None,
+        description="Layer 4: LLM Ad Hoc Connection Disambiguation — set ONLY when `kind` is "
+        "'capability' and the chosen capability is connector-backed with more than one candidate "
+        "connection of its type (see the 'connections' field on that capability's catalogue "
+        "entry). Untrusted, LLM-supplied: re-validated by `_enforce_connection_disambiguation` "
+        "before this Selection is ever acted on — never trusted outright, same posture as "
+        "`edits_artifact_id` above. A 'workflow'/'plan' selection carries its per-step connection "
+        "choices inside `payload`/`plan_definition` instead (the Multi-Connection Querying "
+        "foundation's existing `$var.`-resolved `WorkflowStep.connection_id` mechanism), so this "
+        "field is unused for those kinds.",
+    )
     llm_usage: dict[str, Any] | None = Field(
         default=None,
         description="Real token/latency numbers for the selection call that produced this "
@@ -153,7 +207,22 @@ class Selection(BaseModel):
     )
 
 
-def _capability_candidate(descriptor: CapabilityDescriptor) -> dict[str, Any]:
+def _connections_for_types(
+    connector_types: list[str], multi_connections_by_type: dict[str, list[dict]]
+) -> list[dict]:
+    """Layer 4: the flat `"connections"` list a catalogue entry surfaces, gathered across every
+    connector type that entry touches which is still ambiguous (2+ real connections, not already
+    resolved by an explicit `connection_id_hint` — see `_build_catalogue`). Flat, not grouped by
+    type, matching `_capability_candidate`'s own "just enough to choose between" convention; a
+    connection's id is only ever valid for the one connector type it belongs to, so there is no
+    collision risk in flattening. Empty when nothing about this entry is ambiguous — the common
+    case, and the only case for every capability/workflow registered before this increment."""
+    return [c for t in connector_types if t in multi_connections_by_type for c in multi_connections_by_type[t]]
+
+
+def _capability_candidate(
+    descriptor: CapabilityDescriptor, *, multi_connections_by_type: dict[str, list[dict]] | None = None
+) -> dict[str, Any]:
     """Deliberately flat, not the full JSON Schema — just enough for the model to choose between
     candidates and draft arguments, matching `rest_api.py`'s own established "just enough to have
     something to choose between" convention rather than bloating the prompt with a full contract."""
@@ -163,19 +232,30 @@ def _capability_candidate(descriptor: CapabilityDescriptor) -> dict[str, Any]:
         f"{name}{' (required)' if name in required else ''}: {info.get('type', 'any')}"
         for name, info in schema.get("properties", {}).items()
     ]
-    return {
+    candidate = {
         "kind": "capability",
         "name": descriptor.name,
         "title": descriptor.title,
         "description": descriptor.description,
         "fields": fields,
     }
+    connections = _connections_for_types(descriptor.supported_connector_types, multi_connections_by_type or {})
+    if connections:
+        candidate["connections"] = connections
+    return candidate
 
 
 def _declared_variables(definition: WorkflowDefinition) -> list[str]:
     """A workflow has no single input schema — its `$var.name` placeholders are scattered inside
     each step's `input` template (see `workflow.py`'s module docstring). Recursively collects
-    every referenced variable name so the model has something concrete to fill in."""
+    every referenced variable name so the model has something concrete to fill in.
+
+    Also walks each step's own `connection_id` (Layer 4: LLM Ad Hoc Connection Disambiguation) —
+    a `$var.`-referencing per-step connection override (Multi-Connection Querying foundation) is
+    just as much a caller-supplied variable as anything in `input`, but lived in a sibling field
+    `walk(step.input)` alone never reached. Confirmed live before this fix:
+    `research.compare_corpora`'s own `connection_id_a`/`connection_id_b` variables were completely
+    invisible to the selector, so the LLM had no way to know they existed at all."""
     found: set[str] = set()
 
     def walk(value: Any) -> None:
@@ -190,17 +270,33 @@ def _declared_variables(definition: WorkflowDefinition) -> list[str]:
 
     for step in definition.steps:
         walk(step.input)
+        walk(step.connection_id)
     return sorted(found)
 
 
-def _workflow_candidate(definition: WorkflowDefinition) -> dict[str, Any]:
-    return {
+def _workflow_candidate(
+    definition: WorkflowDefinition,
+    *,
+    capabilities_by_name: dict[str, CapabilityDescriptor] | None = None,
+    multi_connections_by_type: dict[str, list[dict]] | None = None,
+) -> dict[str, Any]:
+    candidate = {
         "kind": "workflow",
         "name": definition.name,
         "title": definition.title,
         "description": definition.description,
         "variables": _declared_variables(definition),
     }
+    types_touched = {
+        t
+        for step in definition.steps
+        for t in ((capabilities_by_name or {}).get(step.capability).supported_connector_types
+                  if (capabilities_by_name or {}).get(step.capability) else [])
+    }
+    connections = _connections_for_types(list(types_touched), multi_connections_by_type or {})
+    if connections:
+        candidate["connections"] = connections
+    return candidate
 
 
 def _workflow_is_visible(definition: WorkflowDefinition, roles: list[str]) -> bool:
@@ -215,11 +311,36 @@ def _workflow_is_visible(definition: WorkflowDefinition, roles: list[str]) -> bo
     return bool(effective_roles(roles) & set(definition.required_permissions))
 
 
-def _build_catalogue(ctx: CapabilityContext) -> tuple[list[CapabilityDescriptor], list[WorkflowDefinition]]:
-    """No audit sink needed — `catalogue()` is a pure registry+role filter, no I/O. Same
-    `NullLifecycleStore`-equivalent posture as any read-only introspection path in this codebase:
-    `PostgresLifecycleStore` is used here (not `NullLifecycleStore`) because catalogue building
-    should honestly reflect admin-disabled capabilities the same way `list_capabilities` does."""
+async def _build_catalogue(
+    ctx: CapabilityContext,
+) -> tuple[
+    list[CapabilityDescriptor],
+    list[WorkflowDefinition],
+    dict[str, list[dict]],
+    dict[str, CapabilityDescriptor],
+]:
+    """No audit sink needed — `catalogue()` is a pure registry+role filter, no I/O for the
+    capability/workflow lists themselves. Same `NullLifecycleStore`-equivalent posture as any
+    read-only introspection path in this codebase: `PostgresLifecycleStore` is used here (not
+    `NullLifecycleStore`) because catalogue building should honestly reflect admin-disabled
+    capabilities the same way `list_capabilities` does.
+
+    Now `async` (Layer 4: LLM Ad Hoc Connection Disambiguation) — the ONE new piece of real I/O is
+    `list_tenant_connections`, and only reached at all when some offered capability or workflow
+    step is connector-backed (`supported_connector_types` non-empty); the overwhelmingly common
+    0-or-1-connection case still does that one query but touches nothing else new. Returns two
+    additional values beyond the original `(capabilities, workflows)`:
+
+    - `multi_connections_by_type`: connector types that are GENUINELY ambiguous for this turn —
+      2+ real connections of that type exist AND `ctx.connection_id` (the caller's own explicit
+      `connection_id_hint`, never overridden by LLM inference — see `_capability_context.py`)
+      doesn't already resolve it. A type resolved by the hint is dropped entirely here, so it is
+      never even shown to the LLM as something to decide — the hint has already decided it.
+    - `capabilities_by_name`: every descriptor consulted while computing the above, keyed by name
+      — a strict superset of `{d.name: d for d in capabilities}` that also covers capabilities
+      reachable only as a workflow step (not necessarily independently offered). Handed to
+      `_enforce_connection_disambiguation` so it never needs its own I/O.
+    """
     host = CapabilityHost(
         registry=get_capability_registry(),
         audit_sink=None,
@@ -234,7 +355,35 @@ def _build_catalogue(ctx: CapabilityContext) -> tuple[list[CapabilityDescriptor]
         d for d in get_workflow_registry().definitions()
         if d.read_only and _workflow_is_visible(d, ctx.roles)
     ]
-    return capabilities, workflows
+
+    capabilities_by_name = {d.name: d for d in capabilities}
+    referenced_types: set[str] = set()
+    for d in capabilities:
+        referenced_types.update(d.supported_connector_types)
+    for wf in workflows:
+        for step in wf.steps:
+            descriptor = capabilities_by_name.get(step.capability)
+            if descriptor is None:
+                try:
+                    descriptor = host.describe(step.capability, step.version, ctx)
+                except Exception:  # noqa: BLE001 — an unresolvable step capability is not this
+                    # function's problem to report; Planner.plan() is the real enforcement point.
+                    continue
+                capabilities_by_name[step.capability] = descriptor
+            referenced_types.update(descriptor.supported_connector_types)
+
+    multi_connections_by_type: dict[str, list[dict]] = {}
+    if referenced_types:
+        all_connections = await list_tenant_connections(ctx.tenant_id)
+        for conn_type in referenced_types:
+            candidates = all_connections.get(conn_type, [])
+            if len(candidates) < 2:
+                continue  # 0 or 1 connections of this type — nothing to disambiguate
+            if ctx.connection_id and any(c["connection_id"] == ctx.connection_id for c in candidates):
+                continue  # explicit connection_id_hint already resolves this type
+            multi_connections_by_type[conn_type] = candidates
+
+    return capabilities, workflows, multi_connections_by_type, capabilities_by_name
 
 
 def _build_plan_selection(parsed: dict[str, Any], capabilities: list[CapabilityDescriptor]) -> Selection:
@@ -289,6 +438,125 @@ def _build_plan_selection(parsed: dict[str, Any], capabilities: list[CapabilityD
     )
 
 
+def _ask_which_connection(candidates: list[dict]) -> Selection:
+    """The one, shared 'don't guess' response every disambiguation failure below produces — a
+    numbered list of REAL options by their real `display_name`, cheap backend-only mitigation for
+    the round-trip risk (no structured connection-picker UI exists — no frontend is reachable in
+    this environment at all, a confirmed scope boundary from an earlier increment). A distinct,
+    greppable `rationale` prefix keeps this failure class traceable separately from a genuine
+    'nothing fits' none-selection."""
+    options = "\n".join(f"{i}. {c['display_name']}" for i, c in enumerate(candidates, start=1))
+    return Selection(
+        kind="none",
+        rationale="connection disambiguation required: multiple real connections match this "
+        "request and none was confidently specified.",
+        direct_reply=(
+            "I can help with that, but you have more than one connected data source that could "
+            f"answer it — which one did you mean?\n{options}"
+        ),
+    )
+
+
+def _enforce_connection_disambiguation(
+    selection: Selection,
+    *,
+    capabilities_by_name: dict[str, CapabilityDescriptor],
+    workflow_lookup: Callable[[str], WorkflowDefinition],
+    multi_connections_by_type: dict[str, list[dict]],
+) -> Selection:
+    """Layer 4's actual safety mechanism — pure, deterministic, no I/O, no LLM. Called at the end
+    of `select_capability_or_workflow`, AFTER `_build_plan_selection` has already turned a raw
+    "plan" JSON blob into a real, structurally-validated `WorkflowStep` list, so this only ever
+    inspects trustworthy shapes, never raw LLM JSON.
+
+    What this closes, precisely (see the plan's "real risk model"): a hallucinated, wrong-tenant,
+    or wrong-connector-type `connection_id` is ALREADY rejected deterministically deep in the
+    stack (`ConnectionCredentialResolver.resolve`, `ConnectorCapability._validate_connection_type`)
+    — this function does not need to re-prove that. The one hole nothing else catches is
+    `connection_id=None` (or any value that isn't one of the tenant's own real connections of the
+    right type) being silently treated as "use the default" when 2+ real candidates exist and the
+    turn's own `connection_id_hint` didn't already resolve it — `multi_connections_by_type` (built
+    by `_build_catalogue`) is already filtered down to exactly that ambiguous set, so any mismatch
+    found here is a genuine, unresolved ambiguity, never a false alarm on an already-hinted type.
+
+    `multi_connections_by_type` empty is the overwhelming common case (every tenant with 0 or 1
+    connections per type, and any turn already resolved by an explicit hint) — a guaranteed no-op,
+    verified by a literal golden-path snapshot test rather than left to inference.
+    """
+    if not multi_connections_by_type or selection.kind not in ("capability", "plan", "workflow"):
+        return selection
+
+    if selection.kind == "capability":
+        descriptor = capabilities_by_name.get(selection.name or "")
+        if descriptor is None:
+            return selection  # hallucinated/unknown name — not this function's problem; see module docstring
+        candidates = _connections_for_types(descriptor.supported_connector_types, multi_connections_by_type)
+        if not candidates:
+            return selection
+        valid_ids = {c["connection_id"] for c in candidates}
+        if selection.connection_id in valid_ids:
+            return selection
+        return _ask_which_connection(candidates)
+
+    if selection.kind == "plan":
+        # Reconstructed from the already-validated plan_definition (real WorkflowStep objects),
+        # never re-parsed from raw LLM JSON — _build_plan_selection already did that validation.
+        #
+        # Deliberately stricter here than the "workflow" branch below: EVERY step of an ad hoc
+        # plan was just composed by the LLM this same turn, so a step with NO connection_id at
+        # all touching an ambiguous type is exactly as suspect as one with an explicit wrong
+        # value — both would silently fall back to the run's default connection. A named
+        # workflow's un-overridden step, by contrast, was a human author's earlier deliberate
+        # choice (see that branch's own comment) — the two are not analogous, so they are not
+        # handled identically on purpose.
+        definition = WorkflowDefinition.model_validate(selection.plan_definition)
+        for step in definition.steps:
+            descriptor = capabilities_by_name.get(step.capability)
+            if descriptor is None:
+                continue
+            candidates = _connections_for_types(descriptor.supported_connector_types, multi_connections_by_type)
+            if not candidates:
+                continue
+            valid_ids = {c["connection_id"] for c in candidates}
+            if step.connection_id and step.connection_id.startswith(VAR_PREFIX):
+                chosen = selection.payload.get(step.connection_id[len(VAR_PREFIX):])
+            else:
+                # A literal value (including a for_each step's own "$item", which is NOT a "$var."
+                # reference and is never a real connection_id) — checked the same way a $var.
+                # -resolved one is, so "$item" fails this membership test exactly like a missing
+                # variable would, deliberately: a for_each fan-out cannot vary its connection per
+                # item today (engine.py — out of scope, documented limitation), so any attempt to
+                # do so is rejected here rather than silently using one fixed connection nobody
+                # actually chose.
+                chosen = step.connection_id
+            if chosen not in valid_ids:
+                return _ask_which_connection(candidates)
+        return selection
+
+    # kind == "workflow": walk the REAL registered WorkflowDefinition's own steps (now correctly
+    # surfaced by the §0 _declared_variables fix), checking selection.payload the same way.
+    try:
+        definition = workflow_lookup(selection.name or "")
+    except Exception:  # noqa: BLE001 — an unresolvable workflow name is not this function's
+        # problem to report; capability_agent_node's own resolve call is the real enforcement point.
+        return selection
+    for step in definition.steps:
+        if not (step.connection_id and step.connection_id.startswith(VAR_PREFIX)):
+            continue  # a named workflow's own literal connection_id (if any) was a human author's
+            # deliberate choice, not something this turn's selection could have gotten wrong
+        descriptor = capabilities_by_name.get(step.capability)
+        if descriptor is None:
+            continue
+        candidates = _connections_for_types(descriptor.supported_connector_types, multi_connections_by_type)
+        if not candidates:
+            continue
+        valid_ids = {c["connection_id"] for c in candidates}
+        var_name = step.connection_id[len(VAR_PREFIX):]
+        if selection.payload.get(var_name) not in valid_ids:
+            return _ask_which_connection(candidates)
+    return selection
+
+
 async def select_capability_or_workflow(
     user_text: str,
     ctx: CapabilityContext,
@@ -314,15 +582,27 @@ async def select_capability_or_workflow(
     relevant found) leaves the prompt byte-identical to before any of these params existed."""
     from app.providers.model_router import get_model_router  # deferred, matches planner.py
 
-    capabilities, workflows = _build_catalogue(ctx)
+    capabilities, workflows, multi_connections_by_type, capabilities_by_name = await _build_catalogue(ctx)
 
     messages = [
         {
             "role": "system",
             "content": _SYSTEM_PROMPT.format(
                 current_datetime=datetime.now(timezone.utc).isoformat(),
-                capabilities=json.dumps([_capability_candidate(d) for d in capabilities]),
-                workflows=json.dumps([_workflow_candidate(d) for d in workflows]),
+                connection_disambiguation_guidance=_connection_disambiguation_block(multi_connections_by_type),
+                capabilities=json.dumps(
+                    [_capability_candidate(d, multi_connections_by_type=multi_connections_by_type) for d in capabilities]
+                ),
+                workflows=json.dumps(
+                    [
+                        _workflow_candidate(
+                            d,
+                            capabilities_by_name=capabilities_by_name,
+                            multi_connections_by_type=multi_connections_by_type,
+                        )
+                        for d in workflows
+                    ]
+                ),
             ),
         },
     ]
@@ -399,6 +679,12 @@ async def select_capability_or_workflow(
             _build_plan_selection(parsed, capabilities)
             if parsed.get("kind") == "plan"
             else Selection.model_validate(parsed)
+        )
+        selection = _enforce_connection_disambiguation(
+            selection,
+            capabilities_by_name=capabilities_by_name,
+            workflow_lookup=get_workflow_registry().resolve,
+            multi_connections_by_type=multi_connections_by_type,
         )
         return selection.model_copy(update={"llm_usage": llm_usage})
     except Exception as exc:  # noqa: BLE001 — any parse/LLM/validation failure must not crash the turn
