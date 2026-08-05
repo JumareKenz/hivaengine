@@ -1,8 +1,9 @@
 """
-Data export endpoints: PDF and PPTX.
+Data export endpoints: PDF, PPTX, and DOCX.
 
 POST /api/v1/portal/export/pdf   - render table data as a PDF report
 POST /api/v1/portal/export/pptx  - render table data as a PowerPoint deck
+POST /api/v1/portal/export/docx  - render table data as a Word document
 
 Auth: X-API-Key (org_member — viewers can export).
 
@@ -239,6 +240,62 @@ def _add_data_slide(prs, title: str, columns: List[str], rows: List[Dict[str, An
             run = para.runs[0] if para.runs else para.add_run()
             run.text = val
             run.font.size = Pt(8)
+
+
+# ── DOCX ──────────────────────────────────────────────────────────────────────
+
+@router.post(
+    "/export/docx",
+    summary="Export tabular data as a Word document",
+    response_class=StreamingResponse,
+)
+async def export_docx(
+    body: ExportRequest,
+    user: OrgUser = Depends(require_org_member),
+) -> StreamingResponse:
+    docx_bytes = _build_docx(body)
+    filename = _safe_filename(body.title) + ".docx"
+    return StreamingResponse(
+        io.BytesIO(docx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _build_docx(body: ExportRequest) -> bytes:
+    from docx import Document
+    from docx.shared import Pt, RGBColor
+
+    doc = Document()
+
+    doc.add_heading(body.title, level=0)
+    if body.subtitle:
+        doc.add_paragraph(body.subtitle)
+
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    meta_para = doc.add_paragraph(f"Generated: {generated_at}")
+    meta_run = meta_para.runs[0]
+    meta_run.font.size = Pt(9)
+    meta_run.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
+
+    if body.columns:
+        table = doc.add_table(rows=1, cols=len(body.columns))
+        table.style = "Light Grid Accent 1"
+        header_cells = table.rows[0].cells
+        for i, col_name in enumerate(body.columns):
+            header_cells[i].text = col_name
+            for paragraph in header_cells[i].paragraphs:
+                for run in paragraph.runs:
+                    run.font.bold = True
+
+        for row in body.data:
+            row_cells = table.add_row().cells
+            for i, col_name in enumerate(body.columns):
+                row_cells[i].text = str(row.get(col_name, ""))
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
 
 
 # ── Utility ───────────────────────────────────────────────────────────────────

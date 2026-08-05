@@ -62,6 +62,9 @@ class ExportUpstream:
     async def export_pptx(self, **kwargs: Any) -> bytes:
         return await self._export("/api/v1/portal/export/pptx", **kwargs)
 
+    async def export_docx(self, **kwargs: Any) -> bytes:
+        return await self._export("/api/v1/portal/export/docx", **kwargs)
+
     async def probe_health(self) -> tuple[bool, str]:
         """admin_chat's own service health route — unauthenticated, tenant-free."""
         try:

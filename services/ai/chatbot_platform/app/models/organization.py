@@ -32,8 +32,16 @@ class Organization(Base):
     # Maps this org to the HIP MySQL claims database's `agency_id` — nullable, no org is linked
     # by default. Required by GET /api/v1/vetting/claims to scope claim discovery to this org.
     hip_agency_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Grants "phi_reidentify" (in addition to org_role) in every JWT issued for this org — a
+    # narrower authorization than org_admin for the orchestrator's data.reidentify capability
+    # (ADR-011). Default false: a platform admin must opt an org in explicitly via
+    # PATCH /organizations/{id}, same convention as is_public_facing above.
+    can_reidentify_phi: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     plan_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("billing_plans.id"), nullable=True)
     max_chatbots: Mapped[int] = mapped_column(Integer, default=5)
+    # Seat cap for the new per-person User accounts (Hivadox Phase 0) — same plain-int-column,
+    # checked-at-creation-time pattern as max_chatbots above, not synced from BillingPlan.
+    max_users: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 

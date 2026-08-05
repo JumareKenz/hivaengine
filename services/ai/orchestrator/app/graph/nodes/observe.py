@@ -91,7 +91,7 @@ async def observe_node(state: GraphState) -> dict:
                 },
                 {"role": "user", "content": goal},
             ],
-            task=TaskType.REASONING,
+            task=TaskType.EXTRACTION,
             temperature=0.0,
         )
         usage = response.usage

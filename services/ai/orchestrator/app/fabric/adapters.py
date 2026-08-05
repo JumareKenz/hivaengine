@@ -19,7 +19,7 @@ from app.repositories.capability_state_repo import CapabilityStateRepository
 from app.repositories.connection_repo import ConnectionRepository
 from app.repositories.tenant_repo import TenantRepository
 from app.tools.connectors.credential_resolver import ConnectionCredentialResolver
-from shared.fabric.ports import AuditRecord, LifecycleState, ResolvedSecret
+from shared.fabric.ports import ApprovalRecord, AuditRecord, LifecycleState, ResolvedSecret
 
 logger = logging.getLogger("hiva.fabric.adapters")
 
@@ -321,3 +321,108 @@ def _process_event_publisher():
     from shared.fabric.adapters import NullEventPublisher
 
     return getattr(events_module, "_process_publisher", None) or NullEventPublisher()
+
+
+class PostgresApprovalStore:
+    """Satisfies `ApprovalStore` (A.6) using the `capability_approvals` table.
+
+    Every method opens and commits its own short-lived session, matching
+    `ConnectionSecretResolver`/`PostgresAuditSink`'s established pattern — reached from inside
+    `CapabilityHost.invoke()`, below any request-scoped session in some callers (e.g.
+    `HostCapabilityInvoker`'s inner invocations), so requiring one be threaded in isn't an option
+    for every call site.
+    """
+
+    async def create_pending(
+        self,
+        *,
+        tenant_id: str,
+        capability_name: str,
+        capability_version: str,
+        payload: dict,
+        connection_id: str | None,
+        requested_by: str | None,
+        correlation_id: str | None,
+    ) -> ApprovalRecord:
+        from app.models.capability_approval import CapabilityApproval
+
+        row = CapabilityApproval(
+            approval_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            capability_name=capability_name,
+            capability_version=capability_version,
+            payload=payload,
+            connection_id=connection_id,
+            requested_by=requested_by,
+            correlation_id=correlation_id,
+            status="pending",
+        )
+        async with async_session() as session:
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return self._to_record(row)
+
+    async def get(self, approval_id: str) -> ApprovalRecord | None:
+        from app.models.capability_approval import CapabilityApproval
+
+        async with async_session() as session:
+            row = await session.get(CapabilityApproval, approval_id)
+        return self._to_record(row) if row is not None else None
+
+    async def decide(
+        self, approval_id: str, *, approved: bool, decided_by: str, reason: str | None
+    ) -> ApprovalRecord:
+        from datetime import datetime, timezone
+
+        from app.models.capability_approval import CapabilityApproval
+
+        async with async_session() as session:
+            row = await session.get(CapabilityApproval, approval_id)
+            if row is None:
+                raise ValueError(f"No approval record {approval_id!r}.")
+            if row.status != "pending":
+                # A decision is a one-time state transition — re-deciding an already-decided
+                # approval (e.g. a double-submitted click) must not silently flip a rejection to
+                # an approval or re-run an already-executed mutating action.
+                raise ValueError(
+                    f"Approval {approval_id!r} is already {row.status!r}; it cannot be decided again."
+                )
+            row.status = "approved" if approved else "rejected"
+            row.decided_by = decided_by
+            row.decided_at = datetime.now(timezone.utc)
+            row.reason = reason
+            await session.commit()
+            await session.refresh(row)
+            return self._to_record(row)
+
+    async def mark_executed(self, approval_id: str) -> None:
+        from app.models.capability_approval import CapabilityApproval
+
+        async with async_session() as session:
+            row = await session.get(CapabilityApproval, approval_id)
+            if row is None:
+                raise ValueError(f"No approval record {approval_id!r}.")
+            if row.status != "approved":
+                raise ValueError(
+                    f"Approval {approval_id!r} is {row.status!r}, not 'approved' — cannot mark executed."
+                )
+            row.status = "executed"
+            await session.commit()
+
+    def _to_record(self, row) -> ApprovalRecord:
+        return ApprovalRecord(
+            approval_id=row.approval_id,
+            tenant_id=row.tenant_id,
+            capability_name=row.capability_name,
+            capability_version=row.capability_version,
+            payload=row.payload,
+            connection_id=row.connection_id,
+            requested_by=row.requested_by,
+            correlation_id=row.correlation_id,
+            status=row.status,
+            decided_by=row.decided_by,
+            decided_at=row.decided_at,
+            reason=row.reason,
+            created_at=row.created_at,
+        )

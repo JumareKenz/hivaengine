@@ -132,6 +132,12 @@ class LLMSettings(BaseSettings):
     openrouter_api_key: Optional[str] = Field(default=None, alias="OPENROUTER_API_KEY")
     openrouter_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="OPENROUTER_BASE_URL")
     openrouter_model: str = Field(default="openai/gpt-oss-120b", alias="OPENROUTER_MODEL")
+    # Lighter/faster sibling model for TaskType.EXTRACTION-tier calls (closed-set classification,
+    # structured param extraction) that don't need the heavy reasoning model — see
+    # app/providers/model_router.py's ModelRouter._client_for(). Same provider/key/base_url as
+    # above, just a smaller model id. Unset (default) means EXTRACTION silently falls back to the
+    # same model as REASONING — safe, behavior-preserving default.
+    openrouter_model_fast: Optional[str] = Field(default=None, alias="OPENROUTER_MODEL_FAST")
 
     # Deprecated Groq legacy aliases — kept as fallback aliases
     groq_api_key: Optional[str] = Field(default=None, alias="GROQ_API_KEY")

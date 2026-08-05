@@ -1,10 +1,10 @@
 """
 reporting.render — Phase 2D's directly-invokable capability (PHASE2.md §7).
 
-Renders one structured tabular payload as PDF, PPTX, or CSV. PDF/PPTX delegate to admin_chat's
-real renderers over HTTP (reportlab / python-pptx — nothing duplicated); CSV is deterministic
-stdlib serialization owned by this package, since no upstream CSV renderer exists anywhere (see
-csv_renderer.py's docstring).
+Renders one structured tabular payload as PDF, PPTX, DOCX, or CSV. PDF/PPTX/DOCX delegate to
+admin_chat's real renderers over HTTP (reportlab / python-pptx / python-docx — nothing
+duplicated); CSV is deterministic stdlib serialization owned by this package, since no upstream
+CSV renderer exists anywhere (see csv_renderer.py's docstring).
 
 Deliberately does NOT cover delivery (email) or scheduling: delivery is mutating and
 approval-gated by design, reachable only through the conversational governance gate (ADR-005) —
@@ -46,6 +46,7 @@ own (the tabular payload it renders could be a claims report or anything else)."
 CONTENT_TYPES = {
     "pdf": "application/pdf",
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "csv": "text/csv",
 }
 
@@ -55,7 +56,7 @@ class RenderInput(BaseModel):
     subtitle: str | None = Field(default=None, max_length=512)
     columns: list[str] = Field(min_length=1, description="Ordered column names to include.")
     data: list[dict[str, Any]] = Field(description="Rows as a list of dicts.")
-    format: str = Field(description="One of: pdf, pptx, csv.")
+    format: str = Field(description="One of: pdf, pptx, docx, csv.")
 
 
 class RenderOutput(BaseModel):
@@ -118,7 +119,7 @@ class ReportingRenderCapability:
         else:
             if not ctx.bearer_token:
                 raise PermissionDenied(
-                    "Rendering to pdf/pptx requires the caller's own bearer token to be "
+                    "Rendering to pdf/pptx/docx requires the caller's own bearer token to be "
                     "forwarded (admin_chat authorizes the export route per-caller, not "
                     "per-tenant); csv rendering needs no upstream call and works without one."
                 )
@@ -131,8 +132,16 @@ class ReportingRenderCapability:
                         columns=parsed.columns,
                         data=parsed.data,
                     )
-                else:
+                elif fmt == "pptx":
                     content = await self._upstream.export_pptx(
+                        bearer_token=ctx.bearer_token,
+                        title=parsed.title,
+                        subtitle=parsed.subtitle,
+                        columns=parsed.columns,
+                        data=parsed.data,
+                    )
+                else:
+                    content = await self._upstream.export_docx(
                         bearer_token=ctx.bearer_token,
                         title=parsed.title,
                         subtitle=parsed.subtitle,

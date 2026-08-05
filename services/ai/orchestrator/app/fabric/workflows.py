@@ -719,6 +719,179 @@ def _compare_corpora() -> WorkflowDefinition:
     )
 
 
+def _executive_briefing() -> WorkflowDefinition:
+    """Hivadox Insight Engine (Phase 2): the structured-dataset analog of
+    `executive.claims_risk_briefing` — `discover` (`data.list_uploads`) replaces
+    `claims.list_recent`, a single `for_each` fan-out (`generate_each`) replaces the two-signal
+    claims fan-out (there is only one upstream signal here, `insight.generate_findings`, not two),
+    `prioritize` merges/ranks exactly the same way, and a new `summarize` step
+    (`insight.executive_summary`) narrates the ranked list into an executive-ready summary — the
+    Overview/Top Findings/Risks/Recommendations/Expected Impact shape the product spec asked for,
+    which claims_risk_briefing's report-only shape doesn't produce.
+
+    `generate_each` varies its target dataset via a payload field (`$item.dataset_id`), not a
+    per-step `connection_id` override — see `app/fabric/insight.py`'s module docstring for exactly
+    why that distinction is load-bearing here (`for_each` cannot vary `connection_id` per item)."""
+    return WorkflowDefinition(
+        name="insight.executive_briefing",
+        version="0.1.0",
+        title="Analyze every uploaded dataset and brief on what matters most",
+        description=(
+            "Lists the tenant's ready uploaded datasets, generates narrative findings for each "
+            "(bounded concurrency, no caller-supplied dataset list needed), ranks all findings by "
+            "impact, and synthesizes one executive summary — overview, top findings, risks, "
+            "recommendations, and expected impact."
+        ),
+        required_permissions=["org_admin", "org_viewer"],
+        read_only=True,
+        expected_outputs=["discover", "generate_each", "prioritize", "summarize", "report"],
+        owner="hiva-composition-engine",
+        tags=["hivadox", "insight-engine", "for-each", "executive-copilot"],
+        steps=[
+            WorkflowStep(
+                id="discover",
+                capability="data.list_uploads",
+                input={},
+            ),
+            WorkflowStep(
+                id="generate_each",
+                capability="insight.generate_findings",
+                for_each="$steps.discover.datasets",
+                input={"dataset_id": "$item.dataset_id"},
+                depends_on=["discover"],
+            ),
+            WorkflowStep(
+                id="prioritize",
+                capability="insight.prioritize_findings",
+                input={"dataset_findings": "$steps.generate_each.items"},
+                depends_on=["generate_each"],
+            ),
+            WorkflowStep(
+                id="summarize",
+                capability="insight.executive_summary",
+                input={"ranked_findings": "$steps.prioritize.ranked_findings"},
+                depends_on=["prioritize"],
+            ),
+            WorkflowStep(
+                id="report",
+                capability="reporting.render",
+                input={
+                    "title": "Executive Briefing — Ranked Findings",
+                    "format": "csv",
+                    "columns": [
+                        "dataset_id",
+                        "display_name",
+                        "report_type",
+                        "narrative",
+                        "impact_score",
+                        "confidence",
+                        "business_impact",
+                    ],
+                    "data": "$steps.prioritize.ranked_findings",
+                },
+                depends_on=["prioritize"],
+            ),
+        ],
+    )
+
+
+def _period_comparison() -> WorkflowDefinition:
+    """Hivadox Trend Analysis (Phase 4): compares two explicitly-chosen datasets (e.g. this
+    month's Epic Signal export vs last month's) and narrates what changed, rather than just
+    listing both reports side by side. Two independent `insight.generate_findings` calls (not a
+    `for_each` — exactly two, caller-chosen datasets, the same "small, explicit set" shape
+    `research.compare_corpora` established for documents) feed a new `compare` step
+    (`insight.compare_periods`).
+
+    `compare`'s input reads bare `"$steps.period_a"`/`"$steps.period_b"` (the whole step output,
+    not a `.field` projection) — correct here because neither `period_a` nor `period_b` is a
+    for-each step, so its `CapabilityResult.output` already IS the `GenerateFindingsOutput` shape
+    `insight.compare_periods` expects, unlike `executive.claims_risk_briefing`'s `report` step,
+    which must read `.items` off an actual for-each aggregate."""
+    return WorkflowDefinition(
+        name="insight.period_comparison",
+        version="0.1.0",
+        title="Compare two uploaded datasets representing different periods",
+        description=(
+            "Generates findings for two specific datasets and narrates what improved, what "
+            "declined, and why — e.g. comparing this month's Epic Signal export against last "
+            "month's."
+        ),
+        required_permissions=["org_admin", "org_viewer"],
+        read_only=True,
+        expected_outputs=["period_a", "period_b", "compare"],
+        owner="hiva-composition-engine",
+        tags=["hivadox", "insight-engine", "trend-analysis"],
+        steps=[
+            WorkflowStep(
+                id="period_a",
+                capability="insight.generate_findings",
+                input={"dataset_id": "$var.dataset_id_a"},
+            ),
+            WorkflowStep(
+                id="period_b",
+                capability="insight.generate_findings",
+                input={"dataset_id": "$var.dataset_id_b"},
+            ),
+            WorkflowStep(
+                id="compare",
+                capability="insight.compare_periods",
+                input={"findings_a": "$steps.period_a", "findings_b": "$steps.period_b"},
+                depends_on=["period_a", "period_b"],
+            ),
+        ],
+    )
+
+
+def _compare_datasets() -> WorkflowDefinition:
+    """Hivadox Multi-File / Cross-Dataset Reasoning (Phase 5): the "documentation up + overtime
+    up + revenue down -> one narrative" case from the product spec — correlating DIFFERENT kinds
+    of datasets (Epic Signal + HR + Finance), not the SAME kind across time (that's
+    `_period_comparison`).
+
+    Deliberately built on `for_each="$var.dataset_ids"` + `input={"dataset_id": "$item"}` — the
+    exact precedent `_portfolio_briefing()` already established for a caller-supplied scalar list
+    (`for_each="$var.claim_ids"`, `input={"claim_id": "$item"}") — rather than the plan's original
+    sketch of fixed named steps (`dataset_a`/`dataset_b`/optional `dataset_c`). This is a real
+    improvement found during implementation, not just a stylistic choice: `insight.generate_findings`
+    selects its dataset via a plain payload field, not a `connection_id` override (see its own
+    module docstring on exactly why), so nothing stops it from running in a for_each — the
+    connection_id-per-item limitation that blocked `for_each` elsewhere in this codebase never
+    applied here. A for_each over a caller-supplied list naturally supports 2, 3, or more
+    datasets — whatever the caller explicitly lists — without a fixed step for each possible count,
+    while still only ever touching the caller-chosen datasets (never `data.list_uploads`'
+    auto-discovery), preserving the plan's "explicit, user-chosen set, not auto-discovery" scoping."""
+    return WorkflowDefinition(
+        name="insight.compare_datasets",
+        version="0.1.0",
+        title="Correlate findings across multiple different uploaded datasets",
+        description=(
+            "Generates findings for each of a caller-chosen list of datasets (e.g. Epic Signal, "
+            "HR, Finance for the same period) and identifies one real, evidence-grounded "
+            "cross-dataset correlation connecting them — not separate reports side by side."
+        ),
+        required_permissions=["org_admin", "org_viewer"],
+        read_only=True,
+        expected_outputs=["generate_each", "correlate"],
+        owner="hiva-composition-engine",
+        tags=["hivadox", "insight-engine", "for-each", "cross-dataset-reasoning"],
+        steps=[
+            WorkflowStep(
+                id="generate_each",
+                capability="insight.generate_findings",
+                for_each="$var.dataset_ids",
+                input={"dataset_id": "$item"},
+            ),
+            WorkflowStep(
+                id="correlate",
+                capability="insight.correlate_datasets",
+                input={"dataset_findings": "$steps.generate_each.items"},
+                depends_on=["generate_each"],
+            ),
+        ],
+    )
+
+
 def build_workflow_registry() -> WorkflowRegistry:
     registry = WorkflowRegistry()
     registry.register(_claim_assessment_and_report())
@@ -731,6 +904,9 @@ def build_workflow_registry() -> WorkflowRegistry:
     registry.register(_literature_review())
     registry.register(_audit_review())
     registry.register(_compare_corpora())
+    registry.register(_executive_briefing())
+    registry.register(_period_comparison())
+    registry.register(_compare_datasets())
     logger.info("Workflow registry built with %d workflows: %s", len(registry), registry.names())
     return registry
 

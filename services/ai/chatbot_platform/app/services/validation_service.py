@@ -50,6 +50,30 @@ PII_PATTERNS = {
     'ip_address': re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b'),
 }
 
+def redact_pii(text: str | None) -> str:
+    """Substitutes every PII_PATTERNS match with a `[REDACTED_LABEL]` placeholder — unlike the
+    detection-only usage of PII_PATTERNS below (DocumentValidator, which just counts matches to
+    warn a document uploader), this actually rewrites the text. Used at message-persistence time
+    (app/services/conversation_manager.py::save_message) so a user or the bot typing a real
+    email/phone/NIN/BVN/credit-card/IP directly into a chat message doesn't sit in `messages.content`
+    unredacted forever — that table has no PHI protection of its own otherwise (unlike the
+    orchestrator's PhiRedactingConnector, which this service's chat pipeline never goes through).
+
+    Same honest limitation as the orchestrator's equivalent (`app/core/phi_transforms.py::
+    redact_free_text`): pattern-shaped identifiers only, not real NER — a name typed in plain
+    prose isn't caught. Deliberately applied only at the storage boundary, not before the RAG/LLM
+    pipeline generates its answer for the current turn — the model still needs the real value (e.g.
+    an email or phone number a user gives it to look something up) to do its job; only what gets
+    permanently persisted is redacted.
+    """
+    if not text:
+        return text or ""
+    redacted = text
+    for label, pattern in PII_PATTERNS.items():
+        redacted = pattern.sub(f"[REDACTED_{label.upper()}]", redacted)
+    return redacted
+
+
 # Keywords that might indicate conflict with national protocols
 NATIONAL_PROTOCOL_KEYWORDS = [
     'nhis', 'national health insurance',

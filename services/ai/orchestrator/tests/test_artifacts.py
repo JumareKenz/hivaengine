@@ -13,7 +13,10 @@ from app.graph.nodes._artifacts import (
     connection_wizard_artifact,
     dashboard_artifact,
     document_artifact,
+    heatmap_artifact,
+    kpi_card_artifact,
     table_artifact,
+    trend_line_artifact,
     workflow_editor_artifact,
 )
 from shared.fabric.composition import WorkflowDefinition, WorkflowStep
@@ -41,6 +44,82 @@ class TestChartArtifact:
         assert artifact.spec["data"] == data
         assert artifact.spec["encoding"]["x"] == "facility"
         assert artifact.spec["encoding"]["y"] == ["score"]
+
+
+class TestTrendLineArtifact:
+    def test_none_for_empty_data(self):
+        assert trend_line_artifact(None, source="s", created_by=AgentName.CAPABILITY) is None
+        assert trend_line_artifact([], source="s", created_by=AgentName.CAPABILITY) is None
+
+    def test_none_when_no_date_field_exists(self):
+        data = [{"facility": "A", "score": 90}, {"facility": "B", "score": 60}]
+        assert trend_line_artifact(data, source="s", created_by=AgentName.CAPABILITY) is None
+
+    def test_none_when_no_numeric_field_exists(self):
+        data = [{"visit_date": "2026-01-01", "department": "A"}]
+        assert trend_line_artifact(data, source="s", created_by=AgentName.CAPABILITY) is None
+
+    def test_real_trend_line_sorted_chronologically(self):
+        data = [
+            {"visit_date": "2026-02-01", "revenue": 200},
+            {"visit_date": "2026-01-01", "revenue": 100},
+            {"visit_date": "2026-03-01", "revenue": 150},
+        ]
+        artifact = trend_line_artifact(data, source="finance", created_by=AgentName.CAPABILITY)
+        assert artifact is not None
+        assert artifact.type == "chart"
+        assert artifact.spec["chartType"] == "line"
+        assert artifact.spec["encoding"]["x"] == "visit_date"
+        assert artifact.spec["encoding"]["y"] == ["revenue"]
+        assert [row["visit_date"] for row in artifact.spec["data"]] == [
+            "2026-01-01", "2026-02-01", "2026-03-01",
+        ]
+
+
+class TestHeatmapArtifact:
+    def test_none_for_empty_data(self):
+        assert heatmap_artifact(None, source="s", created_by=AgentName.CAPABILITY) is None
+        assert heatmap_artifact([], source="s", created_by=AgentName.CAPABILITY) is None
+
+    def test_none_with_only_one_categorical_field(self):
+        data = [{"department": "A", "revenue": 100}, {"department": "B", "revenue": 200}]
+        assert heatmap_artifact(data, source="s", created_by=AgentName.CAPABILITY) is None
+
+    def test_none_when_no_numeric_field_exists(self):
+        data = [{"department": "A", "month": "Jan"}, {"department": "B", "month": "Feb"}]
+        assert heatmap_artifact(data, source="s", created_by=AgentName.CAPABILITY) is None
+
+    def test_real_heatmap_for_two_categorical_fields_plus_a_value(self):
+        data = [
+            {"department": "Emergency", "month": "Jan", "revenue": 850000},
+            {"department": "Cardiology", "month": "Jan", "revenue": 620000},
+        ]
+        artifact = heatmap_artifact(data, source="finance", created_by=AgentName.CAPABILITY)
+        assert artifact is not None
+        assert artifact.type == "chart"
+        assert artifact.spec["chartType"] == "heatmap"
+        assert artifact.spec["encoding"]["row"] == "department"
+        assert artifact.spec["encoding"]["column"] == "month"
+        assert artifact.spec["encoding"]["value"] == "revenue"
+        assert artifact.spec["data"] == data
+
+
+class TestKpiCardArtifact:
+    def test_none_for_empty_metrics(self):
+        assert kpi_card_artifact({}, source="s", created_by=AgentName.CAPABILITY) is None
+
+    def test_real_kpi_card_from_precomputed_metrics(self):
+        artifact = kpi_card_artifact(
+            {"Total Revenue": 780000, "Documentation Time (avg min)": 68.3},
+            source="finance",
+            created_by=AgentName.CAPABILITY,
+        )
+        assert artifact is not None
+        assert artifact.type == "kpi_card"
+        assert artifact.spec["metrics"] == [
+            {"label": "Total Revenue", "value": 780000},
+            {"label": "Documentation Time (avg min)", "value": 68.3},
+        ]
 
 
 class TestWorkflowEditorArtifact:

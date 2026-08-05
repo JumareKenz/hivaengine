@@ -15,7 +15,15 @@ from shared.fabric.registry import CapabilityRegistry
 from hiva_reporting import build_capabilities
 from hiva_reporting.capabilities import ReportingRenderCapability
 
-from tests.fixtures import FakeUpstream, status_error
+# Bare import, not `from tests.fixtures import ...`: this suite's own conftest.py must put
+# services/ai on sys.path (for `shared.*` above) — and services/ai has its own real, unrelated
+# tests/ directory with no __init__.py, so `tests` as a package name resolves ambiguously/
+# incorrectly once both are on sys.path. `hiva_reporting/tests` (this file's own directory) is
+# already on sys.path via pytest's own import-mode=prepend rootpath insertion, so fixtures.py
+# (right next to this file) is directly importable without going through the `tests.` prefix at
+# all — sidesteps the collision instead of fighting sys.path ordering. Found and fixed while
+# adding Phase 6 DOCX export tests; this suite apparently never actually ran successfully before.
+from fixtures import FakeUpstream, status_error
 
 CTX_WITH_TOKEN = CapabilityContext(
     tenant_id="tenant-1", roles=["org_viewer"], bearer_token="real.jwt.token"
@@ -71,6 +79,27 @@ async def test_pptx_forwards_bearer_token():
     assert upstream.calls[0]["kind"] == "pptx"
 
 
+async def test_docx_forwards_bearer_token_and_payload():
+    upstream = FakeUpstream(content=b"PK-fake-docx-bytes")
+    cap = ReportingRenderCapability(upstream)
+    result = await cap.execute(request_for("docx", subtitle="Q3"), CTX_WITH_TOKEN)
+    assert result.success
+    assert result.output["format"] == "docx"
+    assert result.output["content_type"].endswith("wordprocessingml.document")
+    assert result.output["filename"] == "My_Report.docx"
+    assert base64.b64decode(result.output["content_base64"]) == b"PK-fake-docx-bytes"
+    call = upstream.calls[0]
+    assert call["kind"] == "docx"
+    assert call["bearer_token"] == "real.jwt.token"
+    assert call["subtitle"] == "Q3"
+
+
+async def test_docx_without_bearer_token_is_permission_denied():
+    cap = ReportingRenderCapability(FakeUpstream())
+    with pytest.raises(PermissionDenied, match="bearer token"):
+        await cap.execute(request_for("docx"), CTX_NO_TOKEN)
+
+
 async def test_pdf_without_bearer_token_is_permission_denied():
     cap = ReportingRenderCapability(FakeUpstream())
     with pytest.raises(PermissionDenied, match="bearer token"):
@@ -81,7 +110,7 @@ async def test_unsupported_format_is_invalid_input_before_any_call():
     upstream = FakeUpstream()
     cap = ReportingRenderCapability(upstream)
     with pytest.raises(InvalidCapabilityInput, match="Unsupported format"):
-        await cap.execute(request_for("docx"), CTX_WITH_TOKEN)
+        await cap.execute(request_for("xml"), CTX_WITH_TOKEN)
     assert upstream.calls == []
 
 

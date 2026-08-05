@@ -21,7 +21,7 @@ from app.core.auth import get_current_user
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.graph_state import UserContext
-from app.fabric.adapters import PostgresAuditSink, PostgresLifecycleStore
+from app.fabric.adapters import PostgresApprovalStore, PostgresAuditSink, PostgresLifecycleStore
 from app.fabric.host import CapabilityHost
 from app.fabric.registry import get_capability_registry
 from shared.fabric.contracts import CapabilityContext, CapabilityError, CapabilityRequest
@@ -73,6 +73,7 @@ def get_host(request: Request, db: AsyncSession = Depends(get_db)) -> Capability
         audit_sink=PostgresAuditSink(db),
         events=events,
         lifecycle=PostgresLifecycleStore(),
+        approvals=PostgresApprovalStore(),
     )
 
 
@@ -240,6 +241,40 @@ async def invoke_capability(
     except CapabilityError as exc:
         raise _http_error(exc)
     return result.model_dump(mode="json")
+
+
+class DecideApprovalRequest(BaseModel):
+    approved: bool
+    reason: str | None = Field(
+        default=None, description="Why — recorded on the approval record, especially useful for a rejection."
+    )
+
+
+@router.post("/approvals/{approval_id}/decide")
+async def decide_approval(
+    approval_id: str,
+    body: DecideApprovalRequest,
+    request: Request,
+    user: UserContext = Depends(get_current_user),
+    host: CapabilityHost = Depends(get_host),
+) -> dict:
+    """A.6: the capability-API-native approval gate (ADR-005's own "Revisit when"). Distinct from
+    `POST /api/v2/conversations/{conversation_id}/messages/{turn_id}/approval` — that route resumes
+    a paused conversational turn; this one decides (and, if approved, immediately executes) a
+    capability invoked directly through this API, which had no way to complete at all before this
+    existed. Rejecting returns the decided record with `result: null`; approving returns both the
+    decided record and the real execution result in one round trip.
+    """
+    ctx = to_context(user, request)
+    try:
+        record = await host.decide_approval(approval_id, ctx, approved=body.approved, reason=body.reason)
+        result = await host.execute_approved(approval_id, ctx) if body.approved else None
+    except CapabilityError as exc:
+        raise _http_error(exc)
+    return {
+        "approval": record.model_dump(mode="json"),
+        "result": result.model_dump(mode="json") if result is not None else None,
+    }
 
 
 def _to_lifecycle_out(state, resolves_to_version: str | None) -> LifecycleStateOut:

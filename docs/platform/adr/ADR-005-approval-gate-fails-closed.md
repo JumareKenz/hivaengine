@@ -1,6 +1,8 @@
 # ADR-005 — The capability API refuses approval-gated capabilities
 
-**Status:** Accepted (Phase 1)
+**Status:** Superseded in part by ADR-012 (Phase 5, A.6) — see the update below. The original
+decision and reasoning are preserved unchanged; ADR-012 is the record of how the gap this ADR's
+own "Revisit when" section named was actually closed.
 
 ## Context
 
@@ -38,3 +40,23 @@ first one to need it will hit this.
 A capability genuinely needs approval-gated invocation outside a conversation. The right fix is to
 make the existing gate reachable from the capability API — not to build a second one — which likely
 means extracting the interrupt/resume flow from the conversation-turn shape it is currently tied to.
+
+## Update (ADR-012, Phase 5 A.6)
+
+`data.reidentify` (PHI de-identification, ADR-011) became the first capability to need exactly
+this. Extracting the LangGraph interrupt/resume flow itself turned out not to be necessary: reading
+`governance_gate.py` directly showed it calls LangGraph's `interrupt()` on its own, with zero
+reference to `CapabilityHost` — the conversational path's approval mechanism was never reachable
+from `invoke()` in the first place, so there was nothing to extract. The actual gap was narrower
+than either this ADR or the fix considered here anticipated: the capability API had no approval
+mechanism of *any* kind, not that it shared a mechanism needing to be split.
+
+ADR-012 adds a new `ApprovalStore` port (mirroring `LifecycleStore`'s shape exactly) and a real
+Postgres-backed implementation. This is deliberately still "no second gate" in the sense this ADR's
+Decision cares about: it does not compete with or duplicate the conversational path for the *same*
+action — it is the first, and only, mechanism for a *different* entry point (direct capability
+invocation) that had none. `CapabilityHost.invoke()` still fails closed by default (an unwired host
+gets byte-for-byte the original behavior via `NullApprovalStore`); a host that wires a real
+`ApprovalStore` gains a genuine way to complete the gate instead of being permanently refused. See
+`docs/platform/adr/ADR-011-phi-deidentification-choke-point.md` and
+`shared/fabric/ports/approval.py` for the full design.

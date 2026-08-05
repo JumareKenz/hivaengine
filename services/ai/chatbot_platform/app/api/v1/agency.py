@@ -2,9 +2,10 @@
 
 import hashlib
 import logging
+import secrets
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -13,7 +14,7 @@ import jwt as pyjwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
-from sqlalchemy import desc, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,8 @@ from app.models.conversation import Conversation, Message, MessageRole
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.models.organization import ApiKey, Organization
 from app.models.support_ticket import SupportTicket, TicketPriority, TicketStatus
+from app.models.user import User
+from app.services.email_service import send_email
 from app.services.agency_analytics import (
     get_hourly_activity,
     get_intent_distribution,
@@ -55,12 +58,20 @@ from app.schemas.agency import (
     IntentItem,
     ProcessingProgress,
     QualityMetrics,
+    AgencySignupRequest,
     SupportTicketCreate,
     SupportTicketDetail,
     SupportTicketResponse,
     TopQueryItem,
+    UnifiedUploadOut,
+    UserAcceptInviteRequest,
+    UserInviteRequest,
+    UserInviteResponse,
+    UserSummary,
+    UserUpdateMeRequest,
     ValidationResult,
 )
+from app.services.orchestrator_client import list_structured_datasets
 from app.schemas.chatbot import ChatbotResponse
 from app.schemas.common import PaginatedResponse
 from app.services.slug_generator import generate_unique_slug
@@ -128,6 +139,31 @@ def _load_public_key() -> Optional[str]:
 _PUBLIC_KEY_PEM: Optional[str] = _load_public_key()
 
 
+async def _resolve_active_user_and_org(payload: dict, db: AsyncSession) -> tuple[User, Organization]:
+    """Shared by get_current_agency_user and get_current_agency_individual_user: resolves the
+    JWT's `sub` claim to an active User and its `org_id` claim to an active Organization, and
+    cross-checks the two are consistent (the user actually belongs to that org).
+
+    This is the enforcement point for member removal: DELETE /agency/users/{id} sets
+    is_active=False, and every single authenticated request re-checks that flag here — not just at
+    login/refresh — so removal takes effect on the very next API call, not just the next token
+    refresh."""
+    user_id = uuid.UUID(str(payload["sub"]))
+    org_id = uuid.UUID(str(payload["org_id"]))
+
+    user_result = await db.execute(select(User).where(User.id == user_id, User.is_active.is_(True)))
+    user = user_result.scalar_one_or_none()
+    if not user or user.org_id != org_id:
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+
+    org_result = await db.execute(select(Organization).where(Organization.id == org_id, Organization.is_active.is_(True)))
+    org = org_result.scalar_one_or_none()
+    if not org:
+        raise HTTPException(status_code=401, detail="Organization not found or inactive")
+
+    return user, org
+
+
 async def get_current_agency_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: AsyncSession = Depends(get_db)
@@ -136,14 +172,20 @@ async def get_current_agency_user(
     Validate bearer token and return organization.
 
     Auth path priority:
-    1. RS256 JWT (issued by /auth/login after Phase 3 — primary)
-    2. Legacy UUID bearer token (backward-compat until JWT_UUID_COMPAT_UNTIL)
-    3. Raw API key (issued via /organizations/{id}/api-keys — permanent)
+    1. RS256 JWT, resolved through the per-person User table (Hivadox Phase 0) — primary
+    2. Legacy UUID bearer token (backward-compat until JWT_UUID_COMPAT_UNTIL) — pre-Phase-0,
+       org-level only, no individual user
+    3. Raw API key (issued via /organizations/{id}/api-keys — permanent) — org-level only
+
+    Returns the Organization in all three paths (unchanged return type), so every existing
+    org-scoped route continues to work unmodified regardless of which of the org's users is
+    authenticated — per the explicit product decision that org_admin and org_viewer both get full
+    read access to the org's data, differing only in who can manage members/uploads.
     """
     from app.core.config import settings
     token = credentials.credentials
 
-    # --- Path 1: RS256 JWT ---
+    # --- Path 1: RS256 JWT, per-person ---
     if _PUBLIC_KEY_PEM:
         try:
             payload = pyjwt.decode(
@@ -152,20 +194,12 @@ async def get_current_agency_user(
                 algorithms=["RS256"],
                 options={"require": ["sub", "org_id", "exp"]},
             )
-            org_id_str = payload.get("org_id") or payload.get("sub")
-            org_id = uuid.UUID(org_id_str)
-            result = await db.execute(
-                select(Organization).where(
-                    Organization.id == org_id,
-                    Organization.is_active.is_(True),
-                )
-            )
-            org = result.scalar_one_or_none()
-            if org:
-                return org
-            raise HTTPException(status_code=401, detail="Organization not found or inactive")
+            _, org = await _resolve_active_user_and_org(payload, db)
+            return org
         except pyjwt.exceptions.ExpiredSignatureError:
             raise HTTPException(status_code=401, detail="Token expired")
+        except HTTPException:
+            raise
         except pyjwt.exceptions.InvalidTokenError:
             pass  # not a JWT — fall through to legacy paths
 
@@ -211,71 +245,145 @@ async def get_current_agency_user(
     raise HTTPException(status_code=401, detail="Invalid or expired token")
 
 
+async def get_current_agency_individual_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    """Same RS256 verification as get_current_agency_user's Path 1, but returns the individual
+    User row rather than the Organization — needed by the per-person endpoints (invite,
+    list/remove members, own profile). Only the primary JWT path is supported: the legacy
+    UUID-bearer and raw-API-key mechanisms predate per-person accounts and have no User to
+    resolve to."""
+    if not _PUBLIC_KEY_PEM:
+        raise HTTPException(status_code=503, detail="JWT public key not configured.")
+
+    token = credentials.credentials
+    try:
+        payload = pyjwt.decode(
+            token,
+            _PUBLIC_KEY_PEM,
+            algorithms=["RS256"],
+            options={"require": ["sub", "org_id", "exp"]},
+        )
+    except pyjwt.exceptions.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except pyjwt.exceptions.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    user, _ = await _resolve_active_user_and_org(payload, db)
+    return user
+
+
+def _issue_tokens_for(user: User, org: Organization) -> AgencyUserResponse:
+    """Shared by login / refresh / accept-invite — the one place a per-user token pair gets
+    minted, so all three stay in sync."""
+    from shared.auth.vault_transit_signer import get_vault_signer
+    signer = get_vault_signer()
+
+    access_token = signer.create_access_token(
+        user_id=str(user.id),
+        org_id=str(org.id),
+        org_role=user.role,
+        org_name=org.name,
+        state_code=org.state_code,
+        extra_roles=["phi_reidentify"] if org.can_reidentify_phi else None,
+    )
+    refresh_token = signer.create_refresh_token(user_id=str(user.id))
+
+    return AgencyUserResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        user_id=user.id,
+        display_name=user.display_name,
+        org_id=org.id,
+        org_name=org.name,
+        state_code=org.state_code,
+        role=user.role,
+        expires_in=3600,
+    )
+
+
+@router.post("/auth/signup", response_model=AgencyUserResponse, status_code=201)
+async def agency_signup(
+    data: AgencySignupRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Public, self-service: creates a brand-new Organization and its first org_admin User in one
+    transaction, then logs them straight in. This is the bootstrap path — every other way to gain
+    a User row on an org (POST /agency/users/invite) requires an existing org_admin to already
+    exist, so a genuinely new org has no other way to get its first account."""
+    existing = await db.execute(select(User).where(User.email == data.admin_email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="A user with this email already exists")
+
+    slug = await generate_unique_slug(db, Organization, data.org_name)
+    org = Organization(
+        name=data.org_name,
+        slug=slug,
+        state_code=data.state_code.upper(),
+        contact_email=data.admin_email,
+        is_active=True,
+    )
+    db.add(org)
+    await db.flush()
+
+    user = User(
+        org_id=org.id,
+        email=data.admin_email,
+        display_name=data.admin_display_name,
+        password_hash=bcrypt.hashpw(data.admin_password.encode(), bcrypt.gensalt()).decode(),
+        role="org_admin",
+        is_active=True,
+        accepted_at=datetime.now(timezone.utc),
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    await db.refresh(org)
+
+    return _issue_tokens_for(user, org)
+
+
 @router.post("/auth/login", response_model=AgencyUserResponse)
 async def agency_login(
     data: AgencyUserLogin,
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Authenticate agency user and return RS256 JWT tokens.
+    Authenticate an individual user (Hivadox Phase 0 — per-person accounts, not the org itself)
+    and return RS256 JWT tokens.
 
     Password is verified with bcrypt. Token is signed by Vault Transit
-    (private key never in process memory). org_role is embedded in the JWT
+    (private key never in process memory). The user's role is embedded in the JWT
     and read by Port 8001 to gate access to org-specific resources.
     """
-    from app.core.config import settings
-
-    # Look up org by email (+ optional state_code); most recent to handle duplicates
-    where_clauses = [Organization.contact_email == data.email]
-    if data.state_code:
-        where_clauses.append(Organization.state_code == data.state_code.upper())
-
-    result = await db.execute(
-        select(Organization)
-        .where(*where_clauses)
-        .order_by(desc(Organization.created_at))
-    )
-    org = result.scalars().first()
+    result = await db.execute(select(User).where(User.email == data.email))
+    user = result.scalars().first()
 
     # Use constant-time comparison to prevent timing oracle — fail with same
-    # message whether org is missing or password is wrong.
+    # message whether the user is missing or the password is wrong.
     # _DUMMY_HASH must be a real bcrypt hash so checkpw doesn't raise ValueError.
     _DUMMY_HASH = b"$2b$12$CpUpLUrBnG.ymRyRZicXbO4Xb0ZDRfVH//nAX5ZuuMLFBU3Ravkpm"
-    if org and org.password_hash:
+    if user and user.password_hash:
         try:
-            candidate_hash = org.password_hash.encode()
-            password_valid = bcrypt.checkpw(data.password.encode(), candidate_hash)
+            password_valid = bcrypt.checkpw(data.password.encode(), user.password_hash.encode())
         except Exception:
             password_valid = False
     else:
         bcrypt.checkpw(data.password.encode(), _DUMMY_HASH)  # timing parity
         password_valid = False
 
-    if not org or not org.is_active or not org.password_hash or not password_valid:
+    if not user or not user.is_active or not user.password_hash or not password_valid:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    # Issue RS256 JWT via Vault Transit
-    from shared.auth.vault_transit_signer import get_vault_signer
-    signer = get_vault_signer()
-
-    access_token = signer.create_access_token(
-        user_id=str(org.id),
-        org_id=str(org.id),
-        org_role=org.org_role,
-        org_name=org.name,
-        state_code=org.state_code,
+    org_result = await db.execute(
+        select(Organization).where(Organization.id == user.org_id, Organization.is_active.is_(True))
     )
-    refresh_token = signer.create_refresh_token(user_id=str(org.id))
+    org = org_result.scalar_one_or_none()
+    if not org:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    return AgencyUserResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        org_id=org.id,
-        org_name=org.name,
-        state_code=org.state_code,
-        role=org.org_role,
-        expires_in=3600,
-    )
+    return _issue_tokens_for(user, org)
 
 
 class _RefreshRequest(BaseModel):
@@ -314,38 +422,249 @@ async def agency_token_refresh(
     if payload.get("type") != "refresh":
         raise HTTPException(status_code=401, detail="Token is not a refresh token.")
 
-    # 3. Look up org
-    org_id = payload["sub"]
-    result = await db.execute(select(Organization).where(Organization.id == org_id))
-    org = result.scalars().first()
-    if not org or not org.is_active:
+    # 3. Look up the individual user (refresh tokens are per-user since Phase 0, not per-org)
+    user_id = payload["sub"]
+    result = await db.execute(select(User).where(User.id == user_id, User.is_active.is_(True)))
+    user = result.scalars().first()
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found or inactive.")
+
+    org_result = await db.execute(
+        select(Organization).where(Organization.id == user.org_id, Organization.is_active.is_(True))
+    )
+    org = org_result.scalars().first()
+    if not org:
         raise HTTPException(status_code=401, detail="Organisation not found or inactive.")
 
     # 4. Re-issue tokens via Vault Transit signer
     try:
-        from shared.auth.vault_transit_signer import get_vault_signer
-        signer = get_vault_signer()
+        return _issue_tokens_for(user, org)
     except RuntimeError:
         raise HTTPException(status_code=503, detail="Token signing service not available.")
 
-    new_access_token = signer.create_access_token(
-        user_id=str(org.id),
-        org_id=str(org.id),
-        org_role=org.org_role,
-        org_name=org.name,
-        state_code=org.state_code,
-    )
-    new_refresh_token = signer.create_refresh_token(user_id=str(org.id))
 
-    return AgencyUserResponse(
-        access_token=new_access_token,
-        refresh_token=new_refresh_token,
+# ---------------------------------------------------------------------------
+# Per-person accounts (Hivadox Phase 0) — invite, accept, list, remove, self-profile
+# ---------------------------------------------------------------------------
+
+@router.post("/users/invite", response_model=UserInviteResponse, status_code=201)
+async def invite_user(
+    data: UserInviteRequest,
+    current_user: User = Depends(get_current_agency_individual_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """org_admin-only: create an inactive User row and email an accept-invite link via Resend.
+    The invitee sets their own password on accept; nothing here ever handles a plaintext password
+    for anyone but the invitee themselves."""
+    if current_user.role != "org_admin":
+        raise HTTPException(status_code=403, detail="Only org_admin can invite team members")
+
+    org_result = await db.execute(select(Organization).where(Organization.id == current_user.org_id))
+    org = org_result.scalar_one()
+
+    seat_count = (await db.execute(
+        select(func.count(User.id)).where(User.org_id == org.id)
+    )).scalar() or 0
+    if seat_count >= org.max_users:
+        raise HTTPException(status_code=429, detail=f"User seat quota exceeded. Maximum: {org.max_users}")
+
+    existing = await db.execute(select(User).where(User.email == data.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="A user with this email already exists")
+
+    raw_token = secrets.token_urlsafe(32)
+    invite_expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+
+    new_user = User(
         org_id=org.id,
-        org_name=org.name,
-        state_code=org.state_code,
-        role=org.org_role,
-        expires_in=3600,
+        email=data.email,
+        display_name=data.display_name,
+        role=data.role,
+        is_active=False,
+        invited_by=current_user.id,
+        invite_token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+        invite_expires_at=invite_expires_at,
+        invited_at=datetime.now(timezone.utc),
     )
+    db.add(new_user)
+    await db.commit()
+    await db.refresh(new_user)
+
+    accept_url = f"{settings.FRONTEND_BASE_URL}/accept-invite?token={raw_token}"
+    await send_email(
+        to=data.email,
+        subject=f"You've been invited to join {org.name} on Hivadox",
+        html=(
+            f"<p>{current_user.display_name or current_user.email} invited you to join "
+            f"<b>{org.name}</b> on Hivadox.</p>"
+            f'<p><a href="{accept_url}">Accept your invite</a> (expires in 7 days)</p>'
+        ),
+    )
+
+    return UserInviteResponse(
+        user_id=new_user.id, email=new_user.email, role=new_user.role, invite_expires_at=invite_expires_at
+    )
+
+
+@router.post("/users/accept-invite", response_model=AgencyUserResponse)
+async def accept_invite(
+    data: UserAcceptInviteRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Public (no auth) — redeems a raw invite token, sets the invitee's password, activates the
+    account, and logs them straight in (same response shape as /auth/login)."""
+    token_hash = hashlib.sha256(data.token.encode()).hexdigest()
+    result = await db.execute(select(User).where(User.invite_token_hash == token_hash))
+    user = result.scalar_one_or_none()
+
+    if (
+        not user
+        or user.is_active
+        or not user.invite_expires_at
+        or user.invite_expires_at < datetime.now(timezone.utc)
+    ):
+        raise HTTPException(status_code=400, detail="Invite link is invalid or has expired")
+
+    user.password_hash = bcrypt.hashpw(data.password.encode(), bcrypt.gensalt()).decode()
+    user.is_active = True
+    user.accepted_at = datetime.now(timezone.utc)
+    user.invite_token_hash = None
+    user.invite_expires_at = None
+    await db.commit()
+    await db.refresh(user)
+
+    org_result = await db.execute(select(Organization).where(Organization.id == user.org_id))
+    org = org_result.scalar_one()
+
+    return _issue_tokens_for(user, org)
+
+
+@router.get("/users", response_model=List[UserSummary])
+async def list_users(
+    current_user: User = Depends(get_current_agency_individual_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Any authenticated member can list their org's team — matches the product decision that
+    org_viewer gets full read visibility, differing from org_admin only in management rights."""
+    result = await db.execute(
+        select(User).where(User.org_id == current_user.org_id).order_by(User.created_at)
+    )
+    return [UserSummary.model_validate(u, from_attributes=True) for u in result.scalars().all()]
+
+
+@router.delete("/users/{user_id}", status_code=204)
+async def remove_user(
+    user_id: uuid.UUID,
+    current_user: User = Depends(get_current_agency_individual_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """org_admin-only. Sets is_active=False — enforced on every subsequent request by
+    _resolve_active_user_and_org, so this takes effect on the removed user's very next API call,
+    not just their next login/refresh. Disclosed, real limitation: a still-valid access token
+    issued before removal is only re-checked when its bearer makes a NEW request; there is no
+    server-side token revocation store in this stack, so a request already "in flight" at the
+    instant of removal is not retroactively interrupted."""
+    if current_user.role != "org_admin":
+        raise HTTPException(status_code=403, detail="Only org_admin can remove team members")
+    if user_id == current_user.id:
+        raise HTTPException(status_code=400, detail="Cannot remove your own account")
+
+    result = await db.execute(
+        select(User).where(User.id == user_id, User.org_id == current_user.org_id)
+    )
+    target = result.scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    target.is_active = False
+    await db.commit()
+    return None
+
+
+@router.patch("/users/me", response_model=UserSummary)
+async def update_me(
+    data: UserUpdateMeRequest,
+    current_user: User = Depends(get_current_agency_individual_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Any authenticated user, own row only — display name and/or password."""
+    if data.display_name is not None:
+        current_user.display_name = data.display_name
+    if data.password is not None:
+        current_user.password_hash = bcrypt.hashpw(data.password.encode(), bcrypt.gensalt()).decode()
+    current_user.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(current_user)
+    return UserSummary.model_validate(current_user, from_attributes=True)
+
+
+# ---------------------------------------------------------------------------
+# GET /agency/uploads — unified Upload Manager (Hivadox Phase 1)
+# ---------------------------------------------------------------------------
+
+_STRUCTURED_STATUS_MAP = {
+    "pending_confirmation": "processing",
+    "ingesting": "processing",
+    "ready": "ready",
+    "failed": "failed",
+}
+_DOCUMENT_STATUS_MAP = {
+    "pending": "processing",
+    "processing": "processing",
+    "ready": "ready",
+    "failed": "failed",
+    "indexing_partial": "partial",
+}
+
+
+@router.get("/uploads", response_model=List[UnifiedUploadOut])
+async def list_uploads(
+    org: Organization = Depends(get_current_agency_user),
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db),
+):
+    """Aggregates the two genuinely separate upload backends into one view: structured datasets
+    (CSV/XLSX/XML, owned by the orchestrator) and RAG documents (PDF/DOCX/TXT, owned by this
+    service) — confirmed via research these are cleanly complementary, not overlapping, but had no
+    single surface to view together before this. Forwards the caller's own bearer token to the
+    orchestrator rather than a separate service credential — see
+    app/services/orchestrator_client.py's docstring for why that's safe."""
+    doc_rows = (await db.execute(
+        select(Document)
+        .join(Chatbot, Chatbot.id == Document.chatbot_id)
+        .where(Chatbot.organization_id == org.id)
+        .order_by(Document.created_at.desc())
+    )).scalars().all()
+
+    document_uploads = [
+        UnifiedUploadOut(
+            upload_id=str(d.id),
+            filename=d.filename,
+            upload_type="document",
+            status=_DOCUMENT_STATUS_MAP.get(d.status.value, d.status.value),
+            chunk_count=d.chunk_count,
+            created_at=d.created_at,
+        )
+        for d in doc_rows
+    ]
+
+    structured_datasets = await list_structured_datasets(credentials.credentials)
+    structured_uploads = [
+        UnifiedUploadOut(
+            upload_id=d.dataset_id,
+            filename=d.source_filename,
+            upload_type="structured",
+            status=_STRUCTURED_STATUS_MAP.get(d.status, d.status),
+            report_type=d.report_type,
+            row_count=d.row_count,
+            created_at=d.created_at,
+        )
+        for d in structured_datasets
+    ]
+
+    combined = document_uploads + structured_uploads
+    combined.sort(key=lambda u: u.created_at, reverse=True)
+    return combined
 
 
 @router.post("/chatbots/create", response_model=AgencyChatbotResponse, status_code=201)

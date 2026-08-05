@@ -139,6 +139,24 @@ def register_connector_capabilities(
                 "documentation": "docs/platform/PHASE2.md §6 (Phase 2C — Knowledge Intelligence)",
             },
         ),
+        (
+            "tabular",
+            {
+                "name": "data.query_uploads",
+                "title": "Query an uploaded dataset",
+                "description": (
+                    "Answer a natural-language question against a specific structured dataset "
+                    "uploaded via POST /api/v2/data/uploads (Phase B). Pass the dataset's id as "
+                    "connection_id. Kept separate from data.query — an uploaded spreadsheet and "
+                    "the tenant's live connected database are not silently federated."
+                ),
+                "category": "data",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["analytics"],
+                "documentation": "docs/platform/adr/ADR-011-phi-deidentification-choke-point.md",
+            },
+        ),
     ]
 
     for connector_type, descriptor_kwargs in specs:
@@ -288,6 +306,22 @@ def register_schema_capabilities(
                 "domain": CapabilityDomain.KNOWLEDGE_INTELLIGENCE,
                 "supported_healthcare_domains": ["clinical_knowledge_management"],
                 "documentation": "docs/platform/PHASE2.md §6 (Phase 2C — Knowledge Intelligence)",
+            },
+        ),
+        (
+            "tabular",
+            {
+                "name": "data.schema_uploads",
+                "title": "Describe an uploaded dataset's schema",
+                "description": (
+                    "Column names, inferred types, and PHI classification for a specific uploaded "
+                    "dataset. Pass the dataset's id as connection_id."
+                ),
+                "category": "data",
+                "stability": Stability.EXPERIMENTAL,
+                "domain": CapabilityDomain.DATA_INTELLIGENCE,
+                "supported_healthcare_domains": ["analytics"],
+                "documentation": "docs/platform/adr/ADR-011-phi-deidentification-choke-point.md",
             },
         ),
     ]
@@ -477,6 +511,65 @@ def register_compliance_capabilities(capabilities: CapabilityRegistry) -> None:
         capabilities.register(capability)
 
 
+def register_phi_classification(capabilities: CapabilityRegistry, connectors: ConnectorRegistry) -> None:
+    """`data.suggest_phi_classification` / `data.confirm_phi_classification` (ADR-011,
+    app/fabric/phi_classification.py). Takes the same `ConnectorRegistry` instance every
+    connector-backed capability shares — `suggest`'s schema introspection reuses whichever
+    connector a tenant's connection already resolves to, not a second one."""
+    from app.fabric.phi_classification import build_capabilities as build_phi_classification_capabilities
+
+    for capability in build_phi_classification_capabilities(connectors):
+        capabilities.register(capability)
+
+
+def register_phi_reidentify(capabilities: CapabilityRegistry) -> None:
+    """`data.reidentify` (ADR-011, ADR-012, app/fabric/phi_reidentify.py) — no upstream, no
+    injected connector: it reads only `phi_token_vault`, this host's own database. Registered
+    separately from `register_phi_classification` because it needs no `ConnectorRegistry` at all,
+    matching `register_executive_capabilities`'s "no upstream" posture rather than the
+    connector-dependent one."""
+    from app.fabric.phi_reidentify import build_capabilities as build_phi_reidentify_capabilities
+
+    for capability in build_phi_reidentify_capabilities():
+        capabilities.register(capability)
+
+
+def register_structured_dataset_correction(capabilities: CapabilityRegistry) -> None:
+    """`data.correct_upload_classification` (ADR-011 fast-follow,
+    app/fabric/structured_dataset_correction.py) — no upstream, no injected connector: reads/writes
+    only `structured_datasets`/`structured_dataset_columns`/`structured_dataset_rows`, this host's
+    own database. Registered separately for the same reason `register_phi_reidentify` is."""
+    from app.fabric.structured_dataset_correction import (
+        build_capabilities as build_structured_dataset_correction_capabilities,
+    )
+
+    for capability in build_structured_dataset_correction_capabilities():
+        capabilities.register(capability)
+
+
+def register_insight_capabilities(capabilities: CapabilityRegistry) -> None:
+    """`data.list_uploads` + `insight.*` (Hivadox Phase 2, app/fabric/insight.py) — no upstream:
+    `data.list_uploads` and `insight.generate_findings` read only this host's own database,
+    `insight.prioritize_findings` is pure computation, `insight.executive_summary` calls only the
+    in-process model router. Same "no upstream at all" posture as
+    `register_executive_capabilities`."""
+    from app.fabric.insight import build_capabilities as build_insight_capabilities
+
+    for capability in build_insight_capabilities():
+        capabilities.register(capability)
+
+
+def register_user_erasure(capabilities: CapabilityRegistry) -> None:
+    """`data.erase_user` (ADR-013, app/fabric/user_erasure.py) — no upstream, no injected
+    connector: deletes/tombstones only this host's own database (conversations, messages,
+    memories, checkpointer tables, audit_events). Registered separately for the same reason
+    `register_phi_reidentify` is."""
+    from app.fabric.user_erasure import build_capabilities as build_user_erasure_capabilities
+
+    for capability in build_user_erasure_capabilities():
+        capabilities.register(capability)
+
+
 def build_capability_registry(connectors: ConnectorRegistry | None = None) -> CapabilityRegistry:
     """Assembles the full catalogue this host serves.
 
@@ -484,12 +577,18 @@ def build_capability_registry(connectors: ConnectorRegistry | None = None) -> Ca
     starting and serving its own capabilities. The failure is logged with the entry point named.
     """
     registry = CapabilityRegistry()
-    register_connector_capabilities(registry, connectors or build_default_connector_registry())
+    resolved_connectors = connectors or build_default_connector_registry()
+    register_connector_capabilities(registry, resolved_connectors)
     register_cross_service_capabilities(registry)
     register_executive_capabilities(registry)
     register_clinical_intelligence(registry)
     register_collaboration_capabilities(registry)
     register_compliance_capabilities(registry)
+    register_phi_classification(registry, resolved_connectors)
+    register_phi_reidentify(registry)
+    register_structured_dataset_correction(registry)
+    register_user_erasure(registry)
+    register_insight_capabilities(registry)
     discover_capabilities(registry)
 
     # Phase 1.5 built dependency validation but nothing called it: every capability up to Phase 2

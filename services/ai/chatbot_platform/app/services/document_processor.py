@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.core.database import async_session
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.services.embedding_service import embed_texts
+from app.services.validation_service import redact_pii
 
 logger = logging.getLogger(__name__)
 
@@ -182,21 +183,32 @@ def extract_text_from_html(content: bytes) -> Tuple[str, int]:
 
 
 def extract_text(content: bytes, content_type: str) -> Tuple[str, int]:
+    """The single dispatcher both real ingestion pipelines call as their first step
+    (app/services/document_processor.py::process_document and
+    app/tasks/document_tasks.py::process_document_task both call this before chunking/embedding) —
+    redacting here, once, protects every downstream consumer (DocumentChunk.chunk_text, the Qdrant
+    embeddings, the extracted `full_text`) without needing to touch either pipeline separately.
+    Unlike message redaction (conversation_manager.save_message, which only redacts at the storage
+    boundary because the live LLM call needs the raw value first), there's no equivalent "use it
+    live once, then store redacted" step for documents — the extracted text IS what gets searched
+    forever after upload, so redaction has to happen at extraction, before chunking/embedding, not
+    after."""
     fmt = SUPPORTED_TYPES.get(content_type)
     if fmt == "pdf":
-        return extract_text_from_pdf(content)
+        raw_text, page_count = extract_text_from_pdf(content)
     elif fmt == "docx":
-        return extract_text_from_docx(content)
+        raw_text, page_count = extract_text_from_docx(content)
     elif fmt in ("txt", "csv"):
-        return extract_text_from_txt(content)
+        raw_text, page_count = extract_text_from_txt(content)
     elif fmt == "html":
-        return extract_text_from_html(content)
+        raw_text, page_count = extract_text_from_html(content)
     elif fmt == "xlsx":
-        return extract_text_from_xlsx(content)
+        raw_text, page_count = extract_text_from_xlsx(content)
     elif fmt == "pptx":
-        return extract_text_from_pptx(content)
+        raw_text, page_count = extract_text_from_pptx(content)
     else:
         raise ValueError(f"Unsupported content type: {content_type}")
+    return redact_pii(raw_text), page_count
 
 
 # ---------------------------------------------------------------------------

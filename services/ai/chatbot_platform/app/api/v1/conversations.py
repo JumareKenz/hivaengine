@@ -3,7 +3,7 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -103,3 +103,26 @@ async def rate_conversation(
     conv.satisfaction_rating = data.rating
     await db.commit()
     return {"status": "ok", "rating": data.rating}
+
+
+@router.delete("/erase", status_code=200)
+async def erase_user_conversations(
+    chatbot_id: uuid.UUID,
+    external_user_id: str = Query(..., min_length=1),
+    org: Organization = Depends(get_current_org),
+    db: AsyncSession = Depends(get_db),
+):
+    """GDPR Art. 17 / NDPA right-to-erasure for one end-user's chat history under this chatbot.
+
+    Messages cascade at the DB level (FK ondelete=CASCADE on messages.conversation_id) — deleting
+    the conversations is the whole operation."""
+    await _get_org_chatbot(chatbot_id, org, db)
+
+    result = await db.execute(
+        delete(Conversation).where(
+            Conversation.chatbot_id == chatbot_id,
+            Conversation.external_user_id == external_user_id,
+        )
+    )
+    await db.commit()
+    return {"status": "ok", "conversations_deleted": result.rowcount}

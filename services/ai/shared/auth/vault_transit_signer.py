@@ -126,6 +126,7 @@ class VaultTransitSigner:
         org_name: str = "",
         state_code: Optional[str] = None,
         extra_claims: Optional[Dict[str, Any]] = None,
+        extra_roles: Optional[list] = None,
         expires_delta: Optional[timedelta] = None,
     ) -> str:
         """
@@ -133,6 +134,12 @@ class VaultTransitSigner:
 
         Claims follow the shared/auth convention so JWTProvider.decode_token()
         can parse them on Port 8001 without modification.
+
+        `extra_roles` appends additional entries to the `roles` claim alongside `org_role` (e.g.
+        "phi_reidentify" — a narrower grant than org_admin, see
+        chatbot_platform/app/models/organization.py's `can_reidentify_phi`) — kept separate from
+        `extra_claims` because that dict only fills in keys not already present in `payload`, and
+        `roles` always is.
         """
         now = datetime.now(timezone.utc)
         exp = now + (
@@ -151,7 +158,7 @@ class VaultTransitSigner:
             "org_role": org_role,
             "org_name": org_name,
             # shared/auth TokenData fields
-            "roles": [org_role],
+            "roles": [org_role] + (extra_roles or []),
         }
         if state_code:
             payload["state_code"] = state_code.upper()

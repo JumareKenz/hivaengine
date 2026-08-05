@@ -47,6 +47,19 @@ EXPECTED_DOMAIN_BY_NAME = {
     "reporting.render": CapabilityDomain.REPORTING_ANALYTICS,
     "compliance.access_report": CapabilityDomain.COMPLIANCE_INTELLIGENCE,
     "compliance.verify_audit_integrity": CapabilityDomain.COMPLIANCE_INTELLIGENCE,
+    "data.correct_upload_classification": CapabilityDomain.DATA_INTELLIGENCE,
+    "data.suggest_phi_classification": CapabilityDomain.DATA_INTELLIGENCE,
+    "data.confirm_phi_classification": CapabilityDomain.DATA_INTELLIGENCE,
+    "data.reidentify": CapabilityDomain.DATA_INTELLIGENCE,
+    "data.erase_user": CapabilityDomain.DATA_INTELLIGENCE,
+    "data.query_uploads": CapabilityDomain.DATA_INTELLIGENCE,
+    "data.schema_uploads": CapabilityDomain.DATA_INTELLIGENCE,
+    "data.list_uploads": CapabilityDomain.DATA_INTELLIGENCE,
+    "insight.generate_findings": CapabilityDomain.REPORTING_ANALYTICS,
+    "insight.prioritize_findings": CapabilityDomain.REPORTING_ANALYTICS,
+    "insight.executive_summary": CapabilityDomain.REPORTING_ANALYTICS,
+    "insight.compare_periods": CapabilityDomain.REPORTING_ANALYTICS,
+    "insight.correlate_datasets": CapabilityDomain.REPORTING_ANALYTICS,
 }
 
 

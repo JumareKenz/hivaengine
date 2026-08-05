@@ -166,7 +166,7 @@ class FhirConnector:
                     {"role": "system", "content": _PLAN_SYSTEM_PROMPT.format(entities=json.dumps(entities_json))},
                     {"role": "user", "content": natural_language_query},
                 ],
-                task=TaskType.REASONING,
+                task=TaskType.EXTRACTION,
                 temperature=0.0,
             )
             plan = json.loads(plan_raw)

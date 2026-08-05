@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import Conversation, Message, MessageRole
+from app.services.validation_service import redact_pii
 
 
 async def get_or_create_conversation(
@@ -54,11 +55,20 @@ async def save_message(
     prompt_tokens: Optional[int] = None,
     completion_tokens: Optional[int] = None,
 ) -> Message:
-    """Save a message and increment conversation counter."""
+    """Save a message and increment conversation counter.
+
+    `content` is redacted (email/phone/NIN-BVN/credit-card/IP patterns — see
+    validation_service.redact_pii) before it's ever written to `messages.content`, which has no
+    PHI protection of its own otherwise. This is the only place a Message row is constructed
+    anywhere in this service (confirmed — the sole real call site), so this is the whole
+    integration; nothing upstream needs to know redaction happens here. Deliberately redacts only
+    at this storage boundary, not before: the caller's own RAG/LLM pipeline for the *current* turn
+    already ran on the real `content` before calling this — only what gets persisted (and therefore
+    only what a later `get_recent_messages()` history read sees) is the redacted version."""
     msg = Message(
         conversation_id=conversation_id,
         role=role,
-        content=content,
+        content=redact_pii(content),
         confidence_level=confidence_level,
         confidence_score=confidence_score,
         is_grounded=is_grounded,

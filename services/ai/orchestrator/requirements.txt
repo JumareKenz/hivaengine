@@ -2,11 +2,18 @@
 # Python 3.12 (matches admin_chat/chatbot_platform venvs)
 
 fastapi>=0.109.0
+python-multipart>=0.0.6  # Phase B: multipart/form-data for POST /api/v2/data/uploads (File/Form)
 uvicorn[standard]>=0.27.0
 pydantic>=2.5.0
 pydantic-settings>=2.1.0
 httpx>=0.26.0
 python-dotenv>=1.0.0
+
+# Hivadox Upload Manager (Phase 1): XLSX/XML alongside CSV in POST /api/v2/data/uploads.
+openpyxl>=3.1.0
+# XML parsed via defusedxml, not stdlib xml.etree — untrusted uploaded XML through the stdlib
+# parser is a real XXE risk; defusedxml disables external entity resolution by default.
+defusedxml>=0.7.1
 
 # Agent orchestration — not installed anywhere else in the repo (verified: only named in an
 # orphaned top-level requirements.txt, no site-packages copy exists). Fresh install here.
@@ -44,6 +51,11 @@ nats-py>=2.6.0
 opentelemetry-sdk>=1.24.0
 opentelemetry-instrumentation-fastapi>=0.45b0
 opentelemetry-exporter-otlp-proto-http>=1.24.0
+
+# Vault Transit-backed PHI key wrapping (app/core/phi_crypto.py, ADR-011). Same version floor
+# admin_chat already pins for its own AppRole-authenticated Vault access
+# (shared/auth/vault_transit_signer.py) — real Vault is already running in this environment.
+hvac>=2.3.0
 
 # Test
 pytest>=8.0.0

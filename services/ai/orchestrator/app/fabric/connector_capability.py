@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.tools.connectors.base import Connector, ConnectorContext, ConnectorQueryResult
+from app.tools.connectors.phi_redacting import PhiRedactingConnector
 from shared.fabric.contracts import (
     CapabilityContext,
     CapabilityDescriptor,
@@ -103,6 +104,11 @@ class ConnectorCapability:
                 mutating=False,  # this adapter exposes `query` only; mutations go through the
                 # governance gate via the connector's plan_mutation/execute_mutation pair
                 requires_approval=False,
+                # ADR-011: derived from whether `connector` is actually a `PhiRedactingConnector`,
+                # not hand-listed per capability name — the two can never drift, because this IS
+                # the same wrapping decision `build_default_connector_registry()` made, read back
+                # rather than duplicated.
+                requires_phi_access=isinstance(connector, PhiRedactingConnector),
             ),
             tags=tags or [connector.connector_type],
             owner="hiva-orchestrator",

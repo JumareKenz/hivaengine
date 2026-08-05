@@ -22,6 +22,12 @@ class FakeUpstream(ExportUpstream):
             raise self._error
         return self._content
 
+    async def export_docx(self, **kwargs: Any) -> bytes:
+        self.calls.append({"kind": "docx", **kwargs})
+        if self._error is not None:
+            raise self._error
+        return self._content
+
     async def probe_health(self) -> tuple[bool, str]:
         return True, "fake upstream"
 

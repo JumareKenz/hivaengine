@@ -17,7 +17,9 @@ from shared.llm.client import (
     LLMUsage,
     ProviderSpec,
     SharedLLMClient,
+    default_fast_providers,
     default_providers,
+    get_shared_fast_llm_client,
     get_shared_llm_client,
 )
 from shared.llm.errors import LLMError, LLMRateLimitError, LLMTimeoutError
@@ -28,7 +30,9 @@ __all__ = [
     "LLMResponse",
     "LLMUsage",
     "default_providers",
+    "default_fast_providers",
     "get_shared_llm_client",
+    "get_shared_fast_llm_client",
     "LLMError",
     "LLMRateLimitError",
     "LLMTimeoutError",

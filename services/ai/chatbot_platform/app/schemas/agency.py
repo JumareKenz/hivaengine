@@ -18,6 +18,15 @@ class DocumentCategory(str, Enum):
     OTHER = "other"
 
 
+class AgencySignupRequest(BaseModel):
+    """Self-service: creates a brand-new Organization and its first org_admin User atomically."""
+    org_name: str = Field(..., min_length=2, max_length=255)
+    state_code: str = Field(..., min_length=2, max_length=20)
+    admin_email: str = Field(..., min_length=5, max_length=255)
+    admin_password: str = Field(..., min_length=8)
+    admin_display_name: str = Field(..., min_length=1, max_length=255)
+
+
 class AgencyUserLogin(BaseModel):
     """Agency user login request."""
     email: str = Field(..., min_length=5, max_length=255)
@@ -29,11 +38,71 @@ class AgencyUserResponse(BaseModel):
     """Agency user login response."""
     access_token: str
     refresh_token: str
+    user_id: UUID
+    display_name: str
     org_id: UUID
     org_name: str
     state_code: str
     role: str
     expires_in: int = 3600
+
+
+class UserInviteRequest(BaseModel):
+    """org_admin-only: invite a new team member by email."""
+    email: str = Field(..., min_length=5, max_length=255)
+    display_name: str = Field(..., min_length=1, max_length=255)
+    role: str = Field("org_viewer", description="org_admin | org_viewer")
+
+    @field_validator("role")
+    @classmethod
+    def _valid_role(cls, v: str) -> str:
+        if v not in ("org_admin", "org_viewer"):
+            raise ValueError("role must be 'org_admin' or 'org_viewer'")
+        return v
+
+
+class UserInviteResponse(BaseModel):
+    user_id: UUID
+    email: str
+    role: str
+    invite_expires_at: datetime
+
+
+class UserAcceptInviteRequest(BaseModel):
+    token: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=8)
+
+
+class UserSummary(BaseModel):
+    id: UUID
+    email: str
+    display_name: str
+    role: str
+    is_active: bool
+    invited_at: Optional[datetime] = None
+    accepted_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class UserUpdateMeRequest(BaseModel):
+    display_name: Optional[str] = Field(None, min_length=1, max_length=255)
+    password: Optional[str] = Field(None, min_length=8)
+
+
+class UnifiedUploadOut(BaseModel):
+    """One row in the unified Upload Manager view — normalizes across the two genuinely separate
+    backend upload systems (structured datasets on the orchestrator, RAG documents on this
+    service) rather than pretending they're one system. `status` is normalized to
+    processing|ready|failed|partial across both; `upload_type` tells the frontend which detail
+    fields (row_count vs chunk_count) apply."""
+    upload_id: str
+    filename: str
+    upload_type: str  # "structured" | "document"
+    status: str
+    report_type: Optional[str] = None
+    row_count: Optional[int] = None
+    chunk_count: Optional[int] = None
+    created_at: datetime
 
 
 class ChatbotTemplate(str, Enum):

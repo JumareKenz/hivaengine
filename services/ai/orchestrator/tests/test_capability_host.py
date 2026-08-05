@@ -166,7 +166,63 @@ class FakeLifecycleStore:
         )
 
 
-def build(capability=None, *, audit=None, events=None, descriptor=None, lifecycle=None, extra=()):
+class FakeApprovalStore:
+    """In-memory ApprovalStore — the same role FakeLifecycleStore plays for LifecycleStore. Unlike
+    NullApprovalStore (which returns None / raises "not supported"), this genuinely persists, so
+    tests here exercise the real pending -> decide -> execute state machine, just without Postgres."""
+
+    def __init__(self) -> None:
+        self.records: dict[str, dict] = {}
+        self._next_id = 1
+
+    async def create_pending(self, *, tenant_id, capability_name, capability_version, payload,
+                              connection_id, requested_by, correlation_id):
+        from datetime import datetime, timezone
+
+        from shared.fabric.ports import ApprovalRecord
+
+        approval_id = f"appr-{self._next_id}"
+        self._next_id += 1
+        record = {
+            "approval_id": approval_id, "tenant_id": tenant_id, "capability_name": capability_name,
+            "capability_version": capability_version, "payload": payload, "connection_id": connection_id,
+            "requested_by": requested_by, "correlation_id": correlation_id, "status": "pending",
+            "decided_by": None, "decided_at": None, "reason": None,
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.records[approval_id] = record
+        return ApprovalRecord(**record)
+
+    async def get(self, approval_id: str):
+        from shared.fabric.ports import ApprovalRecord
+
+        record = self.records.get(approval_id)
+        return ApprovalRecord(**record) if record else None
+
+    async def decide(self, approval_id, *, approved, decided_by, reason):
+        from datetime import datetime, timezone
+
+        from shared.fabric.ports import ApprovalRecord
+
+        record = self.records.get(approval_id)
+        if record is None:
+            raise ValueError(f"No approval record {approval_id!r}.")
+        if record["status"] != "pending":
+            raise ValueError(f"Approval {approval_id!r} is already {record['status']!r}; it cannot be decided again.")
+        record["status"] = "approved" if approved else "rejected"
+        record["decided_by"] = decided_by
+        record["decided_at"] = datetime.now(timezone.utc)
+        record["reason"] = reason
+        return ApprovalRecord(**record)
+
+    async def mark_executed(self, approval_id: str) -> None:
+        record = self.records.get(approval_id)
+        if record is None or record["status"] != "approved":
+            raise ValueError(f"Approval {approval_id!r} cannot be marked executed from its current state.")
+        record["status"] = "executed"
+
+
+def build(capability=None, *, audit=None, events=None, descriptor=None, lifecycle=None, approvals=None, extra=()):
     capability = capability or EchoCapability()
     if descriptor is not None:
         capability.descriptor = descriptor
@@ -176,7 +232,9 @@ def build(capability=None, *, audit=None, events=None, descriptor=None, lifecycl
         registry.register(extra_capability)
     audit = audit if audit is not None else FakeAuditSink()
     events = events if events is not None else FakeEventPublisher()
-    host = CapabilityHost(registry=registry, audit_sink=audit, events=events, lifecycle=lifecycle)
+    host = CapabilityHost(
+        registry=registry, audit_sink=audit, events=events, lifecycle=lifecycle, approvals=approvals
+    )
     return host, capability, audit, events
 
 
@@ -271,6 +329,142 @@ class TestApprovalGate:
             await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
 
 
+class TestCapabilityApiNativeApproval:
+    """A.6: the new half of the gate — a real `ApprovalStore` wired in lets a capability-API caller
+    actually complete an approval-gated invocation, instead of being permanently refused. Uses
+    FakeApprovalStore (an in-memory Protocol implementation), matching FakeLifecycleStore's role —
+    the real Postgres-backed PostgresApprovalStore is covered separately against a live database
+    (tests/test_capability_approval_flow.py)."""
+
+    @pytest.mark.asyncio
+    async def test_first_invoke_creates_a_pending_approval_and_names_it(self, ctx):
+        approvals = FakeApprovalStore()
+        host, capability, _, _ = build(
+            descriptor=_descriptor(requires_approval=True, mutating=True), approvals=approvals
+        )
+
+        with pytest.raises(ApprovalRequired) as exc:
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert capability.received == []
+        approval_id = exc.value.details["approval_id"]
+        assert approval_id in exc.value.message
+        assert approvals.records[approval_id]["status"] == "pending"
+        assert approvals.records[approval_id]["payload"] == {"message": "x", "times": 1}
+        assert approvals.records[approval_id]["requested_by"] == ctx.user_id
+
+    @pytest.mark.asyncio
+    async def test_approve_then_execute_runs_for_real_under_original_requester(self, ctx):
+        approvals = FakeApprovalStore()
+        host, capability, audit, _ = build(
+            descriptor=_descriptor(requires_approval=True, mutating=True), approvals=approvals
+        )
+
+        with pytest.raises(ApprovalRequired) as exc:
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+        approval_id = exc.value.details["approval_id"]
+
+        record = await host.decide_approval(approval_id, ctx, approved=True, reason="looks fine")
+        assert record.status == "approved"
+        assert record.decided_by == ctx.user_id
+
+        result = await host.execute_approved(approval_id, ctx)
+        assert result.success is True
+        assert capability.received[0].payload == {"message": "x", "times": 1}
+        assert approvals.records[approval_id]["status"] == "executed"
+        # Audit rows exist for the execution (invoked/succeeded), attributed to the original
+        # requester — no rows were written for the earlier refused attempt.
+        assert audit.actions == ["capability.invoked", "capability.succeeded"]
+        assert audit.records[0].actor_id == ctx.user_id
+
+    @pytest.mark.asyncio
+    async def test_reject_leaves_it_unexecutable(self, ctx):
+        approvals = FakeApprovalStore()
+        host, capability, _, _ = build(
+            descriptor=_descriptor(requires_approval=True, mutating=True), approvals=approvals
+        )
+
+        with pytest.raises(ApprovalRequired) as exc:
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+        approval_id = exc.value.details["approval_id"]
+
+        record = await host.decide_approval(approval_id, ctx, approved=False, reason="not today")
+        assert record.status == "rejected"
+
+        with pytest.raises(InvalidCapabilityInput):
+            await host.execute_approved(approval_id, ctx)
+        assert capability.received == []
+
+    @pytest.mark.asyncio
+    async def test_deciding_twice_is_refused(self, ctx):
+        approvals = FakeApprovalStore()
+        host, _, _, _ = build(descriptor=_descriptor(requires_approval=True, mutating=True), approvals=approvals)
+
+        with pytest.raises(ApprovalRequired) as exc:
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+        approval_id = exc.value.details["approval_id"]
+
+        await host.decide_approval(approval_id, ctx, approved=True, reason=None)
+        with pytest.raises(InvalidCapabilityInput):
+            await host.decide_approval(approval_id, ctx, approved=True, reason=None)
+
+    @pytest.mark.asyncio
+    async def test_unknown_approval_id_is_not_found(self, ctx):
+        approvals = FakeApprovalStore()
+        host, _, _, _ = build(descriptor=_descriptor(requires_approval=True), approvals=approvals)
+
+        from shared.fabric.contracts import CapabilityNotFound
+
+        with pytest.raises(CapabilityNotFound):
+            await host.decide_approval("nonexistent", ctx, approved=True, reason=None)
+        with pytest.raises(CapabilityNotFound):
+            await host.execute_approved("nonexistent", ctx)
+
+    @pytest.mark.asyncio
+    async def test_another_tenants_approval_is_not_found_not_leaked(self, ctx):
+        approvals = FakeApprovalStore()
+        host, _, _, _ = build(descriptor=_descriptor(requires_approval=True, mutating=True), approvals=approvals)
+
+        with pytest.raises(ApprovalRequired) as exc:
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+        approval_id = exc.value.details["approval_id"]
+
+        from shared.fabric.contracts import CapabilityNotFound
+
+        other_tenant_ctx = CapabilityContext(tenant_id="org-other", user_id="user-2", roles=["org_admin"])
+        with pytest.raises(CapabilityNotFound):
+            await host.decide_approval(approval_id, other_tenant_ctx, approved=True, reason=None)
+
+    @pytest.mark.asyncio
+    async def test_decider_needs_the_capabilitys_required_roles(self, ctx):
+        approvals = FakeApprovalStore()
+        host, _, _, _ = build(
+            descriptor=_descriptor(requires_approval=True, mutating=True, required_roles=["org_admin"]),
+            approvals=approvals,
+        )
+
+        with pytest.raises(ApprovalRequired) as exc:
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+        approval_id = exc.value.details["approval_id"]
+
+        viewer_ctx = CapabilityContext(tenant_id="org-1", user_id="viewer-1", roles=["org_viewer"])
+        with pytest.raises(PermissionDenied):
+            await host.decide_approval(approval_id, viewer_ctx, approved=True, reason=None)
+
+    @pytest.mark.asyncio
+    async def test_null_approval_store_default_is_unchanged(self, ctx):
+        """No approvals store wired (the default) must behave EXACTLY as it did before A.6 —
+        proves NullApprovalStore's create_pending() returning None correctly falls back to the
+        original permanent refusal, not a broken half-approval state."""
+        host, _, _, _ = build(descriptor=_descriptor(requires_approval=True, mutating=True))
+
+        with pytest.raises(ApprovalRequired) as exc:
+            await host.invoke("test.echo", CapabilityRequest(payload={"message": "x"}), ctx)
+
+        assert exc.value.details == {"capability": "test.echo"}
+        assert "approval_id" not in exc.value.details
+
+
 class TestAuditAndEventOrdering:
     @pytest.mark.asyncio
     async def test_success_records_invoked_then_succeeded(self, ctx):
@@ -362,6 +556,65 @@ class TestRedaction:
         assert recorded["api_key"] == "***redacted***"
         assert recorded["nested"]["password"] == "***redacted***"
         assert recorded["message"] == "x"
+
+    @pytest.mark.asyncio
+    async def test_phi_shaped_values_in_a_free_text_payload_are_scrubbed_from_the_audit_row(self, ctx):
+        """The gap this closes: capability *input* payloads never pass through
+        PhiRedactingConnector — that wrapper only protects a Connector.query() result, not what a
+        caller sends into e.g. collaboration.clinical_specialist_opinion. Without this, a caller
+        typing a patient's email/phone/NIN directly into a free-text field would sit unredacted,
+        forever, in an append-only audit row."""
+
+        class ClinicalInput(BaseModel):
+            message: str = "x"
+            clinical_summary: str
+            contacts: list[str] = []
+            nested: dict = {}
+
+        host, _, audit, _ = build(descriptor=_descriptor())
+        host._registry.resolve("test.echo").descriptor = _descriptor().model_copy(
+            update={"input_model": ClinicalInput}
+        )
+
+        await host.invoke(
+            "test.echo",
+            CapabilityRequest(
+                payload={
+                    "message": "x",
+                    "clinical_summary": "Patient reachable at amina.bello@example.com, DOB 1990-05-01",
+                    "contacts": ["08031234567", "12345678901"],
+                    "nested": {"note": "call 08031234567 to confirm"},
+                }
+            ),
+            ctx,
+        )
+        recorded = audit.records[0].details["payload"]
+
+        assert "amina.bello@example.com" not in recorded["clinical_summary"]
+        assert "1990-05-01" not in recorded["clinical_summary"]
+        assert "08031234567" not in recorded["contacts"][0]
+        assert "12345678901" not in recorded["contacts"][1]
+        assert "08031234567" not in recorded["nested"]["note"]
+
+    @pytest.mark.asyncio
+    async def test_plain_text_with_no_phi_shaped_content_is_unchanged(self, ctx):
+        """Regression guard: the new scrubbing must not mangle ordinary text that happens to
+        contain no email/phone/NIN/date-shaped substrings."""
+
+        class PlainInput(BaseModel):
+            message: str
+
+        host, _, audit, _ = build(descriptor=_descriptor())
+        host._registry.resolve("test.echo").descriptor = _descriptor().model_copy(
+            update={"input_model": PlainInput}
+        )
+
+        await host.invoke(
+            "test.echo", CapabilityRequest(payload={"message": "How many claims were denied last month?"}), ctx
+        )
+        recorded = audit.records[0].details["payload"]
+
+        assert recorded["message"] == "How many claims were denied last month?"
 
 
 class TestHealthAndDiagnostics:

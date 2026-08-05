@@ -13,6 +13,7 @@ from app.api.v2.artifacts import router as artifacts_router
 from app.api.v2.capabilities import router as capabilities_router
 from app.api.v2.connections import router as connections_router
 from app.api.v2.conversations import router as conversations_router
+from app.api.v2.data_uploads import router as data_uploads_router
 from app.api.v2.memories import router as memories_router
 from app.api.v2.workflows import router as workflows_router
 from app.api.v2.workspaces import router as workspaces_router
@@ -110,6 +111,7 @@ app.include_router(memories_router)
 app.include_router(analytics_router)
 app.include_router(workspaces_router)
 app.include_router(artifacts_router)
+app.include_router(data_uploads_router)
 
 Instrumentator().instrument(app).expose(app)
 

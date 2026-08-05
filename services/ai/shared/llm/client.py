@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional
 
 from tenacity import AsyncRetrying, stop_after_attempt, wait_exponential, retry_if_exception_type
@@ -116,6 +116,25 @@ def default_providers() -> List[ProviderSpec]:
         )
 
     return providers
+
+
+def default_fast_providers() -> List[ProviderSpec]:
+    """Same fallback chain as default_providers(), but the Groq entry's model is swapped for its
+    configured 'fast' sibling (llm.openrouter_model_fast) when one is set. RunPod/Bedrock entries
+    are left unchanged — this codebase's only active provider today is Groq, and adding a fast
+    variant for an unconfigured provider has nothing to differentiate. If openrouter_model_fast
+    isn't set, this returns the exact same chain as default_providers() — the fast tier silently
+    behaves identically to the default tier rather than erroring."""
+    from shared.config import settings
+
+    llm = settings.llm
+    providers = default_providers()
+    if not llm.openrouter_model_fast:
+        return providers
+    return [
+        replace(p, model=llm.openrouter_model_fast) if p.name == "groq" else p
+        for p in providers
+    ]
 
 
 def _record_metric(provider: str, status: str) -> None:
@@ -291,6 +310,7 @@ class SharedLLMClient:
 
 
 _shared_llm_client: Optional[SharedLLMClient] = None
+_shared_fast_llm_client: Optional[SharedLLMClient] = None
 
 
 def get_shared_llm_client() -> SharedLLMClient:
@@ -301,11 +321,22 @@ def get_shared_llm_client() -> SharedLLMClient:
     return _shared_llm_client
 
 
+def get_shared_fast_llm_client() -> SharedLLMClient:
+    """Same resilience machinery as get_shared_llm_client() (retry/circuit-breaker/fallback), built
+    from default_fast_providers() instead — see that function's docstring for the fallback shape."""
+    global _shared_fast_llm_client
+    if _shared_fast_llm_client is None:
+        _shared_fast_llm_client = SharedLLMClient(providers=default_fast_providers())
+    return _shared_fast_llm_client
+
+
 __all__ = [
     "SharedLLMClient",
     "ProviderSpec",
     "LLMResponse",
     "LLMUsage",
     "default_providers",
+    "default_fast_providers",
     "get_shared_llm_client",
+    "get_shared_fast_llm_client",
 ]

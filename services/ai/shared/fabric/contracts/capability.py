@@ -173,7 +173,9 @@ class CapabilityPermissions(BaseModel):
     """Declares that this capability touches PHI. Descriptive only in this version — there is no
     PHI-clearance role anywhere in shared.auth to enforce against yet, and inventing one as a side
     effect of this field would be exactly the kind of unreviewed authorization decision this
-    platform's ADRs exist to avoid making implicitly. See docs/platform/adr/ADR-006."""
+    platform's ADRs exist to avoid making implicitly. See docs/platform/adr/ADR-011 (the
+    de-identification choke point that made this field's first real users); enforcement here still
+    continues to rely on `required_roles`/`scopes`, not this field."""
 
     long_running: bool = False
     """A scheduling/UI hint (e.g. "don't show a spinner expecting sub-second completion"), not an

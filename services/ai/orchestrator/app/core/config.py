@@ -77,6 +77,32 @@ class OrchestratorSettings(BaseSettings):
     # Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     CONNECTION_CRYPTO_KEY: str | None = None
 
+    # ADR-011: local-fallback KEK for PHI token-vault envelope encryption (app/core/phi_crypto.py).
+    # Plain base64 of 32 random bytes — NOT a Fernet key (phi_crypto.py does its own AES-GCM
+    # framing directly, matching chatbot_platform/admin_chat's MASTER_ENCRYPTION_KEY shape, not
+    # CONNECTION_CRYPTO_KEY's Fernet shape). Used whenever VAULT_ROLE_ID/VAULT_SECRET_ID below
+    # aren't both set, and permanently for any tenant key wrapped before Vault was configured.
+    # Generate with: python -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"
+    PHI_MASTER_ENCRYPTION_KEY: str | None = None
+
+    # ADR-011: real Vault Transit-backed KEK for PHI key wrapping — same AppRole pattern already
+    # proven by chatbot_platform/admin_chat's own Vault access (shared/auth/vault_transit_signer.py,
+    # shared/auth/vault_transit_client.py), scoped to its own least-privilege policy
+    # (hiva-orchestrator-phi: transit/{keys,encrypt,decrypt}/hiva-phi-* only — no access to any other
+    # tenant's/service's transit key). Both left unset means local-fallback (PHI_MASTER_ENCRYPTION_KEY
+    # above) stays fully in effect — this is additive, not a replacement.
+    VAULT_ADDR: str | None = None
+    VAULT_CACERT: str | None = None
+    VAULT_ROLE_ID: str | None = None
+    VAULT_SECRET_ID: str | None = None
+    VAULT_TRANSIT_MOUNT: str = "transit"
+
+    # Phase B: hard cap on an uploaded CSV's size (POST /api/v2/data/uploads), enforced by reading
+    # at most this many bytes before rejecting — the whole file is held in memory (matching
+    # chatbot_platform's own document-upload precedent; no object storage layer exists in this
+    # platform), so this is a real memory-safety bound, not just a UX nicety.
+    MAX_TABULAR_UPLOAD_SIZE_MB: int = 20
+
     # Real JWT verification (shared/auth) — see app/core/auth.py. Same key path and issuer
     # convention already used by admin_chat and chatbot_platform (their app/core/config.py):
     # RS256, verification-only (no private key/Vault access needed here — that's the issuer's

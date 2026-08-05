@@ -6,6 +6,7 @@ adapters requiring an optional dependency (`nats-py`) only need it when actually
 with no broker imports this package without installing NATS.
 """
 
+from shared.fabric.adapters.approval import NullApprovalStore
 from shared.fabric.adapters.events import (
     DEFAULT_STREAM_NAME,
     JetStreamEventPublisher,
@@ -18,6 +19,7 @@ __all__ = [
     "DEFAULT_STREAM_NAME",
     "JetStreamEventPublisher",
     "LoggingEventPublisher",
+    "NullApprovalStore",
     "NullEventPublisher",
     "NullLifecycleStore",
 ]

@@ -11,6 +11,7 @@ to call, which is the interface-level counterpart to the database-level `REVOKE 
 makes the orchestrator's audit chain append-only for real.
 """
 
+from shared.fabric.ports.approval import ApprovalRecord, ApprovalStatus, ApprovalStore
 from shared.fabric.ports.audit import AuditRecord, AuditSink
 from shared.fabric.ports.events import EventPublisher, EventType, PlatformEvent
 from shared.fabric.ports.introspection import CapabilityIntrospector
@@ -19,6 +20,9 @@ from shared.fabric.ports.lifecycle import LifecycleState, LifecycleStore
 from shared.fabric.ports.secrets import ResolvedSecret, SecretResolver
 
 __all__ = [
+    "ApprovalRecord",
+    "ApprovalStatus",
+    "ApprovalStore",
     "AuditRecord",
     "AuditSink",
     "CapabilityIntrospector",

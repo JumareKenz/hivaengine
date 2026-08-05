@@ -24,8 +24,9 @@ import logging
 import time
 from typing import Any
 
+from app.core.phi_transforms import redact_free_text
 from shared.auth.models import RoleHierarchy
-from shared.fabric.adapters import NullLifecycleStore
+from shared.fabric.adapters import NullApprovalStore, NullLifecycleStore
 from shared.fabric.context import bind_context
 from shared.fabric.contracts import (
     ApprovalRequired,
@@ -36,6 +37,7 @@ from shared.fabric.contracts import (
     CapabilityError,
     CapabilityExecutionFailed,
     CapabilityHealth,
+    CapabilityNotFound,
     CapabilityRequest,
     CapabilityResult,
     CapabilityTimeout,
@@ -44,6 +46,8 @@ from shared.fabric.contracts import (
     PermissionDenied,
 )
 from shared.fabric.ports import (
+    ApprovalRecord,
+    ApprovalStore,
     AuditRecord,
     AuditSink,
     EventPublisher,
@@ -101,6 +105,7 @@ class CapabilityHost:
         audit_sink: AuditSink | None,
         events: EventPublisher,
         lifecycle: LifecycleStore | None = None,
+        approvals: ApprovalStore | None = None,
     ) -> None:
         self._registry = registry
         self._audit = audit_sink
@@ -109,6 +114,10 @@ class CapabilityHost:
         # through invoke() — matches events' NullEventPublisher precedent: a host that hasn't
         # wired up admin lifecycle management behaves exactly as it did before the feature existed.
         self._lifecycle = lifecycle or NullLifecycleStore()
+        # Same precedent (A.6): a host that hasn't wired up Postgres-backed approval persistence
+        # gets exactly pre-A.6 behavior — ApprovalRequired always raised, never an approval_id to
+        # act on — via NullApprovalStore.create_pending() returning None (see invoke() below).
+        self._approvals = approvals or NullApprovalStore()
 
     def _require_audit(self) -> AuditSink:
         """`audit_sink` is optional only so read-only surfaces (the diagnostics sweep) can be built
@@ -268,21 +277,136 @@ class CapabilityHost:
                 updated_by=state.updated_by,
             )
 
-        if descriptor.permissions.requires_approval:
-            # Fails closed rather than executing. This surface deliberately does NOT implement its
-            # own approval mechanism: the orchestrator already has a real one — a checkpointed
-            # LangGraph interrupt() driven through the conversation endpoints — and a second,
-            # subtly different gate here is exactly the kind of divergence that ends with a gated
-            # action running ungated. See docs/platform/adr/ADR-005.
-            raise ApprovalRequired(
-                f"{descriptor.qualified_name} requires human approval and cannot be invoked "
-                "directly. Send it as a conversation turn with \"action\": true, then approve via "
-                "POST /api/v2/conversations/{conversation_id}/messages/{turn_id}/approval.",
-                capability=descriptor.name,
-            )
-
         validated = self._validate(descriptor, request)
 
+        if descriptor.permissions.requires_approval:
+            # Fails closed rather than executing. This surface's own gate does not run a mutating
+            # action on a hunch — it always stops here and requires a real, separate decision
+            # before `_execute_and_record` is ever reached for an approval-gated capability. Two
+            # distinct routes exist to satisfy that decision (both real, neither a shortcut around
+            # the other): the conversational graph's own checkpointed LangGraph interrupt()
+            # (ADR-005's original mechanism, untouched), or — for a caller reaching this host
+            # directly, e.g. the capability API — A.6's `execute_approved()` below, driven by a
+            # persisted `ApprovalStore` record. `create_pending` returning `None` (the
+            # `NullApprovalStore` default) means this host has no persistence wired up, so this
+            # falls back to ADR-005's original, permanent refusal — never a broken half-state.
+            pending = await self._approvals.create_pending(
+                tenant_id=ctx.tenant_id,
+                capability_name=descriptor.name,
+                capability_version=descriptor.version,
+                payload=validated.payload,
+                connection_id=ctx.connection_id,
+                requested_by=ctx.user_id,
+                correlation_id=ctx.correlation_id,
+            )
+            if pending is None:
+                raise ApprovalRequired(
+                    f"{descriptor.qualified_name} requires human approval and cannot be invoked "
+                    "directly. Send it as a conversation turn with \"action\": true, then approve "
+                    "via POST /api/v2/conversations/{conversation_id}/messages/{turn_id}/approval.",
+                    capability=descriptor.name,
+                )
+            raise ApprovalRequired(
+                f"{descriptor.qualified_name} requires human approval before it can execute. "
+                f"Approve or reject via POST /api/v2/capabilities/approvals/{pending.approval_id}/decide.",
+                capability=descriptor.name,
+                approval_id=pending.approval_id,
+            )
+
+        return await self._execute_and_record(descriptor, capability, validated, ctx)
+
+    async def decide_approval(
+        self, approval_id: str, ctx: CapabilityContext, *, approved: bool, reason: str | None
+    ) -> ApprovalRecord:
+        """A human decision on a pending approval — the route-facing half of A.6, separate from
+        `execute_approved()` so a rejection never has to pretend it's an execution attempt.
+        Authorization mirrors `invoke()`'s own check: the decider needs the SAME `required_roles`
+        the capability itself demands, not a separate approver-only role — this platform's role
+        vocabulary (`org_admin`/`org_viewer`) has no such distinction, and the conversational
+        approval flow makes the identical trade-off (a user can approve their own conversational
+        request), so this does not introduce a weaker posture than what already exists.
+        """
+        record = await self._approvals.get(approval_id)
+        if record is None or record.tenant_id != ctx.tenant_id:
+            # Worded identically whether unknown or cross-tenant — see execute_approved()'s
+            # matching comment for why.
+            raise CapabilityNotFound(f"No approval record {approval_id!r}.", approval_id=approval_id)
+
+        descriptor = self._registry.describe(record.capability_name, record.capability_version)
+        if not is_authorized(descriptor, ctx.roles):
+            raise PermissionDenied(
+                f"This token's roles do not permit deciding approvals for {descriptor.qualified_name}.",
+                required_roles=descriptor.permissions.required_roles,
+            )
+
+        try:
+            return await self._approvals.decide(
+                approval_id, approved=approved, decided_by=ctx.user_id or "unknown", reason=reason
+            )
+        except ValueError as exc:
+            # ApprovalStore.decide() raises ValueError for "already decided" — a real, expected
+            # caller mistake (double submission), not a host bug, so it is translated to the
+            # fabric's typed vocabulary rather than escaping as a raw ValueError.
+            raise InvalidCapabilityInput(str(exc), approval_id=approval_id) from exc
+
+    async def execute_approved(self, approval_id: str, ctx: CapabilityContext) -> CapabilityResult:
+        """The other half of A.6: runs a capability whose approval-gate has already been satisfied
+        by a real human decision recorded via `ApprovalStore` (see `POST
+        /api/v2/capabilities/approvals/{approval_id}/decide`). Never called for the conversational
+        path — that flow resumes the paused LangGraph thread directly and never touches
+        `CapabilityHost` for its approval-gated actions at all (confirmed:
+        `governance_gate.py` calls LangGraph's `interrupt()` itself).
+
+        Execution runs under a context rebuilt from the *original requester* (`record.requested_by`
+        as `user_id`, `record.connection_id`), not the decider — a mutating action approved by
+        someone else is still fundamentally the original requester's action; the decider's
+        identity is preserved separately as `record.decided_by` for audit, not substituted in as
+        the actor. `roles=[]` is safe here: authorization was already enforced once, in `invoke()`,
+        before this approval was ever created — `execute_approved` does not re-run
+        `is_authorized()` because a capability's own `execute()` never reads `ctx.roles` itself
+        (enforcement lives entirely in the host, per this module's own contract).
+        """
+        record = await self._approvals.get(approval_id)
+        if record is None:
+            raise CapabilityNotFound(f"No approval record {approval_id!r}.", approval_id=approval_id)
+        if record.tenant_id != ctx.tenant_id:
+            # Worded identically to "not found" — confirming or denying that an approval_id
+            # belongs to another tenant is itself information a caller should not get.
+            raise CapabilityNotFound(f"No approval record {approval_id!r}.", approval_id=approval_id)
+        if record.status != "approved":
+            raise InvalidCapabilityInput(
+                f"Approval {approval_id!r} is {record.status!r}, not 'approved' — it cannot be executed.",
+                approval_id=approval_id,
+                status=record.status,
+            )
+
+        capability: Capability = self._registry.resolve(record.capability_name, record.capability_version)
+        descriptor = capability.descriptor
+
+        execution_ctx = CapabilityContext(
+            tenant_id=record.tenant_id,
+            user_id=record.requested_by,
+            roles=[],
+            actor_type="user",
+            correlation_id=record.correlation_id or ctx.correlation_id,
+            connection_id=record.connection_id,
+        )
+        validated = self._validate(descriptor, CapabilityRequest(payload=record.payload))
+        result = await self._execute_and_record(descriptor, capability, validated, execution_ctx)
+        await self._approvals.mark_executed(approval_id)
+        return result
+
+    async def _execute_and_record(
+        self,
+        descriptor: CapabilityDescriptor,
+        capability: Capability,
+        validated: CapabilityRequest,
+        ctx: CapabilityContext,
+    ) -> CapabilityResult:
+        """The one execution tail both `invoke()` (non-approval-gated capabilities) and
+        `execute_approved()` (approval-gated ones, post-decision) share — audit/timeout/error
+        handling exists in exactly one place, so the two callers can never drift on what "ran" or
+        "was recorded" means."""
         started = time.monotonic()
         with bind_context(ctx):
             await self._record_invoked(descriptor, ctx, validated)
@@ -471,16 +595,44 @@ _REDACTED = "***redacted***"
 _SENSITIVE_KEYS = {"password", "secret", "token", "api_key", "apikey", "authorization", "credential"}
 
 
+def _redact_value(value: Any) -> Any:
+    """Recurses into dicts/lists so a PHI-shaped string nested at any depth (e.g. inside
+    `data.confirm_phi_classification`'s `classifications` list) still gets scrubbed, not just
+    top-level fields."""
+    if isinstance(value, dict):
+        return _redact(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, str):
+        return redact_free_text(value)
+    return value
+
+
 def _redact(payload: dict[str, Any]) -> dict[str, Any]:
-    """Audit rows are read during investigations and are append-only by design — a secret written
-    into one cannot be deleted afterwards. Redaction is shallow-recursive by key name, which is
-    imperfect but errs toward dropping too much rather than persisting a credential forever."""
+    """Audit rows are read during investigations and are append-only by design — a secret or a raw
+    PHI-shaped value written into one cannot be deleted afterwards. Two layers, not one:
+
+    1. Field names matching a credential marker (`_SENSITIVE_KEYS`) are dropped entirely — the
+       original behavior, unchanged.
+    2. Every remaining string value, at any nesting depth, is passed through the same
+       `redact_free_text` regex backstop (email/Nigerian phone/NIN-BVN/date shapes) that
+       `PhiRedactingConnector` already uses to scrub connector narrative text (ADR-011). This
+       matters here specifically because capability *input* payloads never go through
+       `PhiRedactingConnector` at all — that wrapper only protects a `Connector.query()` result,
+       never what a caller sends into `collaboration.clinical_specialist_opinion`,
+       `cdi.terminology_lookup`, or any other capability that takes free-text input. Without this,
+       a caller typing a patient's NIN or phone number directly into such a payload would sit in
+       this table, unredacted, forever.
+
+    Same honest limitation as everywhere else this regex backstop is used: pattern-shaped
+    identifiers only, not real NER — a name or diagnosis in plain prose isn't caught. Still strictly
+    better than the prior key-name-only behavior, and errs toward dropping too much rather than
+    persisting PHI forever in an undeletable row.
+    """
     redacted: dict[str, Any] = {}
     for key, value in payload.items():
         if any(marker in key.lower() for marker in _SENSITIVE_KEYS):
             redacted[key] = _REDACTED
-        elif isinstance(value, dict):
-            redacted[key] = _redact(value)
         else:
-            redacted[key] = value
+            redacted[key] = _redact_value(value)
     return redacted

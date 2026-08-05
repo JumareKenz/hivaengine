@@ -25,6 +25,9 @@ class OrganizationUpdate(BaseModel):
     hip_agency_id: Optional[int] = Field(
         None, description="Links this org to a HIP MySQL claims database agency_id"
     )
+    can_reidentify_phi: Optional[bool] = Field(
+        None, description="Grants the orchestrator's data.reidentify capability via a phi_reidentify JWT role"
+    )
 
 
 class OrganizationResponse(BaseModel):
@@ -38,6 +41,7 @@ class OrganizationResponse(BaseModel):
     max_chatbots: int
     plan_id: Optional[UUID]
     hip_agency_id: Optional[int] = None
+    can_reidentify_phi: bool = False
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

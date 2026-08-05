@@ -70,6 +70,18 @@ class PlatformSettings(BaseSettings):
     RUNPOD_API_KEY: str = Field(default="", description="RunPod API key")
     RUNPOD_MODEL: str = "Qwen/Qwen2.5-7B-Instruct"
 
+    # Resend (transactional email — team invites, notifications). Empty key = email_service logs
+    # instead of sending, so local/dev runs never need a real account (see email_service.py).
+    RESEND_API_KEY: str = Field(default="", description="Resend API key")
+    RESEND_FROM_EMAIL: str = Field(default="Hivadox <onboarding@resend.dev>", description="From address for outbound email")
+    FRONTEND_BASE_URL: str = Field(default="http://localhost:3000", description="Used to build invite-accept links")
+
+    # Hivadox Upload Manager (Phase 1): the orchestrator owns structured-dataset uploads
+    # (CSV/XLSX/XML), this service owns document uploads (PDF/DOCX/TXT) — GET /agency/uploads
+    # aggregates both. Same RS256 JWT this service issues verifies directly against the
+    # orchestrator's shared public key, so no separate service credential is needed.
+    ORCHESTRATOR_BASE_URL: str = Field(default="http://127.0.0.1:8793", description="HIVA orchestrator base URL")
+
     # Embedding — upgraded to bge-base-en-v1.5 (768-dim, +~8% MTEB recall vs small)
     EMBEDDING_MODEL: str = "BAAI/bge-base-en-v1.5"
     EMBEDDING_DIMENSION: int = 768

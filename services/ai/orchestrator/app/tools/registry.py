@@ -15,9 +15,11 @@ from app.tools.connectors.base import Connector, ConnectorContext, ConnectorQuer
 from app.tools.connectors.dhis2 import Dhis2Connector
 from app.tools.connectors.documents import DocumentsConnector
 from app.tools.connectors.fhir import FhirConnector
+from app.tools.connectors.phi_redacting import PhiRedactingConnector
 from app.tools.connectors.pubmed import PubmedConnector
 from app.tools.connectors.reporting import ReportingConnector
 from app.tools.connectors.rest_api import RestApiConnector
+from app.tools.connectors.tabular import TabularConnector
 from app.tools.connectors.universal_sql import UniversalSqlConnector
 
 
@@ -60,14 +62,21 @@ class ConnectorRegistry:
 
 
 def build_default_connector_registry() -> ConnectorRegistry:
+    """Structured-data connectors are wrapped in `PhiRedactingConnector` here, not in either of
+    their two independent callers (`QueryDataTool`/the conversational graph, and
+    `ConnectorCapability`/the capability API) — see ADR-011. `documents` (unstructured RAG text),
+    `reporting` (renders already-answered content), and `pubmed` (public literature, no tenant
+    PHI) are deliberately not wrapped; ADR-011 states why.
+    """
     registry = ConnectorRegistry()
-    registry.register(UniversalSqlConnector())
-    registry.register(Dhis2Connector())
-    registry.register(RestApiConnector())
+    registry.register(PhiRedactingConnector(UniversalSqlConnector()))
+    registry.register(PhiRedactingConnector(Dhis2Connector()))
+    registry.register(PhiRedactingConnector(RestApiConnector()))
     registry.register(DocumentsConnector())
     registry.register(ReportingConnector())
-    registry.register(FhirConnector())
+    registry.register(PhiRedactingConnector(FhirConnector()))
     registry.register(PubmedConnector())
+    registry.register(PhiRedactingConnector(TabularConnector()))
     return registry
 
 

@@ -156,7 +156,7 @@ class RestApiConnector:
                     {"role": "system", "content": _PLAN_SYSTEM_PROMPT.format(endpoints=json.dumps(endpoints))},
                     {"role": "user", "content": natural_language_query},
                 ],
-                task=TaskType.REASONING,
+                task=TaskType.EXTRACTION,
                 temperature=0.0,
             )
             plan = json.loads(plan_raw)
@@ -243,7 +243,7 @@ class RestApiConnector:
                 {"role": "system", "content": _MUTATION_PLAN_SYSTEM_PROMPT.format(endpoints=json.dumps(mutating))},
                 {"role": "user", "content": instruction},
             ],
-            task=TaskType.REASONING,
+            task=TaskType.EXTRACTION,
             temperature=0.0,
         )
         plan = json.loads(raw)

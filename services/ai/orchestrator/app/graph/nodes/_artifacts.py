@@ -16,6 +16,7 @@ invented per-connector field schema beyond what `app/api/v2/connections.py`'s re
 `CreateConnectionRequest` already declares.
 """
 
+import re
 import uuid
 from typing import Any
 
@@ -96,6 +97,94 @@ def chart_artifact(data: list[dict] | None, *, source: str, created_by: AgentNam
             "chartType": "bar",
             "data": data,
             "encoding": {"x": categorical_fields[0], "y": numeric_fields},
+            "source_connector": source,
+        },
+        created_by_agent=created_by,
+    )
+
+
+_DATE_LIKE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _is_date_like(value: Any) -> bool:
+    return isinstance(value, str) and bool(_DATE_LIKE_RE.match(value))
+
+
+def trend_line_artifact(data: list[dict] | None, *, source: str, created_by: AgentName) -> ArtifactRef | None:
+    """A time-series variant of `chart_artifact` — same envelope (`type="chart"`), a new
+    `chartType` value ("line") rather than a new top-level artifact type, matching how `bar` is
+    already just one value of that same discriminator. Needs a date-shaped field (the x-axis) and
+    at least one numeric field (the lines) — returns None rather than guessing when the shape
+    doesn't support it, same "don't fabricate" discipline `chart_artifact` already follows.
+    Real, not reachable-frontend-tested (see module docstring) — verified structurally only."""
+    if not data:
+        return None
+    columns = sorted({key for row in data for key in row.keys()})
+    numeric_fields = [c for c in columns if any(_is_numeric(row.get(c)) for row in data)]
+    date_fields = [c for c in columns if any(_is_date_like(row.get(c)) for row in data)]
+    line_fields = [c for c in numeric_fields if c not in date_fields]
+    if not line_fields or not date_fields:
+        return None
+
+    date_field = date_fields[0]
+    sorted_data = sorted(data, key=lambda row: row.get(date_field) or "")
+    return ArtifactRef(
+        artifact_id=str(uuid.uuid4()),
+        type="chart",
+        spec={
+            "chartType": "line",
+            "data": sorted_data,
+            "encoding": {"x": date_field, "y": line_fields},
+            "source_connector": source,
+        },
+        created_by_agent=created_by,
+    )
+
+
+def heatmap_artifact(data: list[dict] | None, *, source: str, created_by: AgentName) -> ArtifactRef | None:
+    """Same `type="chart"` envelope, `chartType="heatmap"`. Needs two distinct categorical fields
+    (the two axes — e.g. Department x Month) plus one numeric field (the cell value — e.g.
+    Revenue). Returns None when fewer than two categorical fields or no numeric field exists,
+    rather than guessing which two categorical columns are meant to be the axes when there are
+    more than two candidates (picks the first two, deterministically, not arbitrarily)."""
+    if not data:
+        return None
+    columns = sorted({key for row in data for key in row.keys()})
+    numeric_fields = [c for c in columns if any(_is_numeric(row.get(c)) for row in data)]
+    categorical_fields = [c for c in columns if c not in numeric_fields]
+    if not numeric_fields or len(categorical_fields) < 2:
+        return None
+
+    row_field, column_field = categorical_fields[0], categorical_fields[1]
+    return ArtifactRef(
+        artifact_id=str(uuid.uuid4()),
+        type="chart",
+        spec={
+            "chartType": "heatmap",
+            "data": data,
+            "encoding": {"row": row_field, "column": column_field, "value": numeric_fields[0]},
+            "source_connector": source,
+        },
+        created_by_agent=created_by,
+    )
+
+
+def kpi_card_artifact(
+    metrics: dict[str, float | int | str], *, source: str, created_by: AgentName
+) -> ArtifactRef | None:
+    """Deliberately takes already-computed label -> value pairs, NOT raw rows — turning N raw
+    rows into one number requires an aggregation choice (sum vs average vs latest vs max) that
+    varies by field and this builder must not silently make on the caller's behalf, the same
+    "don't fabricate" discipline every other builder in this module follows. The caller (whichever
+    agent/capability already has the real computed number — e.g. `insight.executive_summary`'s
+    own findings) supplies the metrics; this only shapes them into the artifact envelope."""
+    if not metrics:
+        return None
+    return ArtifactRef(
+        artifact_id=str(uuid.uuid4()),
+        type="kpi_card",
+        spec={
+            "metrics": [{"label": label, "value": value} for label, value in metrics.items()],
             "source_connector": source,
         },
         created_by_agent=created_by,
