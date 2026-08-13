@@ -357,7 +357,14 @@ class TestOrchestratorCatalogue:
         # customer-question-driven addition wired research.list_documents onto the SAME documents
         # connector — a real inventory (filename/status/size) over chatbot_platform's org-admin
         # document-management routes, distinct from research.schema's corpus-identity-only
-        # contract (app/fabric/document_inventory.py).
+        # contract (app/fabric/document_inventory.py). The HIVA Connect migration's
+        # reidentification redesign added data.resolve_provider_names
+        # (app/fabric/phi_resolve_provider_names.py) — batched, requires_approval=False,
+        # provider_identifier-only resolution for routine report display, deliberately separate
+        # from data.reidentify's single-token, human-approved, any-classification path; neither
+        # capability decrypts anything in-process anymore (both mint a ticket redeemed directly
+        # against the standalone resolver service on HIVA Connect, per ADR-011's 2026-08-06
+        # updates) — this orchestrator (Contabo) is not BAA-covered.
         assert registry.names() == [
             "cdi.terminology_lookup",
             "cdi.terminology_search",
@@ -377,6 +384,7 @@ class TestOrchestratorCatalogue:
             "compliance.access_report",
             "compliance.verify_audit_integrity",
             "data.confirm_phi_classification",
+            "data.correct_dataset_vocabulary",
             "data.correct_upload_classification",
             "data.erase_user",
             "data.list_uploads",
@@ -386,6 +394,7 @@ class TestOrchestratorCatalogue:
             "data.query_rest_api",
             "data.query_uploads",
             "data.reidentify",
+            "data.resolve_provider_names",
             "data.schema",
             "data.schema_dhis2",
             "data.schema_fhir",

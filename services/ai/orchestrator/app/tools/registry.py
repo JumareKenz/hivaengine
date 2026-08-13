@@ -112,6 +112,9 @@ class QueryDataTool:
         connector_ctx = ConnectorContext(
             tenant_id=ctx.tenant_id,
             connection_id=ctx.connection_id,
+            # Per user AND per tenant: an analyst's saved results are their own, and must not leak
+            # across tenants even for the same user id.
+            session_key=f"{ctx.tenant_id}:{ctx.user.user_id}",
             user_bearer_token=ctx.user.bearer_token,
         )
         result = await connector.query(parsed.question, connector_ctx)

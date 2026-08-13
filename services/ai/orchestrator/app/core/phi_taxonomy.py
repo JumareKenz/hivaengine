@@ -140,6 +140,55 @@ NON_IDENTIFYING_COLUMN_HINTS: frozenset[str] = frozenset(
         "diagnosis_code", "icd10_code", "icd_10_code", "procedure_code", "cpt_code",
         "facility", "facility_name", "department", "department_name",
         "cost", "amount", "admission_cost", "count", "quantity", "status",
+        # A column NAMING which measurement a row is about (e.g. Epic Signal's "Metric" — "Time in
+        # In Basket per Day", "Orders with Team Contributions") — a dimension label, not personal
+        # data. Found missing live: a real long-format upload had this column fall to the
+        # fail-closed UNCLASSIFIED/PSEUDONYMIZE default (string-typed, so the numeric-UNCLASSIFIED
+        # override doesn't apply either), which meant no dashboard card, chat answer, or report
+        # could ever say WHICH metric a number belonged to — every number arrived unexplained.
+        "metric", "metric_name", "indicator", "indicator_name", "measure", "measure_name",
+        # A column naming the REPORT'S OWN temporal scope (e.g. Epic Signal's "Reporting Period
+        # Start/End Date") — categorically different from QUASI_DATE_COLUMN_HINTS above: those are
+        # dates of an EVENT tied to one specific patient (a birth, an admission), which is why
+        # they're generalized rather than passed through raw. A reporting period describes the
+        # aggregate file itself, identical across every row in an upload, tied to no individual —
+        # generalizing it to a year would only destroy precision with no privacy benefit. Found
+        # missing live: pseudonymizing this column meant a basic, safe "what period does this data
+        # cover" question was unanswerable — the exact `phi_tok_...` values could never be
+        # interpreted as a date by anyone, including the uploading tenant themselves.
+        "reporting_period_start_date", "reporting_period_end_date",
+        "reporting_period_start", "reporting_period_end",
+        "report_period_start", "report_period_end", "period_start", "period_end",
+        # A column naming a clinician's PROFESSIONAL ROLE or organisational grouping — a
+        # specialty, a staff type, a service line. Categorically different from the
+        # PROVIDER_IDENTIFIER columns beside them (a name/NPI/employee id picks out one specific
+        # person; "Cardiology" describes what kind of work someone does) and directly analogous to
+        # "department"/"facility" already in this list. Found live (2026-08-10, analyst field
+        # test): all of these fell to the fail-closed UNCLASSIFIED/PSEUDONYMIZE default on a real
+        # Epic Signal upload, which made specialty — one of the most fundamental healthcare
+        # performance dimensions there is — impossible to segment or compare by at all, and worse,
+        # led the query planner to silently substitute a different dimension instead of saying so.
+        # Low re-identification risk by the same reasoning department already carries: these are
+        # coarse professional categories shared by many clinicians, not per-person values.
+        "specialty", "specialities", "specialties", "sub_specialty", "subspecialty",
+        "user_type", "clinician_type", "provider_type", "staff_type", "role", "job_title",
+        "service_area", "service_line", "care_setting",
+        # DHIS2's spellings of three concepts ALREADY on this list, found live (2026-08-12) on a
+        # real 205k-row DHIS2 service-delivery export — the first dataset here from a vendor other
+        # than Epic. `data_element` is DHIS2 for "metric", `org_unit` for "facility", `period` for
+        # the report's own temporal scope. All three fell to the fail-closed default, so the metric
+        # NAMES and the reporting MONTH were stored as `phi_tok_...`, leaving 205,109 rows whose
+        # only interpretable column was an unlabelled integer. The upload reported `status=ready`.
+        #
+        # This is the FOURTH time this table has been extended for a real dataset it did not
+        # anticipate (see `metric`, `reporting_period_*` and `specialty` above, each marked "found
+        # live"). Four data points on the same failure is not a gap in the list, it is a limit of
+        # the mechanism: exact-match lookup cannot cover vocabulary nobody here has met yet. The
+        # entries below unblock DHIS2; `_unclassified_disclosure` in app/api/v2/data_uploads.py is
+        # the part that stops the NEXT vendor's failure being silent.
+        "data_element", "dataelement", "data_element_name", "dataelementname",
+        "org_unit", "orgunit", "organisation_unit", "organization_unit", "org_unit_name",
+        "period", "reporting_period", "report_period", "month", "period_name",
     }
 )
 
@@ -185,3 +234,18 @@ def suggest_column_policy(column_name: str) -> tuple[PhiClassification, Transfor
     if name in NON_IDENTIFYING_COLUMN_HINTS:
         return PhiClassification.NON_IDENTIFYING, TransformStrategy.PASSTHROUGH
     return PhiClassification.UNCLASSIFIED, TransformStrategy.PSEUDONYMIZE
+
+
+def is_safe_grouping_column(classification: str, transform_strategy: str) -> bool:
+    """Single source of truth for "is this column safe to display and group by as-is" — used
+    wherever a caller wants to pick a dimension to segment/chart on (Hivadox's org-unit-level
+    dashboard dimension, today; anything else wanting the same property, later). Accepts
+    NON_IDENTIFYING (passthrough) and the one classification whose generalized value is still a
+    usable grouping label — QUASI_IDENTIFIER columns transformed by GENERALIZE_GEOGRAPHY (e.g.
+    "ward", grouped with lga/state above, but single-token values like "Maternity Ward" pass
+    through generalize_geography() unchanged — see app/core/phi_transforms.py). Every other
+    classification (direct/provider identifier, any other quasi-identifier, free text,
+    unclassified) is refused outright, regardless of what an LLM or a caller suggested."""
+    if classification == PhiClassification.NON_IDENTIFYING.value:
+        return True
+    return classification == PhiClassification.QUASI_IDENTIFIER.value and transform_strategy == TransformStrategy.GENERALIZE_GEOGRAPHY.value

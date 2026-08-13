@@ -13,6 +13,7 @@ from app.models.conversation import Conversation, Message
 from app.models.memory import Memory
 from app.models.phi_classification import PhiColumnClassification
 from app.models.phi_token_vault import PhiTenantKey, PhiTokenVault
+from app.models.semantic_interpretation import DatasetSemanticInterpretation
 from app.models.structured_dataset import StructuredDataset, StructuredDatasetColumn, StructuredDatasetRow
 from app.models.tenant import Tenant
 from app.models.workspace import Workspace
@@ -36,4 +37,5 @@ __all__ = [
     "StructuredDataset",
     "StructuredDatasetColumn",
     "StructuredDatasetRow",
+    "DatasetSemanticInterpretation",
 ]

@@ -31,6 +31,7 @@ from app.graph.nodes._artifacts import (
     chart_artifact,
     dashboard_artifact,
     document_artifact,
+    resolve_ticket_artifact,
     table_artifact,
     workflow_editor_artifact,
 )
@@ -81,6 +82,16 @@ def _build_artifacts(output: dict[str, Any], *, source: str, created_by: AgentNa
                 source_title=payload.get("title"),
                 source_columns=payload.get("columns"),
                 source_data=payload.get("data"),
+            )
+        )
+    if output.get("ticket") and output.get("resolve_url"):
+        artifacts.append(
+            resolve_ticket_artifact(
+                ticket=output["ticket"],
+                resolve_url=output["resolve_url"],
+                expires_in_seconds=output.get("expires_in_seconds", 0),
+                created_by=created_by,
+                source=source,
             )
         )
     return artifacts

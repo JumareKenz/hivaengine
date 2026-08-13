@@ -20,6 +20,7 @@ audit row behind it — but never the reverse, since a dropped event must not in
 """
 
 import asyncio
+import hashlib
 import logging
 import time
 from typing import Any
@@ -504,7 +505,7 @@ class CapabilityHost:
                 resource_type="capability",
                 resource_id=descriptor.qualified_name,
                 details={
-                    "payload": _redact(request.payload),
+                    "payload": _redact(request.payload, phi_capability=descriptor.permissions.requires_phi_access),
                     "mutating": descriptor.permissions.mutating,
                 },
                 correlation_id=ctx.correlation_id,
@@ -594,23 +595,40 @@ class CapabilityHost:
 _REDACTED = "***redacted***"
 _SENSITIVE_KEYS = {"password", "secret", "token", "api_key", "apikey", "authorization", "credential"}
 
+_LONG_TEXT_THRESHOLD = 200
+"""Above this length, a string is treated as free-form prose (a clinical note, a pasted document)
+rather than a short structured value (a token, an id, a code, a short business phrase) — see
+`_redact`'s `phi_capability` parameter. Chosen to comfortably clear every short structured value
+this codebase's capabilities actually pass (tokens, UUIDs, dataset/claim ids, column names) while
+still catching a real note-shaped paragraph."""
 
-def _redact_value(value: Any) -> Any:
+
+def _hash_long_text(value: str) -> dict[str, Any]:
+    return {
+        "redacted": "long_text",
+        "length": len(value),
+        "sha256": hashlib.sha256(value.encode()).hexdigest(),
+    }
+
+
+def _redact_value(value: Any, *, phi_capability: bool) -> Any:
     """Recurses into dicts/lists so a PHI-shaped string nested at any depth (e.g. inside
     `data.confirm_phi_classification`'s `classifications` list) still gets scrubbed, not just
     top-level fields."""
     if isinstance(value, dict):
-        return _redact(value)
+        return _redact(value, phi_capability=phi_capability)
     if isinstance(value, list):
-        return [_redact_value(item) for item in value]
+        return [_redact_value(item, phi_capability=phi_capability) for item in value]
     if isinstance(value, str):
+        if phi_capability and len(value) > _LONG_TEXT_THRESHOLD:
+            return _hash_long_text(value)
         return redact_free_text(value)
     return value
 
 
-def _redact(payload: dict[str, Any]) -> dict[str, Any]:
+def _redact(payload: dict[str, Any], *, phi_capability: bool = False) -> dict[str, Any]:
     """Audit rows are read during investigations and are append-only by design — a secret or a raw
-    PHI-shaped value written into one cannot be deleted afterwards. Two layers, not one:
+    PHI-shaped value written into one cannot be deleted afterwards. Three layers, not one:
 
     1. Field names matching a credential marker (`_SENSITIVE_KEYS`) are dropped entirely — the
        original behavior, unchanged.
@@ -623,16 +641,32 @@ def _redact(payload: dict[str, Any]) -> dict[str, Any]:
        `cdi.terminology_lookup`, or any other capability that takes free-text input. Without this,
        a caller typing a patient's NIN or phone number directly into such a payload would sit in
        this table, unredacted, forever.
+    3. `phi_capability=True` (from `descriptor.permissions.requires_phi_access` — set on a
+       capability that genuinely touches PHI, not just any capability) additionally replaces any
+       string LONGER than `_LONG_TEXT_THRESHOLD` with `_hash_long_text`'s length+hash summary
+       instead of layer 2's regex scrub alone. Layer 2's regex only catches structural PII patterns
+       — a name or diagnosis in plain prose passes straight through it — so for a capability whose
+       whole payload shape is free-form prose (a clinical note, not a token/id/short code), regex
+       alone was leaving the actual highest-risk content (names, narrative clinical detail)
+       sitting in this table forever. This still preserves real audit value — capability invoked,
+       when, by whom, how much content, and a hash that can confirm a specific text was submitted
+       if the original is available elsewhere to check against — without this table becoming a
+       permanent, undeletable copy of the content itself. Deliberately length-gated rather than
+       applied to every string on a PHI-touching capability: a reidentify token, a dataset id, a
+       column name are all short, structured, and already-safe values whose audit visibility this
+       must not quietly destroy as a side effect of protecting free text (see ADR-011's 2026-08-06
+       update for the incident that prompted this).
 
-    Same honest limitation as everywhere else this regex backstop is used: pattern-shaped
-    identifiers only, not real NER — a name or diagnosis in plain prose isn't caught. Still strictly
-    better than the prior key-name-only behavior, and errs toward dropping too much rather than
-    persisting PHI forever in an undeletable row.
+    Same honest limitation on layer 2 as everywhere else this regex backstop is used: pattern-shaped
+    identifiers only, not real NER. Layer 3 is what actually closes that gap for the capabilities
+    it applies to, at the cost of the original text no longer being recoverable from this table at
+    all — a deliberate tradeoff, not an oversight (see docs/platform/adr/ADR-011's discussion of
+    this exact decision).
     """
     redacted: dict[str, Any] = {}
     for key, value in payload.items():
         if any(marker in key.lower() for marker in _SENSITIVE_KEYS):
             redacted[key] = _REDACTED
         else:
-            redacted[key] = _redact_value(value)
+            redacted[key] = _redact_value(value, phi_capability=phi_capability)
     return redacted

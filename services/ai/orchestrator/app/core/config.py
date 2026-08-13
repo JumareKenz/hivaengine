@@ -71,6 +71,14 @@ class OrchestratorSettings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 30
 
+    # HIVA Connect migration (BAA-covered AWS environment): phi_tenant_keys and phi_token_vault
+    # now live on a separate, dedicated Postgres instance there, not in this service's own
+    # hiva_orchestrator database above. No safe default like DATABASE_URL's local-dev one exists
+    # here (there is no local equivalent of a second, external, BAA-covered database), so this is
+    # None until explicitly configured — app/core/phi_vault_database.py fails closed (raises)
+    # rather than falling back to writing PHI into hiva_orchestrator if this is unset.
+    PHI_VAULT_DATABASE_URL: str | None = None
+
     # Symmetric key (Fernet, url-safe base64, 32 bytes) for encrypting connector secrets
     # (API tokens, DB passwords for connections the orchestrator owns directly — as opposed to
     # connections admin_chat already manages, which stay encrypted in admin_chat's own store).
@@ -110,6 +118,28 @@ class OrchestratorSettings(BaseSettings):
     JWT_ALGORITHM: str = "RS256"
     JWT_PUBLIC_KEY_PATH: str = "/opt/hiva/keys/jwt-public.pem"
     JWT_ISSUER: str = "hiva-auth"
+
+    # PHI resolution ticket signing (HIVA Connect migration, reidentification path). Deliberately
+    # a SEPARATE RS256 keypair from JWT_PUBLIC_KEY_PATH above, not the same one — this service has
+    # no signing access to chatbot_platform's login-token key by design (phi_crypto.py's Vault
+    # policy is scoped away from hiva-jwt-signing on purpose), and mixing a ticket-issuance trust
+    # boundary into the same key that authenticates real user sessions would be a worse design even
+    # if it were possible. This orchestrator holds the PRIVATE half (signs tickets); the standalone
+    # resolver service on the HIVA Connect EC2 host holds only the PUBLIC half (verifies them) —
+    # never a secret, safe to distribute. Generate with:
+    #   openssl genrsa -out phi-ticket-private.pem 2048
+    #   openssl rsa -in phi-ticket-private.pem -pubout -out phi-ticket-public.pem
+    PHI_TICKET_SIGNING_PRIVATE_KEY_PATH: str | None = None
+    PHI_TICKET_ISSUER: str = "hiva-orchestrator-phi-ticket"
+    PHI_TICKET_TTL_SECONDS: int = 60
+    """Short by design — a ticket is single-use (enforced by the resolver's jti table) AND
+    time-boxed; the window either property alone would need to cover is the same, so both apply."""
+
+    # Base URL of the standalone PHI resolver service (runs on the HIVA Connect EC2 host, alongside
+    # its Postgres) — handed back to callers of data.reidentify/data.resolve_provider_names as
+    # `resolve_url` so the CLIENT redeems the ticket directly against it. This orchestrator never
+    # calls this URL itself; it only ever mints tickets for someone else to redeem there.
+    PHI_RESOLVER_BASE_URL: str | None = None
 
     @property
     def CHECKPOINTER_DSN(self) -> str:

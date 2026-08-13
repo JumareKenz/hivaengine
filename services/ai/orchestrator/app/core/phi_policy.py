@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.phi_taxonomy import PhiClassification, TransformStrategy, suggest_column_policy
 from app.models.phi_classification import PhiColumnClassification
+from app.models.structured_dataset import StructuredDataset, StructuredDatasetColumn
 
 _SEVERITY: dict[PhiClassification, int] = {
     PhiClassification.NON_IDENTIFYING: 0,
@@ -87,6 +88,47 @@ async def load_connection_policy(
             policy[row.column_name] = candidate
 
     return policy
+
+
+async def load_dataset_column_policy(
+    session: AsyncSession, tenant_id: uuid.UUID, dataset_id: uuid.UUID
+) -> dict[str, ColumnPolicy]:
+    """`TabularConnector`'s counterpart to `load_connection_policy` — an uploaded dataset's columns
+    are classified once, at upload time, into `structured_dataset_columns` (one row per column, no
+    entity ambiguity, no `_SEVERITY` merge needed: `apply_column_transform` already used exactly
+    this classification to produce the very data being re-checked here). Every column returned is
+    `confirmed=True` — not because a human reviewed it, but because it is the SAME classification
+    that produced `row_data`, so treating it as authoritative is correct, not optimistic.
+
+    Tenant-verified: a `dataset_id` that doesn't exist, or belongs to a different tenant, resolves
+    to `{}` rather than raising — `resolve_column_policy` then falls back to the name-heuristic for
+    every column, the same fail-closed posture `load_connection_policy`'s callers already rely on
+    for an unrecognized connection.
+
+    Fail-closed by omission, not by row: a `row_data` key with no matching `StructuredDatasetColumn`
+    (which should not happen — see `data_uploads.py`'s write-time invariant — but this function
+    makes no assumption that it can't) is simply absent from the returned dict, so
+    `resolve_column_policy` falls through to the heuristic for that one column rather than the
+    whole dataset.
+    """
+    dataset = await session.get(StructuredDataset, dataset_id)
+    if dataset is None or dataset.tenant_id != tenant_id:
+        return {}
+
+    columns = (
+        await session.execute(
+            select(StructuredDatasetColumn).where(StructuredDatasetColumn.dataset_id == dataset_id)
+        )
+    ).scalars().all()
+
+    return {
+        column.column_name: ColumnPolicy(
+            classification=PhiClassification(column.classification),
+            transform_strategy=TransformStrategy(column.transform_strategy),
+            confirmed=True,
+        )
+        for column in columns
+    }
 
 
 def resolve_column_policy(column_name: str, confirmed_policy: dict[str, ColumnPolicy]) -> ColumnPolicy:

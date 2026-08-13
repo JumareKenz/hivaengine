@@ -21,18 +21,27 @@ class ConnectorContext(BaseModel):
 
     tenant_id: str
     connection_id: str | None = None  # None => connector/service picks the tenant's default
+    session_key: str | None = None
+    """Identifies whose analysis namespace this request belongs to, for connectors that keep
+    named intermediate results between turns (see `app/core/dataset_session.py`). Optional and
+    additive: a connector that has no notion of session state ignores it, and a caller that
+    cannot supply one leaves it None, which simply means no saved results are in scope."""
     user_bearer_token: str | None = None  # forwarded for connectors whose backend authorizes
     # per-user rather than per-service (see tools/internal/http_client.py header selection)
 
 
 class SchemaEntity(BaseModel):
     """One queryable "thing" in the connected system — a SQL table, a DHIS2 dataset, a FHIR
-    resource type, a CSV sheet. Deliberately loose (`fields` is just names+types+descriptions)
-    so it doesn't encode assumptions about what kind of system it's describing."""
+    resource type, a CSV sheet. Deliberately loose so it doesn't encode assumptions about what
+    kind of system it's describing: `fields` carries names+types+descriptions at minimum, plus
+    whatever value-level grounding a connector can honestly supply (cardinality, real distinct
+    values, numeric statistics — see `app/core/dataset_profile.py` for the uploads case). The
+    value type is `Any` rather than `str` for exactly that reason; a string-only mapping would
+    force a connector that knows its own data to flatten counts and lists back into prose."""
 
     name: str
     description: str | None = None
-    fields: list[dict[str, str]] = Field(default_factory=list)  # [{"name":..., "type":..., "description":...}]
+    fields: list[dict[str, Any]] = Field(default_factory=list)  # [{"name":..., "type":..., ...}]
 
 
 class SchemaDescriptor(BaseModel):

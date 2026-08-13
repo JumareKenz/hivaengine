@@ -48,9 +48,21 @@ class SchemaInput(BaseModel):
 
 
 class SchemaField(BaseModel):
+    """A column, plus whatever value-level grounding its connector can honestly supply.
+
+    The profile fields are optional because most connectors describe a live database they must not
+    scan to answer "what is the schema?". A connector that already owns its rows (uploads) can and
+    should fill them in: a name and a type alone leave a reader free to imagine what the column
+    contains, and readers do.
+    """
+
     name: str
     type: str = ""
     description: str = ""
+    distinct_count: int | None = None
+    profile: str = ""
+    values: list[str] = Field(default_factory=list)
+    values_truncated: bool = False
 
 
 class SchemaEntityOut(BaseModel):

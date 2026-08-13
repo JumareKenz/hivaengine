@@ -35,6 +35,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field
 
+from app.core.phi_transforms import redact_free_text
 from app.providers.task_types import TaskType
 from shared.fabric.contracts import (
     CapabilityContext,
@@ -105,7 +106,18 @@ or note text.
 
 
 class ClinicalSpecialistOpinionInput(BaseModel):
-    clinical_note: str = Field(min_length=1)
+    clinical_note: str = Field(
+        min_length=1,
+        description=(
+            "Free-text clinical note. This text is sent to an external LLM provider for analysis. "
+            "A regex backstop strips structural PII patterns (email, phone, NIN/BVN, dates) before "
+            "sending, but this is NOT full de-identification — a patient's name or other identifying "
+            "detail written in plain prose will NOT be caught. Do not include patient names, exact "
+            "dates of birth, contact information, or other direct identifiers; refer to the patient "
+            "generically (e.g. 'the patient') and let cdi.extract_concepts's structured "
+            "extracted_concepts carry the clinical content instead where possible."
+        ),
+    )
     extracted_concepts: list[dict[str, Any]] = Field(
         default_factory=list,
         description="A cdi.extract_concepts output's .concepts list, verbatim.",
@@ -130,7 +142,8 @@ class ClinicalSpecialistOpinionCapability:
         category="collaboration",
         stability=Stability.EXPERIMENTAL,
         permissions=CapabilityPermissions(
-            required_roles=["org_admin", "org_viewer"], mutating=False, requires_approval=False
+            required_roles=["org_admin", "org_viewer"], mutating=False, requires_approval=False,
+            requires_phi_access=True,
         ),
         tags=["multi-agent", "clinical", "specialist-opinion"],
         owner="hiva-composition-engine",
@@ -144,8 +157,15 @@ class ClinicalSpecialistOpinionCapability:
     async def execute(self, request: CapabilityRequest, ctx: CapabilityContext) -> CapabilityResult:
         parsed = ClinicalSpecialistOpinionInput.model_validate(request.payload)
         started = time.monotonic()
+        # Regex backstop (ADR-011's Layer 2, same as PhiRedactingConnector/host.py's audit
+        # redaction) — catches email/Nigerian-phone/NIN-BVN/date-shaped patterns before this note
+        # leaves the process. Explicitly NOT full de-identification: a name written in plain prose
+        # is not a structural pattern and passes through untouched. A real local NER pass (the only
+        # thing that would close that specific gap) is a separately scoped follow-up — see
+        # ADR-011's 2026-08-06 update — not implemented here.
+        redacted_note = redact_free_text(parsed.clinical_note)
         user_content = json.dumps(
-            {"clinical_note": parsed.clinical_note, "extracted_concepts": parsed.extracted_concepts}
+            {"clinical_note": redacted_note, "extracted_concepts": parsed.extracted_concepts}
         )
         opinion = await _call_specialist(
             system_prompt=_CLINICAL_SYSTEM_PROMPT, user_content=user_content, specialist="clinical"
@@ -199,7 +219,8 @@ class RevenueSpecialistOpinionCapability:
         category="collaboration",
         stability=Stability.EXPERIMENTAL,
         permissions=CapabilityPermissions(
-            required_roles=["org_admin", "org_viewer"], mutating=False, requires_approval=False
+            required_roles=["org_admin", "org_viewer"], mutating=False, requires_approval=False,
+            requires_phi_access=True,
         ),
         tags=["multi-agent", "revenue", "specialist-opinion"],
         owner="hiva-composition-engine",
@@ -286,7 +307,8 @@ class SynthesizeOpinionsCapability:
         category="collaboration",
         stability=Stability.EXPERIMENTAL,
         permissions=CapabilityPermissions(
-            required_roles=["org_admin", "org_viewer"], mutating=False, requires_approval=False
+            required_roles=["org_admin", "org_viewer"], mutating=False, requires_approval=False,
+            requires_phi_access=True,
         ),
         tags=["multi-agent", "arbitration", "synthesis"],
         owner="hiva-composition-engine",

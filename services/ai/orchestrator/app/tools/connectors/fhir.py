@@ -216,10 +216,16 @@ class FhirConnector:
         entries = payload.get("entry") or []
         rows = [_flatten_resource(e["resource"]) for e in entries if e.get("resource")]
 
+        from app.tools.connectors.phi_redacting import transform_rows_for_llm_narration
+
         try:
+            narration_rows = await transform_rows_for_llm_narration(ctx, self.connector_type, rows)
             answer = await router.generate(
-                f"Answer this question using only the data below, concisely.\n"
-                f"Question: {natural_language_query}\nData: {json.dumps(rows)[:6000]}",
+                f"Answer this question using only the data below, concisely. Some values may "
+                f"already be de-identified tokens or generalized (e.g. a token starting with "
+                f"'phi_tok_', or a birth year instead of a full date) rather than original "
+                f"values — treat them as opaque/approximate, do not claim to know the real value.\n"
+                f"Question: {natural_language_query}\nData: {json.dumps(narration_rows)[:6000]}",
                 task=TaskType.REASONING,
                 temperature=0.0,
             )

@@ -524,13 +524,28 @@ def register_phi_classification(capabilities: CapabilityRegistry, connectors: Co
 
 def register_phi_reidentify(capabilities: CapabilityRegistry) -> None:
     """`data.reidentify` (ADR-011, ADR-012, app/fabric/phi_reidentify.py) — no upstream, no
-    injected connector: it reads only `phi_token_vault`, this host's own database. Registered
-    separately from `register_phi_classification` because it needs no `ConnectorRegistry` at all,
+    injected connector: it reads only `phi_token_vault`, which lives on HIVA Connect (see
+    app/core/phi_vault_database.py), not this host's own database. Registered separately from
+    `register_phi_classification` because it needs no `ConnectorRegistry` at all,
     matching `register_executive_capabilities`'s "no upstream" posture rather than the
     connector-dependent one."""
     from app.fabric.phi_reidentify import build_capabilities as build_phi_reidentify_capabilities
 
     for capability in build_phi_reidentify_capabilities():
+        capabilities.register(capability)
+
+
+def register_phi_resolve_provider_names(capabilities: CapabilityRegistry) -> None:
+    """`data.resolve_provider_names` (HIVA Connect migration,
+    app/fabric/phi_resolve_provider_names.py) — reads only `structured_datasets`/
+    `structured_dataset_columns`, this host's own database, to make its classification decision;
+    never touches the PHI vault itself (it mints a ticket, same as `data.reidentify` post-
+    migration). Registered separately for the same reason `register_phi_reidentify` is."""
+    from app.fabric.phi_resolve_provider_names import (
+        build_capabilities as build_phi_resolve_provider_names_capabilities,
+    )
+
+    for capability in build_phi_resolve_provider_names_capabilities():
         capabilities.register(capability)
 
 
@@ -544,6 +559,19 @@ def register_structured_dataset_correction(capabilities: CapabilityRegistry) -> 
     )
 
     for capability in build_structured_dataset_correction_capabilities():
+        capabilities.register(capability)
+
+
+def register_dataset_vocabulary_correction(capabilities: CapabilityRegistry) -> None:
+    """`data.correct_dataset_vocabulary` (Hivadox `src` schema fast-follow,
+    app/fabric/dataset_vocabulary_correction.py) — no upstream, no injected connector: reads/writes
+    only `structured_datasets`/`structured_dataset_columns`, this host's own database. Registered
+    separately for the same reason `register_structured_dataset_correction` is."""
+    from app.fabric.dataset_vocabulary_correction import (
+        build_capabilities as build_dataset_vocabulary_correction_capabilities,
+    )
+
+    for capability in build_dataset_vocabulary_correction_capabilities():
         capabilities.register(capability)
 
 
@@ -586,7 +614,9 @@ def build_capability_registry(connectors: ConnectorRegistry | None = None) -> Ca
     register_compliance_capabilities(registry)
     register_phi_classification(registry, resolved_connectors)
     register_phi_reidentify(registry)
+    register_phi_resolve_provider_names(registry)
     register_structured_dataset_correction(registry)
+    register_dataset_vocabulary_correction(registry)
     register_user_erasure(registry)
     register_insight_capabilities(registry)
     discover_capabilities(registry)

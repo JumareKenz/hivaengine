@@ -23,6 +23,7 @@ from typing import Any, ClassVar
 import httpx
 from pydantic import BaseModel
 
+from app.core.phi_transforms import redact_free_text
 from app.providers.task_types import TaskType
 from app.tools.connectors.base import (
     Connector,
@@ -192,12 +193,27 @@ class RestApiConnector:
             )
 
         records = payload if isinstance(payload, list) else [payload]
-        data = records if all(isinstance(r, dict) for r in records) else None
+        is_row_shaped = all(isinstance(r, dict) for r in records)
+        data = records if is_row_shaped else None
+
+        from app.tools.connectors.phi_redacting import transform_rows_for_llm_narration
 
         try:
+            if is_row_shaped:
+                narration_records = await transform_rows_for_llm_narration(ctx, self.connector_type, records)
+                narration_json = json.dumps(narration_records)
+            else:
+                # Not a flat list of objects (e.g. a bare scalar/array response) — no per-column
+                # policy can key off it, so there's nothing for transform_rows_for_llm_narration to
+                # resolve. Fall back to the same regex backstop `PhiRedactingConnector` itself uses
+                # for narrative text, rather than sending this shape through unexamined.
+                narration_json = redact_free_text(json.dumps(payload))
             answer = await router.generate(
-                f"Answer this question using only the JSON data below, concisely.\n"
-                f"Question: {natural_language_query}\nJSON: {json.dumps(payload)[:6000]}",
+                f"Answer this question using only the JSON data below, concisely. Some values may "
+                f"already be de-identified tokens or generalized (e.g. a token starting with "
+                f"'phi_tok_', or a birth year instead of a full date) rather than original "
+                f"values — treat them as opaque/approximate, do not claim to know the real value.\n"
+                f"Question: {natural_language_query}\nJSON: {narration_json[:6000]}",
                 task=TaskType.REASONING,
                 temperature=0.0,
             )

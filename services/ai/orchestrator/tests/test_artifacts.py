@@ -15,6 +15,7 @@ from app.graph.nodes._artifacts import (
     document_artifact,
     heatmap_artifact,
     kpi_card_artifact,
+    resolve_ticket_artifact,
     table_artifact,
     trend_line_artifact,
     workflow_editor_artifact,
@@ -223,3 +224,32 @@ class TestTableArtifactUnaffected:
         table = table_artifact(data, source="s", created_by=AgentName.CAPABILITY)
         assert table is not None
         assert table.type == "table"
+
+
+class TestResolveTicketArtifact:
+    """Real bug found live (M&E field-test simulation, 2026-08-09): data.resolve_provider_names'
+    output (ticket/resolve_url/expires_in_seconds) has no document/table/chart shape, so it reached
+    the chat UI as nothing but raw JSON prose — no structured way for a frontend to actually redeem
+    the ticket. This is the artifact that closes that gap, matching document_artifact's own
+    precedent for turning a capability's non-conversational output into something a caller can act
+    on directly rather than parse out of narration text."""
+
+    def test_produces_an_action_artifact_with_the_real_ticket_fields(self):
+        artifact = resolve_ticket_artifact(
+            ticket="eyJhbGciOi...", resolve_url="https://phi-relay.hiva.chat/resolve",
+            expires_in_seconds=300, created_by=AgentName.CAPABILITY, source="data.resolve_provider_names",
+        )
+        assert artifact.type == "action"
+        assert artifact.spec["actionType"] == "resolve_provider_names"
+        assert artifact.spec["ticket"] == "eyJhbGciOi..."
+        assert artifact.spec["resolve_url"] == "https://phi-relay.hiva.chat/resolve"
+        assert artifact.spec["expires_in_seconds"] == 300
+
+    def test_never_returns_none_unlike_the_data_shape_builders(self):
+        # Unlike chart/table/heatmap builders, there's no "doesn't fit this shape" case here — the
+        # capability that produces this output always has a real ticket by the time it succeeds.
+        artifact = resolve_ticket_artifact(
+            ticket="t", resolve_url="https://x", expires_in_seconds=1,
+            created_by=AgentName.CAPABILITY, source="s",
+        )
+        assert artifact is not None

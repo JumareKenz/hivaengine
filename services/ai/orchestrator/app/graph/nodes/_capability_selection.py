@@ -19,14 +19,17 @@ both filters, so this is forward-looking, not a current restriction.
 
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 
+from app.core.database import async_session
+from app.core.dataset_queries import get_tenant_dataset, list_dataset_columns
 from app.core.graph_state import GraphState  # noqa: F401  (referenced in docstrings/typing below)
-from app.fabric.adapters import PostgresLifecycleStore, list_tenant_connections
+from app.fabric.adapters import PostgresLifecycleStore, list_tenant_connections, resolve_internal_tenant_id
 from app.fabric.host import CapabilityHost, effective_roles
 from app.fabric.registry import get_capability_registry
 from app.fabric.workflows import get_workflow_registry
@@ -147,6 +150,16 @@ user-preference-storage capability today), you MUST NOT reply as though you save
 false promise the platform cannot keep, and a later conversation will genuinely have no memory of \
 it. Be honest instead: acknowledge the request but say plainly that you don't have a way to save \
 preferences across conversations right now, in a "none" (direct_reply) response.
+
+Your "rationale" must accurately describe why you made this choice — never claim something was \
+recalled from prior conversation turns, past analyses, or earlier context unless it is genuinely \
+present in a "Recent turns in this same conversation" or recalled-context system message you \
+actually received THIS turn (most turns receive neither — check before claiming either exists). \
+If you choose kind="none" and answer a question about the tenant's own connected data from your \
+own general/background knowledge rather than a real capability, say so honestly in both \
+"rationale" and "direct_reply" (e.g. "general knowledge about this kind of system, not checked \
+against this tenant's actual data") — never imply the answer came from checking real data, or \
+from something established earlier in this conversation, when it did not.
 
 Respond with ONLY a JSON object, no prose, matching this shape:
 
@@ -386,6 +399,148 @@ async def _build_catalogue(
     return capabilities, workflows, multi_connections_by_type, capabilities_by_name
 
 
+_STEP_REF_RE = re.compile(r"^\$steps\.([A-Za-z0-9_\-]+)(?:\.([A-Za-z0-9_\-]+))?")
+
+_FOR_EACH_OUTPUT_FIELDS = frozenset({"items", "items_evaluated", "items_failed"})
+"""What a for-each step actually emits — see `_run_for_each_step` in the composition engine, which
+aggregates per-item results under these keys rather than passing through the capability's own
+output model. Mirrored here rather than imported because this module validates a plan without
+importing the engine's internals; the composition tests own keeping the two honest."""
+
+
+def _step_references(value: Any) -> list[str]:
+    """Every `$steps.…` placeholder anywhere inside a step's `input` template or `for_each`."""
+    if isinstance(value, str):
+        return [value] if value.startswith("$steps.") else []
+    if isinstance(value, dict):
+        return [ref for v in value.values() for ref in _step_references(v)]
+    if isinstance(value, list):
+        return [ref for v in value for ref in _step_references(v)]
+    return []
+
+
+def _validate_step_output_references(
+    steps: list[WorkflowStep], by_name: dict[str, CapabilityDescriptor]
+) -> None:
+    """Reject a plan that reads a field the producing capability does not actually return.
+
+    Real failure, reproduced twice (2026-08-10 Q16, 2026-08-11 provider-name resolution). The model
+    composed `data.query_uploads` -> for_each `$steps.q.rows` -> `data.resolve_provider_names`.
+    There is no `rows` field on that output — it is `data` — so `_resolve_dotted` returned None (its
+    documented "a typo'd path yields an empty field, not a crash" contract), and the plan died two
+    layers later as `for_each source '$steps.q.rows' did not resolve to a list (got NoneType)`.
+
+    That message names the symptom and not the cause, so the replan had nothing to correct and
+    guessed a different wrong field; the second failure exhausted the round budget and the turn
+    ended by asking the user which column held the clinician identifiers — a column the plan had
+    just queried. A wrong field name became an unanswerable question.
+
+    The `None`-on-typo contract is right for a hand-written workflow, where a human reads the
+    output model and a mistake is caught in review. It is wrong for a plan an LLM composes at
+    runtime from capability descriptions, because guessing a plausible field name is exactly the
+    failure mode to expect. So this checks the guess against the declared `output_model` here,
+    where hallucinated capability NAMES are already the caller's concern, and refuses the plan
+    before any capability runs — with the real field names in the message, so the retry is informed
+    rather than another guess.
+
+    Capabilities absent from `by_name` are skipped deliberately, preserving this function's
+    established division of labour: an unknown capability name stays `Planner.plan()`'s to reject.
+    """
+    step_ids = {step.id for step in steps}
+    for step in steps:
+        for ref in _step_references(step.input) + _step_references(step.for_each or ""):
+            match = _STEP_REF_RE.match(ref)
+            if match is None:
+                continue
+            source_id, field = match.group(1), match.group(2)
+            if source_id not in step_ids:
+                raise ValueError(f"step {step.id!r} reads {ref!r}, but no step {source_id!r} exists")
+            if field is None:
+                continue  # whole-output reference — always valid
+
+            producer = next(s for s in steps if s.id == source_id)
+
+            if producer.for_each:
+                # A for-each step does not emit its capability's own output shape: the engine
+                # aggregates the per-item results into {items, items_evaluated, items_failed}
+                # (`_run_for_each_step`). Validating those reads against the capability's model
+                # would reject `$steps.<id>.items` — the documented way to consume a fan-out, and
+                # exactly what the registered `insight.compare_datasets` workflow does.
+                if field not in _FOR_EACH_OUTPUT_FIELDS:
+                    raise ValueError(
+                        f"step {step.id!r} reads {ref!r}, but {source_id!r} is a for-each step, "
+                        f"whose output fields are: {', '.join(sorted(_FOR_EACH_OUTPUT_FIELDS))}"
+                    )
+                continue
+
+            descriptor = by_name.get(producer.capability)
+            output_model = getattr(descriptor, "output_model", None) if descriptor else None
+            if output_model is None:
+                continue  # nothing declared to check against
+            fields = set(getattr(output_model, "model_fields", {}))
+            if fields and field not in fields:
+                raise ValueError(
+                    f"step {step.id!r} reads {ref!r}, but {producer.capability!r} returns no field "
+                    f"{field!r} — its fields are: {', '.join(sorted(fields))}"
+                )
+
+
+
+async def _plan_with_one_correction(
+    parsed: dict[str, Any],
+    capabilities: list[CapabilityDescriptor],
+    *,
+    router: Any,
+    messages: list[dict[str, str]],
+) -> tuple[Selection, dict[str, Any] | None]:
+    """Build the plan; on a validation failure, show the model its own error and let it fix it.
+
+    Validation alone made things worse before this. Catching `$steps.q.rows` at plan time stopped
+    the wasted execution and the nonsense follow-up question, but a rejected plan fell through the
+    caller's broad `except` to the generic fallback — so the user went from a confusing question to
+    "Something went wrong reaching the connected data source", which is no better and arguably less
+    honest.
+
+    The error text already contains exactly what is needed to fix it ("returns no field 'rows' —
+    its fields are: answer, confidence, data, ..."), and the model that wrote the plan is the one
+    that can act on it. Feeding it back is the same shape as the tabular connector's single retry
+    of a declined quantitative classification: bounded to one extra call, taken only on the
+    specific failure it can repair, and never a substitute for the check itself — the corrected
+    plan is validated again on exactly the same terms and is dropped if it is still wrong.
+    """
+    try:
+        return _build_plan_selection(parsed, capabilities), None
+    except ValueError as exc:
+        # Captured here: Python unbinds `exc` at the end of the except block, so reading it below
+        # would NameError on precisely the path this function exists to handle.
+        problem = str(exc)
+        logger.info("Plan failed reference validation; asking the model to correct it once: %s", problem)
+
+    correction = (
+        f"The plan you just produced is invalid: {problem}\n"
+        "Reply with the corrected plan as the same JSON object. Use only field names listed above "
+        "for that step's capability; do not invent a field. If no listed field carries what you "
+        "need, choose a different approach instead of guessing."
+    )
+    response = await router.chat_with_usage(
+        [*messages, {"role": "assistant", "content": json.dumps(parsed)},
+         {"role": "user", "content": correction}],
+        task=TaskType.REASONING,
+        temperature=0.0,
+    )
+    usage = response.usage
+    retry_usage = {
+        "purpose": "selection_plan_correction", "provider": usage.provider, "model": usage.model,
+        "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens, "latency_ms": usage.latency_ms,
+    }
+    corrected = json.loads(response.content)
+    if corrected.get("kind") != "plan":
+        return Selection.model_validate(corrected), retry_usage
+    # Re-validated on identical terms — a correction that is still wrong is still refused.
+    return _build_plan_selection(corrected, capabilities), retry_usage
+
+
 def _build_plan_selection(parsed: dict[str, Any], capabilities: list[CapabilityDescriptor]) -> Selection:
     """Turns the LLM's raw `steps` JSON into a validated, ephemeral `WorkflowDefinition`, reusing
     the Composition Engine's own structural validation (`WorkflowStep`/`WorkflowDefinition`
@@ -428,6 +583,7 @@ def _build_plan_selection(parsed: dict[str, Any], capabilities: list[CapabilityD
         expected_outputs=[step.id for step in steps],
     )
     WorkflowGraph(definition)  # raises InvalidWorkflowGraph on a cycle/dangling reference — no I/O
+    _validate_step_output_references(steps, by_name)
 
     return Selection(
         kind="plan",
@@ -455,6 +611,47 @@ def _ask_which_connection(candidates: list[dict]) -> Selection:
             f"answer it — which one did you mean?\n{options}"
         ),
     )
+
+
+_FALSE_MEMORY_PHRASES = (
+    "prior conversation", "previous conversation", "already known from",
+    "previously discussed", "earlier in this conversation", "recalled from",
+    "established earlier", "as we discussed", "as previously",
+)
+"""Real bug found live (2026-08-09): on a genuinely fresh conversation (recent_turns and
+recalled_context both empty — nothing about prior context was ever in the prompt this turn), the
+selection LLM's own free-text `rationale` claimed the answer was "already known from prior
+conversation memory" — a claim with no textual basis in anything it actually received. Adding a
+prompt instruction asking for an honest rationale did NOT change this: at temperature=0.0, three
+separate live retries against production produced the byte-identical false claim every time — the
+same "a soft instruction the LLM might not follow isn't a caveat a caller can rely on" lesson
+Finding 2 (data.query_uploads' sample-size disclosure) already established this session, applied
+here to a free-text claim instead of a numeric fact. Unlike that fix, this text can't be replaced
+wholesale with a fixed template (the LLM's own reasoning is real and worth keeping) — instead this
+narrowly catches the one thing the CODE can prove false with certainty: a memory/recall claim when
+the code itself knows, unambiguously, that no prior-turn or recalled-context material was ever
+provided this call."""
+
+
+def _correct_false_memory_claim(
+    selection: "Selection", *, recent_turns: list[dict[str, str]] | None, recalled_context: str | None
+) -> "Selection":
+    if recent_turns or recalled_context:
+        return selection  # real context WAS provided — nothing here is checkably false
+    rationale_lower = selection.rationale.lower()
+    if not any(phrase in rationale_lower for phrase in _FALSE_MEMORY_PHRASES):
+        return selection
+    logger.warning(
+        "Selection rationale claimed prior conversation memory that was never provided this "
+        "turn — correcting deterministically. Original rationale: %r", selection.rationale,
+    )
+    return selection.model_copy(update={
+        "rationale": (
+            "Answered from general/background knowledge, not from this conversation's own prior "
+            "turns or any recalled context — none was provided this turn. (Automatically "
+            "corrected: the model's own stated rationale incorrectly claimed otherwise.)"
+        )
+    })
 
 
 def _enforce_connection_disambiguation(
@@ -557,6 +754,144 @@ def _enforce_connection_disambiguation(
     return selection
 
 
+async def _hinted_upload_dataset(ctx: CapabilityContext) -> dict[str, str] | None:
+    """`ctx.connection_id` (== `turn_input.connection_id_hint`, see `_capability_context.py`) only
+    ever gets checked against `list_tenant_connections` today (`_build_catalogue`'s
+    `multi_connections_by_type`) — the registered-`Connection` table, a completely different thing
+    from an uploaded `StructuredDataset`. That's why a frontend-supplied `connection_id_hint`
+    pointing at a dataset_id was silently doing nothing: nothing ever looked it up as a dataset.
+
+    Resolves the hint against `structured_datasets` specifically, tenant-scoped exactly like the
+    dashboard endpoints (`get_tenant_dataset`, same cross-tenant-existence-hiding convention) — so
+    a hallucinated or cross-tenant id resolves to `None` here exactly as it would there, never
+    trusted outright. Returns just enough for one prompt sentence, not the whole row."""
+    if not ctx.connection_id:
+        return None
+    try:
+        dataset_uuid = uuid.UUID(ctx.connection_id)
+    except ValueError:
+        return None  # not a UUID at all -> definitely not a dataset id; let the normal connection-hint path (if any) handle it
+
+    internal_tenant_id = await resolve_internal_tenant_id(ctx.tenant_id)
+    if internal_tenant_id is None:
+        return None
+
+    async with async_session() as session:
+        dataset = await get_tenant_dataset(session, uuid.UUID(internal_tenant_id), dataset_uuid)
+        if dataset is None or dataset.status != "ready":
+            return None
+        columns = await list_dataset_columns(session, dataset.dataset_id)
+    return {
+        "dataset_id": str(dataset.dataset_id),
+        "display_name": dataset.display_name,
+        # Carried so `_require_dataset_grounding` can tell a question about THIS dataset from an
+        # unrelated one, without a second round trip.
+        "column_names": [c.column_name for c in columns],
+    }
+
+
+_DATASET_REFERENCE_WORDS = frozenset({
+    "dataset", "datasets", "data", "file", "spreadsheet", "upload", "uploaded",
+    "records", "rows", "columns", "fields", "table",
+})
+
+
+def _mentions_the_dataset(user_text: str, dataset: dict[str, Any]) -> bool:
+    """Is this question about the dataset the user currently has selected?
+
+    Deliberately narrow and lexical. It answers only "could the selected dataset possibly be the
+    subject here?", which is enough to decide whether declining to look at it is a defect — a
+    question that names no column, no dataset word, and not the dataset itself is one the model is
+    entitled to answer from general knowledge.
+    """
+    words = {w for w in re.split(r"[^a-z0-9]+", user_text.lower()) if w}
+    if words & _DATASET_REFERENCE_WORDS:
+        return True
+    if any(w for w in re.split(r"[^a-z0-9]+", dataset["display_name"].lower()) if w and w in words):
+        return True
+    # A single distinctive column word is enough. Requiring EVERY token of a column name missed
+    # "if you were coaching a clinician in the highest-workload cohort, what would you investigate
+    # first?" — unmistakably about the dataset, but `Clinician Name` needs "name" and
+    # `Clinician Type` needs "type", so neither matched and the answer came back as generic
+    # coaching advice with no data in it at all. Short tokens are ignored so an `id`/`no` column
+    # cannot make every message look like a dataset question; the cost of a false positive here is
+    # only an extra grounding lookup, while the cost of a false negative is an ungrounded answer.
+    return any(
+        len(token) >= 4 and token in words
+        for name in dataset.get("column_names", ())
+        for token in re.split(r"[^a-z0-9]+", name.lower())
+    )
+
+
+def _require_dataset_grounding(
+    selection: Selection,
+    *,
+    user_text: str,
+    dataset: dict[str, Any] | None,
+    capabilities_by_name: dict[str, CapabilityDescriptor],
+) -> Selection:
+    """Refuse to answer a question ABOUT a selected dataset without looking at the dataset.
+
+    Real defect found live (2026-08-10, analyst field test). Asked "what data-quality limitations
+    could materially affect the conclusions we draw from this dataset?", the selector chose no
+    capability at all — its own rationale conceded the tools existed ("they can return schema or
+    run queries") and declined them anyway — and the answer was a plausible, fluent, entirely
+    generic lecture: a mix of ICD-10 and SNOMED codes, implausible lengths of stay, zip-code
+    suppression. None of it was true of the dataset in front of it, which has no diagnosis codes,
+    no stays and no zip codes; what it does have — 31% of values exactly zero, 124 of 385 metrics
+    covering fewer than 30 clinicians, and a single reporting period that rules out every
+    trend question — went unmentioned, because nothing looked.
+
+    This is the false-memory defect in another costume: an ungrounded assertion offered with the
+    same confidence as a grounded one. Same remedy, for the same reason — a prompt asking the model
+    to check first is advice it can decline, so the code declines on its behalf.
+    """
+    if dataset is None or selection.kind != "none":
+        return selection
+    if not _mentions_the_dataset(user_text, dataset):
+        return selection  # genuinely off-topic; general knowledge is the right source
+    if _SCHEMA_GROUNDING_CAPABILITY not in capabilities_by_name:
+        return selection
+    logger.warning(
+        "Selection declined every capability for a question about the selected dataset %r — "
+        "forcing %s so the answer is grounded. Original rationale: %r",
+        dataset["display_name"], _SCHEMA_GROUNDING_CAPABILITY, selection.rationale,
+    )
+    return selection.model_copy(update={
+        "kind": "capability",
+        # `name`/`payload`, the fields planner.py actually reads — `model_copy` does not validate,
+        # so inventing a plausible-looking field here silently produces a nameless selection that
+        # the executor reports as an unknown tool.
+        "name": _SCHEMA_GROUNDING_CAPABILITY,
+        "payload": {},
+        "connection_id": dataset["dataset_id"],
+        "direct_reply": None,
+        "rationale": (
+            f"The question is about the selected dataset, so it is answered from that dataset's "
+            f"real profile rather than from background knowledge. (Automatically corrected: the "
+            f"model chose to answer without looking. Its own reason was: {selection.rationale})"
+        ),
+    })
+
+
+_SCHEMA_GROUNDING_CAPABILITY = "data.schema_uploads"
+"""The capability that describes an uploaded dataset from its actual contents — column
+cardinalities, real distinct values, numeric statistics, blank and zero counts. Which makes it the
+right floor for any dataset question the selector would otherwise answer from nothing."""
+
+
+def _uploaded_dataset_hint_block(dataset: dict[str, str]) -> str:
+    return (
+        f"The user has an uploaded dataset explicitly selected right now: "
+        f'"{dataset["display_name"]}" (dataset_id: {dataset["dataset_id"]}).\n'
+        'If the message is a question about data (a metric, a trend, a comparison — anything that '
+        'sounds like it could be answered from a spreadsheet), strongly prefer '
+        '"data.query_uploads" over "data.query" or any other generic query capability, and set '
+        f'"connection_id" to "{dataset["dataset_id"]}". Only choose something else if the message '
+        "clearly isn't about this dataset at all."
+    )
+
+
 async def select_capability_or_workflow(
     user_text: str,
     ctx: CapabilityContext,
@@ -578,11 +913,18 @@ async def select_capability_or_workflow(
     conversation's own prior turns — distinct from `recalled_context` (which searches PAST
     conversations): this closes the "that claim"/"the first one we looked at" gap found live,
     where a plain follow-up within one active chat had no way to resolve at all before this param
-    existed. All `None` (every call site before this increment, and every turn with nothing
+    existed. `ctx.connection_id` (== `turn_input.connection_id_hint`) is separately resolved
+    against `structured_datasets` here (`_hinted_upload_dataset`) — it was previously only ever
+    checked against registered `Connection` rows (`multi_connections_by_type`, built from
+    `list_tenant_connections`), so a frontend hinting an uploaded dataset's id had no effect on
+    this prompt at all; that gap is what let the planner route to the generic `data.query`
+    capability instead of `data.query_uploads` even when a dataset was explicitly selected. All
+    `None`/not-a-dataset-id (every call site before this increment, and every turn with nothing
     relevant found) leaves the prompt byte-identical to before any of these params existed."""
     from app.providers.model_router import get_model_router  # deferred, matches planner.py
 
     capabilities, workflows, multi_connections_by_type, capabilities_by_name = await _build_catalogue(ctx)
+    hinted_dataset = await _hinted_upload_dataset(ctx)
 
     messages = [
         {
@@ -621,6 +963,8 @@ async def select_capability_or_workflow(
                 ),
             }
         )
+    if hinted_dataset:
+        messages.append({"role": "system", "content": _uploaded_dataset_hint_block(hinted_dataset)})
     if recent_artifact:
         messages.append(
             {
@@ -675,16 +1019,30 @@ async def select_capability_or_workflow(
             "total_tokens": usage.total_tokens, "latency_ms": usage.latency_ms,
         }
         parsed = json.loads(response.content)
-        selection = (
-            _build_plan_selection(parsed, capabilities)
-            if parsed.get("kind") == "plan"
-            else Selection.model_validate(parsed)
-        )
+        if parsed.get("kind") == "plan":
+            selection, retry_usage = await _plan_with_one_correction(
+                parsed, capabilities, router=router, messages=messages,
+            )
+            if retry_usage is not None:
+                llm_usage = retry_usage
+        else:
+            selection = Selection.model_validate(parsed)
         selection = _enforce_connection_disambiguation(
             selection,
             capabilities_by_name=capabilities_by_name,
             workflow_lookup=get_workflow_registry().resolve,
             multi_connections_by_type=multi_connections_by_type,
+        )
+        logger.info(
+            "Selection context this turn: recent_turns=%s recalled_context=%s rationale=%r",
+            bool(recent_turns), repr(recalled_context)[:200] if recalled_context else None, selection.rationale,
+        )
+        selection = _correct_false_memory_claim(
+            selection, recent_turns=recent_turns, recalled_context=recalled_context
+        )
+        selection = _require_dataset_grounding(
+            selection, user_text=user_text, dataset=hinted_dataset,
+            capabilities_by_name=capabilities_by_name,
         )
         return selection.model_copy(update={"llm_usage": llm_usage})
     except Exception as exc:  # noqa: BLE001 — any parse/LLM/validation failure must not crash the turn

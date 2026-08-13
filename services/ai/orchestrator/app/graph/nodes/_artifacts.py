@@ -74,6 +74,33 @@ def document_artifact(
     )
 
 
+def resolve_ticket_artifact(
+    *, ticket: str, resolve_url: str, expires_in_seconds: int, created_by: AgentName, source: str
+) -> ArtifactRef:
+    """For `data.resolve_provider_names`-shaped output (ResolveProviderNamesOutput: ticket/
+    resolve_url/expires_in_seconds) — a real, actionable next step (redeem this ticket to reveal a
+    name), not a document and not tabular data, so neither `document_artifact` nor `table_artifact`
+    fit. Without a structured artifact, the frontend has nothing to act on but a raw ticket string
+    buried in `final_response` prose — the same gap that made `reporting.render`'s output need
+    `document_artifact` rather than leaving a caller to parse `content_base64` out of chat text.
+    `type="action"` is new (no other builder in this module produces it) — the shape is generic
+    enough (`actionType` names which action, everything else is that action's own fields) that a
+    frontend can route future non-document, non-chart capability results through the same
+    discriminator, not one bespoke artifact type per future ticket-shaped capability."""
+    return ArtifactRef(
+        artifact_id=str(uuid.uuid4()),
+        type="action",
+        spec={
+            "actionType": "resolve_provider_names",
+            "ticket": ticket,
+            "resolve_url": resolve_url,
+            "expires_in_seconds": expires_in_seconds,
+            "source_connector": source,
+        },
+        created_by_agent=created_by,
+    )
+
+
 def _is_numeric(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 

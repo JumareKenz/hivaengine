@@ -1,5 +1,6 @@
 from app.core import bootstrap  # noqa: F401, E402 — must run before any `shared.*` import below
 
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -13,7 +14,9 @@ from app.api.v2.artifacts import router as artifacts_router
 from app.api.v2.capabilities import router as capabilities_router
 from app.api.v2.connections import router as connections_router
 from app.api.v2.conversations import router as conversations_router
+from app.api.v2.dashboard import router as dashboard_router
 from app.api.v2.data_uploads import router as data_uploads_router
+from app.api.v2.data_uploads import sweep_orphaned_ingestions
 from app.api.v2.memories import router as memories_router
 from app.api.v2.workflows import router as workflows_router
 from app.api.v2.workspaces import router as workspaces_router
@@ -69,6 +72,17 @@ async def lifespan(app: FastAPI):
         # not midway through serving traffic.
         app.state.capability_registry = get_capability_registry()
 
+        # Background upload ingestion (app/api/v2/data_uploads.py) is in-process asyncio.create_task
+        # with no durable queue behind it — a dataset left at status="ingesting" here can only mean
+        # its background task died with a previous process lifetime (this one, mid-restart). Fail
+        # those out explicitly rather than leave them silently stuck forever with nothing left
+        # running to ever finish them.
+        swept = await sweep_orphaned_ingestions()
+        if swept:
+            logging.getLogger("hiva.startup").warning(
+                "Marked %d dataset(s) failed — stuck in 'ingesting' from a previous process lifetime.", swept
+            )
+
         try:
             yield
         finally:
@@ -112,6 +126,7 @@ app.include_router(analytics_router)
 app.include_router(workspaces_router)
 app.include_router(artifacts_router)
 app.include_router(data_uploads_router)
+app.include_router(dashboard_router)
 
 Instrumentator().instrument(app).expose(app)
 

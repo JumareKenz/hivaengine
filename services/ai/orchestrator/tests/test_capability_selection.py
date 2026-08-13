@@ -20,6 +20,7 @@ from app.graph.nodes._capability_selection import (
     Selection,
     _build_catalogue,
     _build_plan_selection,
+    _correct_false_memory_claim,
     _declared_variables,
     _workflow_is_visible,
     select_capability_or_workflow,
@@ -43,7 +44,17 @@ class _FakeInput(BaseModel):
 
 
 class _FakeOutput(BaseModel):
+    """Declares the fields these tests' plan fixtures actually read.
+
+    `anomalies` is not decoration: plan-time validation now checks every `$steps.<id>.<field>`
+    reference against the producing capability's declared output model, so a fixture whose model
+    omits a field its own plan reads is indistinguishable from the real defect that check exists to
+    catch (a model guessing `$steps.q.rows` from a capability that returns `data`). The real
+    `claims.anomaly` does return `anomalies`, so declaring it here keeps the fixture faithful
+    rather than merely quiet."""
+
     ok: bool = True
+    anomalies: list[dict] = []
 
 
 class _FakeCapability:
@@ -155,6 +166,86 @@ class TestDeclaredVariables:
 
 @pytest.mark.asyncio
 class TestSelectCapabilityOrWorkflow:
+    async def test_prompt_requires_an_honest_rationale_not_a_false_memory_claim(self, monkeypatch):
+        """Real bug found live (2026-08-09): on a genuinely fresh conversation (zero prior turns,
+        so the "Recent turns..." system message this test's own sibling
+        `test_recent_turns_absent_leaves_prompt_at_two_messages` confirms is OMITTED entirely when
+        empty), the LLM answered a question about the tenant's own dataset from general background
+        knowledge, then claimed in `rationale` that the answer was "already known from prior
+        conversation memory" — a claim with no textual basis anywhere in what it actually received
+        this turn. Nothing in the prompt asked for an accurate rationale or warned against this
+        specific false claim; this proves the fix ships. Live LLM compliance was verified
+        separately, the same way every other prompt-driven fix this session was — this test only
+        proves the instruction is actually in the prompt the model sees."""
+        registry = CapabilityRegistry()
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
+        fake = _FakeRouter({"kind": "none", "name": None, "payload": {}, "rationale": "x", "direct_reply": "y"})
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: fake)
+
+        await select_capability_or_workflow("what does this metric measure?", _ctx())
+
+        system_prompt = fake.messages[0]["content"]
+        assert "never claim something was recalled from prior conversation turns" in system_prompt
+        assert "general/background knowledge" in system_prompt
+
+    async def test_false_memory_claim_is_corrected_when_no_context_was_actually_given(self, monkeypatch):
+        """The deterministic backstop for the same bug — the prompt instruction alone did NOT
+        change the model's behavior at temperature=0.0 (three live retries against production
+        produced the byte-identical false claim every time), so this must not depend on LLM
+        compliance at all. `recent_turns`/`recalled_context` are both omitted here, exactly the
+        live-reproduced scenario — the code can prove the rationale's claim false with certainty."""
+        registry = CapabilityRegistry()
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
+        fake = _FakeRouter({
+            "kind": "none", "name": None, "payload": {},
+            "rationale": "The user asks for a definition of the metric, which is already known "
+                         "from prior conversation memory. No data query or capability is needed.",
+            "direct_reply": "It measures X.",
+        })
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: fake)
+
+        selection = await select_capability_or_workflow("what does this metric measure?", _ctx())
+
+        assert "prior conversation" not in selection.rationale.lower()
+        assert "general/background knowledge" in selection.rationale
+        assert selection.direct_reply == "It measures X."  # the actual answer text is untouched
+
+    async def test_memory_claim_is_left_alone_when_recent_turns_were_genuinely_provided(self, monkeypatch):
+        """The correction must be conditional, not unconditional censorship of the phrase — when
+        recent_turns really was provided this call, a rationale referencing it is not false."""
+        registry = CapabilityRegistry()
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
+        fake = _FakeRouter({
+            "kind": "none", "name": None, "payload": {},
+            "rationale": "Resolved from earlier in this conversation, where the metric was named.",
+            "direct_reply": "It measures X.",
+        })
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: fake)
+
+        selection = await select_capability_or_workflow(
+            "what does that measure?", _ctx(), recent_turns=[{"role": "user", "text": "tell me about metric X"}],
+        )
+
+        assert "earlier in this conversation" in selection.rationale
+
+    async def test_unrelated_rationale_is_never_touched(self, monkeypatch):
+        registry = CapabilityRegistry()
+        registry.register(_FakeCapability("a.cap"))
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
+        fake = _FakeRouter({
+            "kind": "capability", "name": "a.cap", "payload": {"value": "x"},
+            "rationale": "This directly matches the capability's stated purpose.", "direct_reply": None,
+        })
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: fake)
+
+        selection = await select_capability_or_workflow("do the thing", _ctx())
+
+        assert selection.rationale == "This directly matches the capability's stated purpose."
+
     async def test_happy_path_capability_selection(self, monkeypatch):
         registry = CapabilityRegistry()
         registry.register(_FakeCapability("a.cap"))
@@ -359,6 +450,44 @@ class TestBuildPlanSelection:
         }
         with pytest.raises(Exception):  # InvalidWorkflowGraph: dangling for_each step reference
             _build_plan_selection(parsed, self._capabilities())
+
+
+class TestCorrectFalseMemoryClaim:
+    """Direct, isolated unit tests of the deterministic backstop — no LLM, no registry, just the
+    pure correction logic."""
+
+    def _selection(self, rationale: str) -> Selection:
+        return Selection(kind="none", rationale=rationale, direct_reply="answer text")
+
+    def test_corrects_when_no_context_and_a_false_claim(self):
+        selection = self._selection("already known from prior conversation memory")
+        result = _correct_false_memory_claim(selection, recent_turns=None, recalled_context=None)
+        assert "prior conversation" not in result.rationale.lower()
+        assert "general/background knowledge" in result.rationale
+
+    def test_leaves_untouched_when_recent_turns_present(self):
+        selection = self._selection("resolved from prior conversation turns")
+        result = _correct_false_memory_claim(
+            selection, recent_turns=[{"role": "user", "text": "hi"}], recalled_context=None
+        )
+        assert result.rationale == selection.rationale
+
+    def test_leaves_untouched_when_recalled_context_present(self):
+        selection = self._selection("recalled from an earlier session")
+        result = _correct_false_memory_claim(selection, recent_turns=None, recalled_context="past analysis notes")
+        assert result.rationale == selection.rationale
+
+    def test_leaves_untouched_when_rationale_makes_no_memory_claim(self):
+        selection = self._selection("this is general knowledge about the domain")
+        result = _correct_false_memory_claim(selection, recent_turns=None, recalled_context=None)
+        assert result.rationale == selection.rationale
+
+    def test_never_touches_direct_reply(self):
+        """The correction must only ever affect the internal rationale — the actual user-facing
+        answer text is a completely separate field and must be untouched either way."""
+        selection = self._selection("already known from prior conversation memory")
+        result = _correct_false_memory_claim(selection, recent_turns=None, recalled_context=None)
+        assert result.direct_reply == "answer text"
 
 
 @pytest.mark.asyncio
@@ -668,3 +797,308 @@ class TestCapabilityContextFromState:
         }
         ctx = capability_context_from_state(state)
         assert ctx.tenant_id == "real-external-org-id"
+
+
+class TestHintedUploadDataset:
+    """`_hinted_upload_dataset` — the fix for the gap frontend integration testing found:
+    `connection_id_hint` was only ever checked against registered `Connection` rows, never against
+    `structured_datasets`, so a frontend hinting an uploaded dataset's id had no effect on capability
+    selection at all. Real Postgres exercise (uploads via the real route), matching this suite's
+    established convention (see test_dashboard.py's own docstring) rather than a fake DB layer."""
+
+    @pytest.fixture
+    async def org_id(self):
+        import uuid as _uuid
+
+        from app.core.database import async_session as _async_session
+        from app.core.phi_vault_database import phi_vault_session
+        from app.models.phi_token_vault import PhiTenantKey, PhiTokenVault
+        from app.models.structured_dataset import StructuredDataset, StructuredDatasetColumn, StructuredDatasetRow
+        from app.models.tenant import Tenant
+        from sqlalchemy import delete, select as sa_select
+
+        org = f"test-org-{_uuid.uuid4()}"
+        yield org
+
+        async with _async_session() as session:
+            tenant = (
+                await session.execute(sa_select(Tenant).where(Tenant.chatbot_platform_org_id == org))
+            ).scalar_one_or_none()
+            if tenant is not None:
+                dataset_ids_subq = sa_select(StructuredDataset.dataset_id).where(StructuredDataset.tenant_id == tenant.tenant_id)
+                await session.execute(delete(StructuredDatasetRow).where(StructuredDatasetRow.dataset_id.in_(dataset_ids_subq)))
+                await session.execute(delete(StructuredDatasetColumn).where(StructuredDatasetColumn.dataset_id.in_(dataset_ids_subq)))
+                await session.execute(delete(StructuredDataset).where(StructuredDataset.tenant_id == tenant.tenant_id))
+                await session.execute(delete(Tenant).where(Tenant.tenant_id == tenant.tenant_id))
+            await session.commit()
+
+        if tenant is not None:
+            async with phi_vault_session() as session:
+                await session.execute(delete(PhiTokenVault).where(PhiTokenVault.tenant_id == tenant.tenant_id))
+                await session.execute(delete(PhiTenantKey).where(PhiTenantKey.tenant_id == tenant.tenant_id))
+                await session.commit()
+
+    async def _upload(self, org_id: str, csv_bytes: bytes) -> str:
+        import asyncio
+        import io
+
+        from app.api.v2 import data_uploads as data_uploads_module
+        from app.api.v2.data_uploads import upload_tabular_dataset
+        from app.core.database import async_session as _async_session
+        from fastapi import UploadFile
+
+        # Upload is asynchronous (data_uploads.py's module docstring) — status only reaches
+        # "ready" once the background task finishes, and _hinted_upload_dataset requires exactly
+        # that, so this must wait for it rather than just the initial "ingesting" response.
+        admin = UserContext(user_id="admin-1", tenant_id=org_id, roles=["org_admin"])
+        before = set(data_uploads_module._background_ingestion_tasks)
+        async with _async_session() as db:
+            result = await upload_tabular_dataset(
+                file=UploadFile(file=io.BytesIO(csv_bytes), filename="upload.csv"),
+                display_name="Hint Test Dataset",
+                user=admin,
+                db=db,
+            )
+        new_tasks = data_uploads_module._background_ingestion_tasks - before
+        await asyncio.gather(*new_tasks)
+        return result.dataset_id
+
+    async def test_returns_none_when_no_hint(self):
+        from app.graph.nodes._capability_selection import _hinted_upload_dataset
+
+        ctx = CapabilityContext(tenant_id="tenant-1", user_id="u1", roles=["org_admin"])
+        assert await _hinted_upload_dataset(ctx) is None
+
+    async def test_returns_none_when_hint_is_not_a_uuid(self):
+        from app.graph.nodes._capability_selection import _hinted_upload_dataset
+
+        ctx = CapabilityContext(tenant_id="tenant-1", user_id="u1", roles=["org_admin"], connection_id="not-a-uuid")
+        assert await _hinted_upload_dataset(ctx) is None
+
+    async def test_returns_none_for_unknown_tenant(self):
+        import uuid as _uuid
+
+        from app.graph.nodes._capability_selection import _hinted_upload_dataset
+
+        ctx = CapabilityContext(
+            tenant_id="no-such-tenant", user_id="u1", roles=["org_admin"], connection_id=str(_uuid.uuid4())
+        )
+        assert await _hinted_upload_dataset(ctx) is None
+
+    async def test_resolves_a_real_uploaded_dataset(self, org_id):
+        from app.graph.nodes._capability_selection import _hinted_upload_dataset
+
+        dataset_id = await self._upload(org_id, b"department,documentation_minutes\nCardiology,42\n")
+        ctx = CapabilityContext(tenant_id=org_id, user_id="admin-1", roles=["org_admin"], connection_id=dataset_id)
+
+        result = await _hinted_upload_dataset(ctx)
+        assert result["dataset_id"] == dataset_id
+        assert result["display_name"] == "Hint Test Dataset"
+        # Column names ride along so `_require_dataset_grounding` can tell a question about THIS
+        # dataset from an unrelated one without a second round trip.
+        assert set(result["column_names"]) == {"department", "documentation_minutes"}
+
+    async def test_returns_none_for_a_dataset_belonging_to_another_tenant(self, org_id):
+        """Cross-tenant existence must stay hidden here exactly like everywhere else in this
+        codebase — a hallucinated or wrong-tenant connection_id_hint must never leak whether some
+        OTHER tenant's dataset id exists."""
+        import uuid as _uuid
+
+        from app.graph.nodes._capability_selection import _hinted_upload_dataset
+
+        dataset_id = await self._upload(org_id, b"department,documentation_minutes\nCardiology,42\n")
+        other_org = f"test-org-{_uuid.uuid4()}"
+        ctx = CapabilityContext(tenant_id=other_org, user_id="intruder", roles=["org_admin"], connection_id=dataset_id)
+
+        assert await _hinted_upload_dataset(ctx) is None
+
+
+@pytest.mark.asyncio
+class TestUploadedDatasetSelectionPromptInjection:
+    """End-to-end proof of the fix: a real uploaded dataset's id, passed as connection_id_hint,
+    actually reaches the selection LLM's prompt (not just the CapabilityContext, which was already
+    true before this fix and was NOT the gap) and actually round-trips into the returned
+    Selection.connection_id when the model picks it."""
+
+    async def test_hint_block_reaches_the_prompt_and_connection_id_round_trips(self, monkeypatch):
+        from app.graph.nodes._capability_selection import _hinted_upload_dataset
+
+        registry = CapabilityRegistry()
+        registry.register(_FakeCapability("data.query_uploads"))
+        registry.register(_FakeCapability("data.query"))
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
+        # Real DB lookup replaced with a fake — this test is about the prompt/selection plumbing,
+        # not re-proving _hinted_upload_dataset's own DB behavior (covered by TestHintedUploadDataset).
+        fake_dataset = {"dataset_id": "11111111-1111-1111-1111-111111111111", "display_name": "March Physician Efficiency"}
+        monkeypatch.setattr(
+            "app.graph.nodes._capability_selection._hinted_upload_dataset",
+            lambda ctx: _fake_awaitable(fake_dataset),
+        )
+        fake = _FakeRouter(
+            {
+                "kind": "capability", "name": "data.query_uploads",
+                "payload": {"question": "What is the average documentation time?"},
+                "connection_id": fake_dataset["dataset_id"],
+                "rationale": "the user has a dataset selected", "direct_reply": None,
+            }
+        )
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: fake)
+
+        ctx = CapabilityContext(
+            tenant_id="tenant-1", user_id="user-1", roles=["org_admin"], connection_id=fake_dataset["dataset_id"]
+        )
+        selection = await select_capability_or_workflow("What is the average documentation time?", ctx)
+
+        hint_messages = [m["content"] for m in fake.messages if "March Physician Efficiency" in m.get("content", "")]
+        assert len(hint_messages) == 1, "the hint block must reach the LLM prompt exactly once"
+        assert fake_dataset["dataset_id"] in hint_messages[0]
+        assert "data.query_uploads" in hint_messages[0]
+
+        # And the round trip: the LLM's chosen connection_id survives _enforce_connection_disambiguation
+        # untouched, since "tabular" never appears in multi_connections_by_type (built solely from
+        # registered Connection rows, never from uploaded datasets) — confirming no extra gating
+        # silently discards a correct selection.
+        assert selection.kind == "capability"
+        assert selection.name == "data.query_uploads"
+        assert selection.connection_id == fake_dataset["dataset_id"]
+
+    async def test_no_hint_means_byte_identical_prompt(self, monkeypatch):
+        """The other half of the safety claim: a turn with no connection_id_hint at all must see
+        the exact same prompt as before this fix — no accidental behavior change for the (today,
+        overwhelmingly common) case of a chat message with no dataset selected."""
+        registry = CapabilityRegistry()
+        registry.register(_FakeCapability("a.cap"))
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_capability_registry", lambda: registry)
+        monkeypatch.setattr("app.graph.nodes._capability_selection.get_workflow_registry", lambda: WorkflowRegistry())
+        fake = _FakeRouter({"kind": "capability", "name": "a.cap", "payload": {"value": "x"}, "rationale": "fits", "direct_reply": None})
+        monkeypatch.setattr("app.providers.model_router.get_model_router", lambda: fake)
+
+        await select_capability_or_workflow("do the thing", _ctx())  # _ctx() sets no connection_id
+
+        # Base system prompt + the trailing user message — no hint block appended in between.
+        assert len(fake.messages) == 2
+        assert all("uploaded dataset" not in m["content"] for m in fake.messages)
+
+
+async def _fake_awaitable(value):
+    return value
+
+
+class TestRequireDatasetGrounding:
+    """A question about the dataset the user has open must be answered from that dataset.
+
+    Live failure (2026-08-10, analyst field test): asked what data-quality limitations affected the
+    selected dataset, the selector chose nothing at all and the answer described ICD-10/SNOMED code
+    mixing, implausible lengths of stay and zip-code suppression — none of which exist in the
+    dataset — while missing the real limitations (31% of values exactly zero, 124 of 385 metrics
+    covering fewer than 30 clinicians, one reporting period). Fluent, confident, ungrounded.
+    """
+
+    def _dataset(self):
+        return {
+            "dataset_id": "11111111-2222-3333-4444-555555555555",
+            "display_name": "Epic Signal - December 2024",
+            "column_names": ["Clinician Name", "Specialty", "Value"],
+        }
+
+    def _caps(self):
+        from app.graph.nodes._capability_selection import _SCHEMA_GROUNDING_CAPABILITY
+        return {_SCHEMA_GROUNDING_CAPABILITY: object()}
+
+    def _none(self, rationale="no capability fits"):
+        return Selection(kind="none", rationale=rationale, direct_reply="a fluent generic answer")
+
+    def test_a_dataset_question_answered_from_nothing_is_grounded(self):
+        from app.graph.nodes._capability_selection import (
+            _SCHEMA_GROUNDING_CAPABILITY, _require_dataset_grounding,
+        )
+        result = _require_dataset_grounding(
+            self._none(),
+            user_text="What data-quality limitations could affect conclusions from this dataset?",
+            dataset=self._dataset(), capabilities_by_name=self._caps(),
+        )
+        assert result.kind == "capability"
+        # `name` specifically: planner.py reads `selection.name`, and `model_copy` does not
+        # validate, so a correction that sets any other attribute produces a nameless selection
+        # the executor rejects as an unknown tool — which is how this shipped broken once.
+        assert result.name == _SCHEMA_GROUNDING_CAPABILITY
+        assert set(Selection.model_fields) >= {"name", "payload"}
+        assert result.connection_id == self._dataset()["dataset_id"]
+        assert result.direct_reply is None, "the ungrounded prose must not survive the correction"
+
+    def test_a_question_naming_a_real_column_is_grounded(self):
+        from app.graph.nodes._capability_selection import _require_dataset_grounding
+        result = _require_dataset_grounding(
+            self._none(), user_text="Is specialty reliable here?",
+            dataset=self._dataset(), capabilities_by_name=self._caps(),
+        )
+        assert result.kind == "capability"
+        assert result.name is not None
+
+    def test_a_single_distinctive_column_word_is_enough(self):
+        """Requiring every token of a column name missed "coaching a clinician in the
+        highest-workload cohort" — `Clinician Name` needs "name", `Clinician Type` needs "type" —
+        and the answer came back as generic coaching advice containing no data at all."""
+        from app.graph.nodes._capability_selection import _require_dataset_grounding
+        result = _require_dataset_grounding(
+            self._none(),
+            user_text="If you were coaching a clinician in the highest-workload cohort, what "
+                      "three behaviours would you investigate first?",
+            dataset=self._dataset(), capabilities_by_name=self._caps(),
+        )
+        assert result.kind == "capability"
+
+    def test_short_column_tokens_do_not_capture_every_message(self):
+        """An `id` or `no` column must not make unrelated small talk look like a dataset question."""
+        from app.graph.nodes._capability_selection import _require_dataset_grounding
+        dataset = dict(self._dataset(), column_names=["id", "no", "Value"])
+        selection = self._none()
+        result = _require_dataset_grounding(
+            selection, user_text="ok, no problem — thanks for the id",
+            dataset=dataset, capabilities_by_name=self._caps(),
+        )
+        assert result is selection
+
+    def test_an_unrelated_question_is_left_alone(self):
+        """A selected dataset does not make every message about it. Forcing a schema lookup on
+        "what time zone are you in?" would be a different kind of wrong answer."""
+        from app.graph.nodes._capability_selection import _require_dataset_grounding
+        selection = self._none()
+        result = _require_dataset_grounding(
+            selection, user_text="Thanks, what time zone are you in?",
+            dataset=self._dataset(), capabilities_by_name=self._caps(),
+        )
+        assert result is selection
+
+    def test_a_real_capability_choice_is_never_overridden(self):
+        from app.graph.nodes._capability_selection import _require_dataset_grounding
+        selection = Selection(
+            kind="capability", capability="data.query_uploads", rationale="query it",
+        )
+        result = _require_dataset_grounding(
+            selection, user_text="how many clinicians in this dataset?",
+            dataset=self._dataset(), capabilities_by_name=self._caps(),
+        )
+        assert result is selection
+
+    def test_no_selected_dataset_means_no_correction(self):
+        from app.graph.nodes._capability_selection import _require_dataset_grounding
+        selection = self._none()
+        result = _require_dataset_grounding(
+            selection, user_text="what limitations does this dataset have?",
+            dataset=None, capabilities_by_name=self._caps(),
+        )
+        assert result is selection
+
+    def test_the_correction_preserves_the_models_stated_reason(self):
+        """The model's own rationale is evidence about why it declined; discarding it would hide
+        the failure the correction exists to surface."""
+        from app.graph.nodes._capability_selection import _require_dataset_grounding
+        result = _require_dataset_grounding(
+            self._none("none of the capabilities generate a narrative about data quality"),
+            user_text="data-quality limitations of this dataset?",
+            dataset=self._dataset(), capabilities_by_name=self._caps(),
+        )
+        assert "narrative about data quality" in result.rationale
+        assert "Automatically corrected" in result.rationale
