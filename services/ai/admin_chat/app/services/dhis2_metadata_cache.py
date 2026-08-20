@@ -1,5 +1,5 @@
 """
-DHIS2 Metadata Cache Service.
+DHIS2 Metadata Cache Service — part of DHIS2 Intelligence.
 
 Fetches and caches DHIS2 metadata (indicators, data elements, organisation units)
 to enable dropdown selection in the HIVA Portal and reduce payload size when

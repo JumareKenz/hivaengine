@@ -1,5 +1,5 @@
 """
-DHIS2 Natural Language Query (NLQ) Interpreter Endpoint
+DHIS2 Intelligence — Natural Language Query (NLQ) Interpreter Endpoint
 
 POST /api/v1/portal/dhis2/nlq/interpret
 

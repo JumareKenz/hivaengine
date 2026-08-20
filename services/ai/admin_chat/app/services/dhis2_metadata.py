@@ -1,5 +1,5 @@
 """
-DHIS2 metadata seeder.
+DHIS2 metadata seeder — part of DHIS2 Intelligence.
 
 After a DHIS2 PostgreSQL connection is onboarded, this module enriches
 Schema Sage with human-readable UID→displayName mappings fetched from

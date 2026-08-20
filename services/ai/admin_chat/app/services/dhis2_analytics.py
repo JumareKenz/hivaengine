@@ -1,5 +1,5 @@
 """
-DHIS2 Analytics Query Service.
+DHIS2 Analytics Query Service — part of DHIS2 Intelligence.
 
 Executes analytics queries against DHIS2 instances and returns aggregated data.
 """

@@ -1,5 +1,7 @@
 """
-Data export endpoints: PDF, PPTX, and DOCX.
+Data export endpoints: PDF, PPTX, and DOCX. Used by DHIS2 Intelligence's
+report/chart generation, among other portal features — this module itself
+is generic and not DHIS2-specific.
 
 POST /api/v1/portal/export/pdf   - render table data as a PDF report
 POST /api/v1/portal/export/pptx  - render table data as a PowerPoint deck

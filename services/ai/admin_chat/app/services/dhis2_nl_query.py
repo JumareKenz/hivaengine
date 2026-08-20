@@ -1,5 +1,5 @@
 """
-DHIS2 Natural Language Query Service - Enhanced Version.
+DHIS2 Natural Language Query Service - Enhanced Version. Part of DHIS2 Intelligence.
 
 Translates natural language questions into DHIS2 analytics API parameters,
 executes the query, and narrates results.

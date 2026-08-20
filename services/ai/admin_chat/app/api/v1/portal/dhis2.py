@@ -1,5 +1,5 @@
 """
-DHIS2 Direct Endpoints — analytics queries and metadata lookups.
+DHIS2 Intelligence — Direct Endpoints — analytics queries and metadata lookups.
 
 POST /api/v1/portal/connection/dhis2/{connection_id}/analytics
 GET  /api/v1/portal/connection/dhis2/{connection_id}/metadata/indicators

@@ -1,5 +1,5 @@
 """
-DHIS2 relative-period resolution — the one canonical place to convert a
+DHIS2 relative-period resolution (DHIS2 Intelligence) — the one canonical place to convert a
 relative period keyword (e.g. "LAST_4_QUARTERS") into concrete DHIS2 period
 identifiers for the current date.
 
