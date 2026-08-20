@@ -82,6 +82,9 @@ from app.safety.grounding_firewall import check_grounding
 router = APIRouter(prefix="/agency", tags=["agency"])
 security = HTTPBearer()
 
+# ── Hiva Assistant: persistent, org-branded AI assistants built from uploaded
+# SOPs/manuals/protocols (system_prompt + brand_color per org, same doc-RAG
+# pipeline as Hivadox) ─────────────────────────────────────────────────────
 # Template configurations
 TEMPLATE_CONFIGS = {
     ChatbotTemplate.OSUN_LEGACY: {
@@ -673,7 +676,7 @@ async def create_chatbot(
     org: Organization = Depends(get_current_agency_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Create a new chatbot for the agency."""
+    """Create a new Hiva Assistant (persistent, org-branded AI assistant) for the agency."""
     # Check quota
     count_result = await db.execute(
         select(func.count(Chatbot.id))
@@ -1085,7 +1088,7 @@ async def activate_chatbot(
     org: Organization = Depends(get_current_agency_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Activate a chatbot (transition from draft to active)."""
+    """Activate a Hiva Assistant (transition from draft to active)."""
     result = await db.execute(
         select(Chatbot).where(
             Chatbot.id == chatbot_id,
@@ -1132,7 +1135,7 @@ async def pause_chatbot(
     org: Organization = Depends(get_current_agency_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Pause an active chatbot."""
+    """Pause an active Hiva Assistant."""
     result = await db.execute(
         select(Chatbot).where(
             Chatbot.id == chatbot_id,
