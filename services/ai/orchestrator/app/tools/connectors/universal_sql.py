@@ -1,6 +1,6 @@
 """
-The Data Agent's default connector — domain-agnostic by construction, because it wraps
-admin_chat's UniversalNL2SQLEngine (admin_chat/app/core/universal_nl2sql.py), which the research
+The Data Agent's default connector for HivaLink — domain-agnostic by construction, because it
+wraps admin_chat's UniversalNL2SQLEngine (admin_chat/app/core/universal_nl2sql.py), which the research
 audit confirmed works against ANY connected mysql/postgresql/sqlite/mongodb schema: it resolves
 the connection dynamically per org, builds compact DDL from the *live* schema, and its own
 intent keywords are generic (users/transactions/content/analytics/reference/relations) — nothing

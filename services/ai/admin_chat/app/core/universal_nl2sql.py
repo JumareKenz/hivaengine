@@ -1,5 +1,7 @@
 """
-Universal NL-to-SQL Engine for org-owned databases.
+Universal NL-to-SQL Engine for org-owned databases — the engine behind
+HivaLink, HIVA's DB/API-connect-and-chat product: an org connects its own
+database and queries it in natural language.
 
 Ports the best capabilities from the retired v1 OrgSQLGenerationPipeline
 into a clean, self-contained class that serves both the platform API and

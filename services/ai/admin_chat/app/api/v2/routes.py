@@ -33,7 +33,7 @@ from app.core.credential_crypto import get_crypto, _zero_bytes
 from app.repositories.org_api_key_repo import OrgApiKeyRepository, hash_key, generate_key
 from app.repositories.org_connection_repo import OrgConnectionRepository
 
-# ── Platform API models ──────────────────────────────────────────────────────
+# ── Platform API models (HivaLink) ────────────────────────────────────────────
 from app.models.universal_models import (
     UniversalQueryRequest,
     UniversalQueryResponse,
@@ -625,7 +625,7 @@ async def require_platform_master_key(
         raise HTTPException(status_code=403, detail="Invalid master key")
 
 
-# ── Query endpoint ────────────────────────────────────────────────────────────
+# ── Query endpoint (HivaLink) ─────────────────────────────────────────────────
 
 @router.post("/platform/query", response_model=UniversalQueryResponse)
 async def platform_query(
@@ -633,7 +633,7 @@ async def platform_query(
     user: PlatformUser = Depends(require_platform_api_key),
 ):
     """
-    Execute a natural-language query against an org-owned database.
+    HivaLink: execute a natural-language query against an org-owned database.
 
     Auth: X-API-Key header (org-specific API key from org_api_keys table).
     The primary connection is auto-resolved if connection_id is omitted.
@@ -679,9 +679,10 @@ async def platform_schema(
     user: PlatformUser = Depends(require_platform_api_key),
 ):
     """
-    Return the structured schema snapshot (tables + columns) for an org-owned database —
-    the same cache-first schema UniversalNL2SQLEngine already builds internally for every
-    NL query, exposed directly instead of only ever being folded into a query's answer text.
+    HivaLink: return the structured schema snapshot (tables + columns) for an org-owned
+    database — the same cache-first schema UniversalNL2SQLEngine already builds internally
+    for every NL query, exposed directly instead of only ever being folded into a query's
+    answer text.
 
     Auth: X-API-Key header. The primary connection is auto-resolved if connection_id is omitted.
     """
@@ -786,14 +787,14 @@ async def platform_get_org(
     )
 
 
-# ── Connection endpoints ──────────────────────────────────────────────────────
+# ── Connection endpoints (HivaLink) ───────────────────────────────────────────
 
 @router.get("/platform/connections", response_model=List[PlatformConnectionOut])
 async def platform_list_connections(
     user: PlatformUser = Depends(require_platform_api_key),
 ):
     """
-    List database connections for the authenticated org.
+    HivaLink: list database connections for the authenticated org.
 
     Auth: X-API-Key header.
     """
@@ -823,7 +824,7 @@ async def platform_add_connection(
     user: PlatformUser = Depends(require_platform_api_key),
 ):
     """
-    Register a new database connection for the authenticated org.
+    HivaLink: register a new database connection for the authenticated org.
 
     Auth: X-API-Key (org_admin role required).
     Credentials are envelope-encrypted at rest. The connection is auto-tested
