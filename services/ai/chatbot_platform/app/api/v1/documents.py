@@ -1,4 +1,4 @@
-"""Document upload and management endpoints (Org Admin)."""
+"""Document upload and management endpoints (Org Admin) — Hivadox document-chat capability."""
 
 import uuid
 

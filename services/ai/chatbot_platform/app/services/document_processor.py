@@ -2,6 +2,10 @@
 Document processor: parse → chunk → embed → store in pgvector + Qdrant.
 Handles PDF, DOCX, TXT, CSV, and HTML files.
 Includes FAQ/JSON-aware extraction for Q&A structured content.
+
+This is the Hivadox document-chat capability (PDF/DOCX/scanned-file upload +
+RAG chat) — part of the same Hivadox product as the structured-dataset
+upload/insight tooling in the orchestrator service, not a separate product.
 """
 
 import hashlib
