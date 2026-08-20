@@ -112,7 +112,7 @@ class ChatbotPlatformClient:
         include_ai_recommendation: bool = True,
         checks: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Calls chatbot_platform's existing claims-vetting route (Claimify).
+        """Calls chatbot_platform's existing claims-vetting route (HivaTrace).
 
         Mount path confirmed against the live include chain, per this module's convention of never
         assuming one: `app/api/v1/vetting.py` declares `APIRouter(prefix="/vetting")`, and
@@ -130,7 +130,7 @@ class ChatbotPlatformClient:
         chatbot_platform already validates on the way out via `VetClaimResponse`. Restating all of it
         here would create a second definition to keep in sync, and any drift would surface as a
         confusing validation error in the orchestrator rather than as the upstream change it is. The
-        capability declares the shape it actually promises callers (see app/fabric/claimify.py).
+        capability declares the shape it actually promises callers (see app/fabric/hivatrace.py).
         """
         payload: dict[str, Any] = {
             "claim_id": claim_id,

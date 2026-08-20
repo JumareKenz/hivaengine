@@ -22,7 +22,7 @@ one place, verified against the check sources on 2026-07-31:
 
 An unknown remark code (a future upstream addition) is never an error: it classifies as neutral
 and flows through untouched, so upstream evolving does not break this package — the same
-"pass the rest through" posture ClaimifyCapability took with `raw`.
+"pass the rest through" posture HivaTraceCapability took with `raw`.
 """
 
 from enum import Enum

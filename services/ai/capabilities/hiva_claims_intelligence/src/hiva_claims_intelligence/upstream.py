@@ -9,7 +9,7 @@ run (restricting `checks`, then interpreting the typed findings) or a *derivatio
 output (scoring, financial impact) — logic that did not exist anywhere before and therefore
 belongs to this package, not to the engine.
 
-The wire contract is the one already proven by the orchestrator's ClaimifyCapability:
+The wire contract is the one already proven by the orchestrator's HivaTraceCapability:
 `POST {base}/api/v1/vetting/claim` with the tenant's own chatbot_platform org API key in
 `X-API-Key` — vetting stays scoped to the org that owns the claim; this package never gains
 blanket access. The mount path is confirmed against chatbot_platform's live include chain
@@ -118,7 +118,7 @@ class VettingUpstream:
 
     async def probe_health(self) -> tuple[bool, str]:
         """Probes the vetting route's own unauthenticated health endpoint — a genuine upstream
-        check, the same one ClaimifyCapability uses."""
+        check, the same one HivaTraceCapability uses."""
         try:
             async with httpx.AsyncClient(base_url=self._base_url, timeout=5.0) as client:
                 resp = await client.get("/api/v1/vetting/health")

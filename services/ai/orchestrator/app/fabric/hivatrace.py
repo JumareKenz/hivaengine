@@ -1,12 +1,19 @@
 """
-Claimify (claims vetting / fraud detection) as a fabric capability.
+HivaTrace (claims vetting / fraud detection) as a fabric capability.
+
+Internally renamed from "Claimify" to avoid confusion with Claimify, the external HMO client this
+capability is invoked on behalf of (see chatbot_platform_client.py and the CREDENTIAL_KEY below).
+The capability's public name, `claimify.vet_claim`, is UNCHANGED by this rename — it is a published
+API contract external callers already invoke, already on its own documented deprecation path to
+`claims.validate` (docs/platform/PHASE2.md §2, docs/platform/RC1-REVIEW.md), and deliberately not
+touched here.
 
 This is the load-bearing proof for Phase 1's central claim. The connector-backed capabilities all
 wrap objects that already lived inside the orchestrator; this one wraps a capability belonging to a
 *different service* — chatbot_platform's `VettingEngine`, reachable only over HTTP — and it required
 no change to that service at all. Its engine, its checks, its schemas and its route are untouched.
 
-That matters beyond tidiness. The gap analysis found Claimify to be genuinely built and running but
+That matters beyond tidiness. The gap analysis found HivaTrace to be genuinely built and running but
 completely disconnected from the orchestrator: real detection logic with no way to reach it
 conversationally or as part of a larger workflow. Registering it here makes it callable through the
 same uniform surface as every other capability, with the same auth, audit, context and event
@@ -41,7 +48,7 @@ from shared.fabric.contracts import (
 )
 from shared.fabric.ports import ResolvedSecret, SecretResolver
 
-logger = logging.getLogger("hiva.fabric.claimify")
+logger = logging.getLogger("hiva.fabric.hivatrace")
 
 CREDENTIAL_KEY = "claimify"
 """Which per-tenant credential this capability needs — a tenant's chatbot_platform org API key,
@@ -87,7 +94,7 @@ class VetClaimOutput(BaseModel):
     )
 
 
-class ClaimifyCapability:
+class HivaTraceCapability:
     """Vets a claim by delegating to chatbot_platform's existing vetting route."""
 
     descriptor: ClassVar[CapabilityDescriptor] = CapabilityDescriptor(

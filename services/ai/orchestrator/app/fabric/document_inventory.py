@@ -4,7 +4,7 @@ previously-flagged gap: asking "what documents do we have on file" through chat 
 report the corpus's own identity (name/description via `research.schema`), never an actual file
 list, because chatbot_platform's public chat-config route has no listing endpoint. This capability
 reaches chatbot_platform's real org-admin-gated document-management routes instead — the same
-posture `ClaimifyCapability`/`vet_claim` already takes for Claimify: a real chatbot_platform org API
+posture `HivaTraceCapability`/`vet_claim` already takes for Claimify: a real chatbot_platform org API
 key, resolved from the tenant's own connection, not a platform-wide credential.
 
 A standalone capability (not the generic `ConnectorCapability`/`SchemaCapability` wrapping every

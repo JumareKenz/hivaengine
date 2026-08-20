@@ -4,7 +4,7 @@ and translation of upstream failures into the fabric's typed error vocabulary.
 
 Imports only `shared.fabric` (the platform contract layer) plus this package — never any
 service's `app.*` — per ADR-008. The tenant's credential is the same `claimify` connection row
-ClaimifyCapability already uses: one credential, however many capabilities consume it. A tenant
+HivaTraceCapability already uses: one credential, however many capabilities consume it. A tenant
 who has configured Claimify is immediately entitled to the whole claims family.
 """
 
@@ -30,7 +30,7 @@ from hiva_claims_intelligence.upstream import (
 )
 
 CREDENTIAL_KEY = "claimify"
-"""Deliberately identical to ClaimifyCapability's — see module docstring."""
+"""Deliberately identical to HivaTraceCapability's — see module docstring."""
 
 
 class ClaimsCapabilityBase:
@@ -116,7 +116,7 @@ class ClaimsCapabilityBase:
 
 
 def _translate(exc: UpstreamStatusError, claim_id: str) -> Exception:
-    """Same status mapping ClaimifyCapability established (its docstring documents the upstream
+    """Same status mapping HivaTraceCapability established (its docstring documents the upstream
     route's contract: 400 invalid, 401 bad key, 404 claim not found, 422 claim DB unreachable,
     429 rate limited). Kept behavior-identical so a caller migrating from claimify.vet_claim to
     claims.* sees the same error taxonomy for the same upstream condition."""

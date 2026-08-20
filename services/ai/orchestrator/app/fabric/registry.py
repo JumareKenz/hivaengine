@@ -19,7 +19,7 @@ from shared.fabric.contracts import CapabilityDomain, Stability
 from shared.fabric.registry import CapabilityRegistry, discover_capabilities
 
 from app.fabric.adapters import ConnectionSecretResolver
-from app.fabric.claimify import ClaimifyCapability
+from app.fabric.hivatrace import HivaTraceCapability
 from app.fabric.connector_capability import ConnectorCapability
 from app.fabric.schema_capability import SchemaCapability
 
@@ -346,7 +346,7 @@ def register_cross_service_capabilities(capabilities: CapabilityRegistry) -> Non
     sharing `QueryInput`, and they demonstrate that a capability need not live in this repository's
     orchestrator at all.
     """
-    capabilities.register(ClaimifyCapability(secrets=ConnectionSecretResolver()))
+    capabilities.register(HivaTraceCapability(secrets=ConnectionSecretResolver()))
     register_claims_intelligence(capabilities)
     register_revenue_integrity(capabilities)
     register_knowledge_intelligence(capabilities)

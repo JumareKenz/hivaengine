@@ -1,5 +1,5 @@
 """
-Real HTTP exercise of the Claimify capability against a local server standing in for
+Real HTTP exercise of the HivaTrace capability against a local server standing in for
 chatbot_platform's `POST /api/v1/vetting/claim` — real requests over a real socket, not mocked
 transport, mirroring tests/test_reporting_connector.py's pattern.
 
@@ -15,7 +15,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException
 
-from app.fabric.claimify import ClaimifyCapability, VetClaimInput
+from app.fabric.hivatrace import HivaTraceCapability, VetClaimInput
 from app.tools.internal.chatbot_platform_client import ChatbotPlatformClient
 from shared.fabric.contracts import (
     CapabilityContext,
@@ -124,8 +124,8 @@ class _FakeSecretResolver:
         return ResolvedSecret(secret=self._secret)
 
 
-def _capability(base_url: str, secret: str | None = VALID_KEY) -> ClaimifyCapability:
-    return ClaimifyCapability(
+def _capability(base_url: str, secret: str | None = VALID_KEY) -> HivaTraceCapability:
+    return HivaTraceCapability(
         secrets=_FakeSecretResolver(secret), client=ChatbotPlatformClient(base_url=base_url)
     )
 
@@ -139,7 +139,7 @@ class TestDescriptor:
     def test_declares_itself_read_only_and_ungated(self):
         """Reaching an external service is not the same as changing something — `mutating` tracks
         effect, not egress, and the upstream route performs read-only analysis."""
-        permissions = ClaimifyCapability.descriptor.permissions
+        permissions = HivaTraceCapability.descriptor.permissions
 
         assert permissions.mutating is False
         assert permissions.requires_approval is False
@@ -148,14 +148,14 @@ class TestDescriptor:
     def test_owner_names_the_service_that_actually_owns_the_logic(self):
         """The vetting engine belongs to chatbot_platform; this is a wrapper, and the catalogue
         should not imply the orchestrator owns it."""
-        assert ClaimifyCapability.descriptor.owner == "chatbot-platform"
-        assert ClaimifyCapability.descriptor.stability is Stability.BETA
+        assert HivaTraceCapability.descriptor.owner == "chatbot-platform"
+        assert HivaTraceCapability.descriptor.stability is Stability.BETA
 
     def test_publishes_a_narrower_contract_than_the_upstream_response(self):
         """Deliberate: this is a versioned public contract, so it commits to the fields callers can
         rely on and passes the rest through as `raw`, rather than mirroring another service's large
         nested schema and having to keep it in sync."""
-        schema = ClaimifyCapability.descriptor.output_schema
+        schema = HivaTraceCapability.descriptor.output_schema
 
         assert "vetting_status" in schema["properties"]
         assert "raw" in schema["properties"]
@@ -216,7 +216,7 @@ class TestSuccessPath:
     @pytest.mark.asyncio
     async def test_credential_is_resolved_per_tenant_under_the_claimify_key(self, fake_chatbot_platform, ctx):
         secrets = _FakeSecretResolver()
-        capability = ClaimifyCapability(secrets=secrets, client=ChatbotPlatformClient(base_url=fake_chatbot_platform))
+        capability = HivaTraceCapability(secrets=secrets, client=ChatbotPlatformClient(base_url=fake_chatbot_platform))
 
         await capability.execute(CapabilityRequest(payload={"claim_id": "CLM-001"}), ctx)
 
@@ -285,7 +285,7 @@ class TestErrorTranslation:
     @pytest.mark.asyncio
     async def test_missing_credential_is_403_and_names_the_fix(self, ctx):
         """A configuration gap for one tenant is not an outage, and no retry fixes it."""
-        capability = ClaimifyCapability(
+        capability = HivaTraceCapability(
             secrets=_FakeSecretResolver(secret=None), client=ChatbotPlatformClient(base_url="http://127.0.0.1:1")
         )
 
@@ -294,7 +294,7 @@ class TestErrorTranslation:
 
     @pytest.mark.asyncio
     async def test_unreachable_upstream_is_unavailable(self, ctx):
-        capability = ClaimifyCapability(
+        capability = HivaTraceCapability(
             secrets=_FakeSecretResolver(), client=ChatbotPlatformClient(base_url="http://127.0.0.1:1")
         )
 

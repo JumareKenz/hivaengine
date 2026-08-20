@@ -51,7 +51,8 @@ shared/fabric/                 the platform core — pure, no web framework, no 
 
 orchestrator/app/fabric/       this host's adoption of the fabric
 ├── connector_capability.py    presents any existing Connector as a Capability
-├── claimify.py                wraps chatbot_platform's vetting engine over HTTP
+├── hivatrace.py               wraps chatbot_platform's vetting engine over HTTP (public capability
+│                              name stays `claimify.vet_claim` — see file docstring)
 ├── adapters.py                Postgres audit sink, encrypted credential resolver, lifecycle store
 ├── host.py                    the one invocation path (authorize, lifecycle, validate, audit, emit)
 └── registry.py                what this host serves
