@@ -5,6 +5,7 @@ Wraps existing insight_generator with state context and Groq-based generation.
 from typing import Dict, Any, List, Optional
 from app.models.state_models import StateConfig
 from app.models.query_models import AnalyticsResult
+from app.core.universal_nl2sql import redact_rows_for_llm
 from app.services.groq_client import groq_client
 from app.services.insight_generator import insight_generator
 
@@ -107,11 +108,14 @@ Generate an executive insight for {state.name}."""
         return f"Query returned {row_count} results for {state.name}. Review the data table for details."
 
     def _format_results(self, results: List[Dict[str, Any]], max_rows: int = 20) -> str:
-        """Format results as text for LLM prompt"""
+        """Format results as text for LLM prompt — `redact_rows_for_llm` masks likely-identifying
+        column values before they ever reach this prompt (this service has no per-tenant PHI
+        classification pipeline; see its own docstring in universal_nl2sql.py for what this
+        stopgap does and doesn't cover)."""
         if not results:
             return "No results returned."
 
-        display = results[:max_rows]
+        display = redact_rows_for_llm(results[:max_rows])
         lines = []
         for i, row in enumerate(display):
             line = " | ".join(f"{k}: {v}" for k, v in row.items())

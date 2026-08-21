@@ -652,6 +652,24 @@ async def list_uploads(
     ]
 
     structured_datasets = await list_structured_datasets(credentials.credentials)
+
+    # The orchestrator only ever hands back the uploader's user id (it never receives a name or
+    # email — see OrchestratorDatasetSummary.created_by's docstring); resolve those ids to display
+    # names here, since this service is the one that owns the Users table. Scoped to this org so a
+    # (theoretically impossible, but not worth trusting blindly) id from another org can't resolve.
+    uploader_ids = {d.created_by for d in structured_datasets if d.created_by}
+    uploader_names: dict[str, str] = {}
+    if uploader_ids:
+        try:
+            parsed_ids = [uuid.UUID(uid) for uid in uploader_ids]
+        except ValueError:
+            parsed_ids = []
+        if parsed_ids:
+            uploader_rows = (await db.execute(
+                select(User.id, User.display_name).where(User.org_id == org.id, User.id.in_(parsed_ids))
+            )).all()
+            uploader_names = {str(user_id): name for user_id, name in uploader_rows}
+
     structured_uploads = [
         UnifiedUploadOut(
             upload_id=d.dataset_id,
@@ -661,6 +679,10 @@ async def list_uploads(
             report_type=d.report_type,
             row_count=d.row_count,
             created_at=d.created_at,
+            # Honest fallback to the raw id (never silently dropped) if the uploader isn't a
+            # current member of this org anymore — matches this codebase's established
+            # never-guess-present-as-fact convention.
+            uploaded_by=uploader_names.get(d.created_by, d.created_by),
         )
         for d in structured_datasets
     ]

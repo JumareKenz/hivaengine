@@ -1,0 +1,16 @@
+# Deliberately minimal — this service shares an EC2 host with Postgres on a 2GB RAM budget.
+# No LangGraph, no spaCy/medspaCy, no LLM client — none of the orchestrator's heavy stack is
+# needed here, only what app/phi_crypto.py / app/phi_token_service.py / app/tickets.py actually
+# use. Versions pinned to match what's already tested against in the orchestrator's own venv.
+
+fastapi==0.140.13
+uvicorn[standard]==0.51.0
+pydantic==2.13.4
+pydantic-settings==2.14.2
+
+sqlalchemy[asyncio]==2.0.51
+asyncpg==0.31.0
+
+cryptography==49.0.0
+hvac==2.4.0
+PyJWT[crypto]==2.13.0

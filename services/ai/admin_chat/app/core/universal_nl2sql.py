@@ -650,6 +650,52 @@ def _redact_pii(text: str) -> str:
     return text
 
 
+# Column-name hints for identity-shaped columns — this service has no per-tenant PHI
+# classification pipeline of its own (unlike the orchestrator's ADR-011 phi_taxonomy.py), so this
+# is a masking-only stopgap for what reaches an LLM narration prompt, not a confirmed policy or a
+# reversible transform. Deliberately name-heuristic and fail-OPEN on anything unrecognized (the
+# opposite of ADR-011's fail-closed default) — blanket-redacting every column here would make
+# ordinary non-identifying analytics queries (facility counts, indicator trends) unusable, and this
+# service's queries are predominantly that shape. A disclosed, real gap, not a hidden one.
+_IDENTIFYING_COLUMN_HINTS = frozenset({
+    "name", "full_name", "first_name", "last_name", "surname", "patient_name",
+    "nin", "bvn", "phone", "phone_number", "mobile", "telephone", "email", "email_address",
+    "address", "street_address", "next_of_kin", "next_of_kin_phone", "nok_name", "nok_phone",
+    "mrn", "hospital_number", "hospital_id", "patient_id", "nhis_id", "enrollee_id",
+    "provider_name", "clinician_name", "physician_name", "practitioner_name",
+    "doctor_name", "nurse_name", "prescriber", "npi", "staff_id", "employee_id",
+    "dob", "date_of_birth", "birth_date", "birthdate",
+})
+
+
+def _is_identifying_column(name: str) -> bool:
+    normalized = re.sub(r"[\s_-]+", "_", name.strip().lower())
+    return normalized in _IDENTIFYING_COLUMN_HINTS
+
+
+def redact_rows_for_llm(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Masks likely-identifying column values before rows reach an LLM narration prompt
+    (`_narrate` here, and `StateIntelligence._generate_groq` in `intelligence.py`) — must run
+    BEFORE that prompt is built, not on the LLM's output afterward (which is all `_redact_pii`
+    alone can do — it cannot un-send a request the LLM provider already received). Also runs
+    `_redact_pii`'s value-shaped patterns (email/phone/NIN) over every remaining string value, to
+    catch identifiers in columns this name list misses."""
+    if not rows:
+        return rows
+    redacted = []
+    for row in rows:
+        new_row: Dict[str, Any] = {}
+        for k, v in row.items():
+            if _is_identifying_column(k):
+                new_row[k] = "[REDACTED]"
+            elif isinstance(v, str):
+                new_row[k] = _redact_pii(v)
+            else:
+                new_row[k] = v
+        redacted.append(new_row)
+    return redacted
+
+
 def _compute_data_facts(data: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not data:
         return {"row_count": 0, "columns": {}}
@@ -1090,7 +1136,7 @@ async def _narrate(
 
     context_name = org_name.strip() or "this organisation"
     row_count = len(data)
-    display = data[:20]
+    display = redact_rows_for_llm(data[:20])
     row_lines = "\n".join(
         f"  {i + 1}. " + " | ".join(f"{k}: {v}" for k, v in row.items())
         for i, row in enumerate(display)

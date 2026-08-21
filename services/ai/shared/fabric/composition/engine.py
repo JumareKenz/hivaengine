@@ -56,6 +56,32 @@ def _resolve_dotted(source: dict[str, Any] | None, path: str) -> Any:
     return current
 
 
+def describe_step_path(source: dict[str, Any] | None, path: str) -> str | None:
+    """Why a `$steps.` path yielded nothing, in words a reader (or a replanning model) can act on.
+
+    `_resolve_dotted` collapses "field absent" and "field present and null" into None, which is
+    the right contract for a hand-written workflow but leaves a for-each failure saying only "got
+    NoneType". Live, that cost a whole turn: a plan read `$steps.q.rows` from a capability whose
+    field is `data`, and neither the error nor the retry ever mentioned that `rows` does not exist.
+
+    Returns None when the path resolves fine, so callers can append it only when there is
+    something to say.
+    """
+    current: Any = source
+    walked: list[str] = []
+    for segment in path.split("."):
+        if not isinstance(current, dict):
+            where = ".".join(walked) or "the step output"
+            return f"{where} is {type(current).__name__}, not an object with a {segment!r} field"
+        if segment not in current:
+            where = ".".join(walked) or "the step output"
+            available = ", ".join(sorted(current)) or "no fields at all"
+            return f"{where} has no field {segment!r} — available: {available}"
+        walked.append(segment)
+        current = current[segment]
+    return None
+
+
 def _resolve_placeholder(
     value: str, *, variables: dict[str, Any], raw_outputs: dict[str, dict[str, Any] | None]
 ) -> Any:
@@ -342,8 +368,19 @@ class ExecutionEngine:
             return ev, None, halt
 
         if not isinstance(items, list):
+            # Say WHY, not just what type came back. A bare "got NoneType" is indistinguishable
+            # between a misspelled field, a null field, and a step that produced nothing — and the
+            # replan that follows can only correct the mistake if the message names it.
+            reason = ""
+            if step.for_each.startswith(STEP_PREFIX):
+                source_id, _, rest = step.for_each[len(STEP_PREFIX):].partition(".")
+                if rest:
+                    detail = describe_step_path(raw_outputs.get(source_id), rest)
+                    if detail:
+                        reason = f" — step {source_id!r}: {detail}"
             return _failed(
-                f"for_each source {step.for_each!r} did not resolve to a list (got {type(items).__name__})."
+                f"for_each source {step.for_each!r} did not resolve to a list "
+                f"(got {type(items).__name__}){reason}."
             )
         if len(items) > MAX_FOR_EACH_ITEMS:
             return _failed(

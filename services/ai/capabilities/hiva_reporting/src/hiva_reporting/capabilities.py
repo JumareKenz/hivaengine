@@ -69,6 +69,17 @@ class RenderOutput(BaseModel):
         "JSON; this is the honest way to carry binary content through it — there is no separate "
         "binary-attachment channel today."
     )
+    answer: str
+    """Deterministic, code-authored — not LLM-narrated. Without a ready natural-language field,
+    this output used to reach the orchestrator's generic capability-result summarizer
+    (app/graph/nodes/capability_agent.py's `_summarize()`) with nothing to go on but a filename
+    and a base64 blob — it guessed a plausible-looking download link into existence
+    ("[Download report.pdf](/file/report.pdf)") that resolves nowhere in the system. The real
+    delivery mechanism is `document_artifact()` (already correct, unchanged by this fix) turning
+    `content_base64`/`filename` into a real `artifact_update` SSE event a caller can act on
+    directly; this field just stops the LLM from also inventing a second, fake way to get the
+    same file. Same pattern app/fabric/phi_resolve_provider_names.py's own `answer` field uses for
+    the identical reason."""
 
 
 class ReportingRenderCapability:
@@ -156,12 +167,17 @@ class ReportingRenderCapability:
                     upstream="admin_chat",
                 ) from exc
 
+        filename = f"{_safe_filename(parsed.title)}.{fmt}"
         output = RenderOutput(
             format=fmt,
             content_type=CONTENT_TYPES[fmt],
-            filename=f"{_safe_filename(parsed.title)}.{fmt}",
+            filename=filename,
             size_bytes=len(content),
             content_base64=base64.b64encode(content).decode("ascii"),
+            answer=(
+                f"I've rendered {parsed.title!r} as {filename} ({len(content):,} bytes) — it's "
+                "attached to this message for you to download, not at a separate link."
+            ),
         )
         return CapabilityResult(
             success=True,

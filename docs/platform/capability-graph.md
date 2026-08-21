@@ -32,6 +32,7 @@ flowchart LR
     end
     subgraph data_intelligence["Data Intelligence"]
         data_confirm_phi_classification["data.confirm_phi_classification"]
+        data_correct_dataset_vocabulary["data.correct_dataset_vocabulary"]
         data_correct_upload_classification["data.correct_upload_classification"]
         data_erase_user["data.erase_user"]
         data_list_uploads["data.list_uploads"]
@@ -41,6 +42,7 @@ flowchart LR
         data_query_rest_api["data.query_rest_api"]
         data_query_uploads["data.query_uploads"]
         data_reidentify["data.reidentify"]
+        data_resolve_provider_names["data.resolve_provider_names"]
         data_schema["data.schema"]
         data_schema_dhis2["data.schema_dhis2"]
         data_schema_fhir["data.schema_fhir"]

@@ -103,6 +103,11 @@ class UnifiedUploadOut(BaseModel):
     row_count: Optional[int] = None
     chunk_count: Optional[int] = None
     created_at: datetime
+    # Display name where resolvable (structured uploads: the orchestrator only knows the
+    # uploader's user id, resolved here against this org's own Users table). None for document
+    # uploads — the `documents` table doesn't record an uploader today; that's a separate,
+    # unscoped gap, not silently faked with a lookup that would always return a name.
+    uploaded_by: Optional[str] = None
 
 
 class ChatbotTemplate(str, Enum):

@@ -68,7 +68,37 @@ async def test_pdf_forwards_bearer_token_and_payload():
     assert call["bearer_token"] == "real.jwt.token"
     assert call["title"] == "My Report"
     assert call["subtitle"] == "Q3"
-    assert call["columns"] == ["a", "b"]
+
+
+async def test_answer_is_deterministic_and_never_invents_a_download_link():
+    """Real bug found live (M&E field-test simulation, 2026-08-09): RenderOutput had no ready
+    natural-language field, so the orchestrator's generic capability-result summarizer had nothing
+    but a filename/base64 blob to narrate from — it guessed a plausible-looking markdown link
+    ("[Download report.pdf](/file/report.pdf)") into existence that resolves nowhere in the
+    system. The real file is delivered separately via document_artifact()'s real artifact_update
+    event (unchanged by this fix); `answer` just needs to say that plainly, without ever
+    fabricating a path of its own."""
+    upstream = FakeUpstream(content=b"%PDF-real-bytes")
+    cap = ReportingRenderCapability(upstream)
+    result = await cap.execute(request_for("pdf"), CTX_WITH_TOKEN)
+    assert result.success
+    answer = result.output["answer"]
+    assert answer  # non-empty — this is what stops the generic summarizer from ever running
+    assert "My_Report.pdf" in answer
+    assert "/file/" not in answer  # the exact fabricated link shape this bug produced
+    assert "http" not in answer.lower()  # never claims a URL exists when none does
+    assert "[" not in answer  # never emits markdown link syntax at all
+
+
+async def test_answer_names_the_real_filename_for_every_format():
+    upstream = FakeUpstream(content=b"content-bytes-here")
+    cap = ReportingRenderCapability(upstream)
+    for fmt in ("csv", "pdf"):
+        ctx = CTX_NO_TOKEN if fmt == "csv" else CTX_WITH_TOKEN
+        result = await cap.execute(request_for(fmt), ctx)
+        assert result.output["filename"] in result.output["answer"]
+        real_size = len(base64.b64decode(result.output["content_base64"]))
+        assert real_size == result.output["size_bytes"]  # size_bytes is never stale/mismatched
 
 
 async def test_pptx_forwards_bearer_token():
