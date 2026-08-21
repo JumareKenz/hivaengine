@@ -72,6 +72,34 @@ class TestHivaLinkRouting:
         assert "not authorized" in resp.json()["choices"][0]["message"]["content"].lower()
 
     @respx.mock
+    def test_no_db_connection_surfaces_the_backend_error_message(self):
+        """A real end-to-end test against a freshly signed-up org (no database connection
+        registered yet) got a bare "No answer returned." — admin_chat's `success: false`
+        response actually carries a specific, actionable message in `error`, which the old code
+        never looked at."""
+        respx.post("http://admin_chat:8001/api/v2/platform/query").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": False,
+                    "answer": None,
+                    "explanation": None,
+                    "error": "No primary database is configured for your organisation. Register a database connection first.",
+                },
+            )
+        )
+        resp = client.post(
+            "/v1/chat/completions",
+            json=_body("hivalink"),
+            headers={"Authorization": "Bearer sk-test-123"},
+        )
+        assert resp.status_code == 200
+        assert (
+            resp.json()["choices"][0]["message"]["content"]
+            == "No primary database is configured for your organisation. Register a database connection first."
+        )
+
+    @respx.mock
     def test_admin_chat_unreachable_degrades_to_a_chat_message_not_a_500(self):
         """A live smoke test against a real LibreChat instance surfaced this exact case as an
         unhandled httpx.ConnectError -> raw 500 when the backend service wasn't running."""

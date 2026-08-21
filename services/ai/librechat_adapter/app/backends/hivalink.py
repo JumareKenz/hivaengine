@@ -34,4 +34,12 @@ async def query(*, api_key: str, question: str, session_id: str) -> str:
         return "This HIVA API key is not authorized for HivaLink."
     resp.raise_for_status()
     data = resp.json()
-    return data.get("answer") or data.get("explanation") or "No answer returned."
+    return (
+        data.get("answer")
+        or data.get("explanation")
+        # `success: false` responses (e.g. no DB connection registered yet) carry the useful
+        # message in `error`, not `answer`/`explanation` — surface it instead of a bare
+        # "No answer returned." (found via a real end-to-end test against a fresh org).
+        or data.get("error")
+        or "No answer returned."
+    )
