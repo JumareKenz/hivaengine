@@ -292,13 +292,38 @@ def _check_scope(user: OrgUser, surface: str) -> OrgUser:
     return user
 
 
+async def _debit_hiu(user: OrgUser, surface: str) -> None:
+    """Meters every scoped call — a logged-in human portal user and an API-key partner call
+    both consume HIU, since it tracks whole-product usage, not just partner API access.
+    chatbot_platform owns the ledger (see services/ai/shared/hiu/__init__.py); this reaches it
+    over HTTP via the same X-Internal-Secret/PLATFORM_8400_INTERNAL_URL bridge already used
+    throughout this service (connection_sync.py, connection_manager.py, universal_nl2sql.py).
+
+    HiuClient fails OPEN if the ledger service itself is unreachable (see its own docstring) —
+    only a genuine 402 (balance actually insufficient) blocks the call here."""
+    from app.core.config import settings
+    from shared.hiu import HiuClient, HiuInsufficientBalance  # lazy: shared may be unmounted locally
+
+    client = HiuClient(settings.PLATFORM_8400_INTERNAL_URL, settings.INTERNAL_BRIDGE_SECRET or "")
+    try:
+        await client.debit(user.org_id, surface, reference=user.user_id)
+    except HiuInsufficientBalance as exc:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={"message": str(exc), "balance": exc.balance},
+        )
+
+
 def require_org_member_scoped(surface: str):
-    """Dependency factory: require_org_member plus a product-surface scope check. Use on any
-    route that belongs to one specific product (e.g. 'hivalink' for agency/*, 'dhis2' for
-    portal/dhis2.py, nlq.py, connections.py, chat_sessions.py, report_builder.py)."""
+    """Dependency factory: require_org_member plus a product-surface scope check and HIU
+    metering. Use on any route that belongs to one specific product (e.g. 'hivalink' for
+    agency/*, 'dhis2' for portal/dhis2.py, nlq.py, connections.py, chat_sessions.py,
+    report_builder.py)."""
 
     async def _dependency(user: OrgUser = Depends(require_org_member)) -> OrgUser:
-        return _check_scope(user, surface)
+        _check_scope(user, surface)
+        await _debit_hiu(user, surface)
+        return user
 
     return _dependency
 
@@ -308,6 +333,8 @@ def require_org_admin_scoped(surface: str):
     platform_admin) — for the admin-only routes within a scoped product surface."""
 
     async def _dependency(user: OrgUser = Depends(require_org_admin)) -> OrgUser:
-        return _check_scope(user, surface)
+        _check_scope(user, surface)
+        await _debit_hiu(user, surface)
+        return user
 
     return _dependency

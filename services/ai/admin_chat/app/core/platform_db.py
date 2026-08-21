@@ -35,6 +35,13 @@ _pool: Optional[asyncpg.Pool] = None
 
 # DDL executed by ensure_tables() ──────────────────────────────────────────────
 _CREATE_TABLES_SQL = """
+-- Every statement below is unqualified (relies on search_path), and PLATFORM_DB_URL sets
+-- search_path=admin_chat,public — but nothing ever created the admin_chat schema itself. Before
+-- this, on a fresh database, Postgres would silently fall through to public for every one of
+-- these tables (harmless in isolation, but wrong once something else also owns tables in
+-- public). Idempotent, so safe to run on an existing, already-populated database too.
+CREATE SCHEMA IF NOT EXISTS admin_chat;
+
 -- Organisations (lightweight; auth service owns full org data)
 CREATE TABLE IF NOT EXISTS orgs (
     id          TEXT PRIMARY KEY,               -- UUID from auth JWT (org_id claim)

@@ -610,6 +610,24 @@ async def require_platform_api_key(
             detail=f"This API key is not scoped for 'hivalink' (allowed: {scope})",
         )
 
+    # Meters this call — chatbot_platform owns the HIU ledger (services/ai/shared/hiu/__init__.py);
+    # reached over the same X-Internal-Secret/PLATFORM_8400_INTERNAL_URL bridge used elsewhere in
+    # this service. Fails open if the ledger service itself is unreachable (see HiuClient's
+    # docstring); only a genuine 402 (balance actually insufficient) blocks the call here.
+    from app.core.config import settings as _hiu_settings
+    from shared.hiu import HiuClient, HiuInsufficientBalance  # lazy: shared may be unmounted locally
+
+    hiu_client = HiuClient(
+        _hiu_settings.PLATFORM_8400_INTERNAL_URL, _hiu_settings.INTERNAL_BRIDGE_SECRET or ""
+    )
+    try:
+        await hiu_client.debit(row["org_id"], "hivalink", reference=row["id"])
+    except HiuInsufficientBalance as exc:
+        raise HTTPException(
+            status_code=402,
+            detail={"message": str(exc), "balance": exc.balance},
+        )
+
     # Fire-and-forget last_used_at update
     import asyncio as _asyncio
     _asyncio.create_task(repo.touch_last_used(row["id"]))
