@@ -764,6 +764,13 @@ services:
       # 8400) — so production overrides both to host.docker.internal via .env.
       ADMIN_CHAT_BASE_URL: ${ADMIN_CHAT_BASE_URL:-http://admin_chat:8001}
       CHATBOT_PLATFORM_BASE_URL: ${CHATBOT_PLATFORM_BASE_URL:-http://chatbot_platform:8400}
+      # Hiva Ask (the concierge/router chat) — same Groq configuration admin_chat's own LLM
+      # calls already use (its OPENROUTER_API_KEY/_BASE_URL/_MODEL, var names predating a
+      # provider switch to Groq's own OpenAI-compatible endpoint). No default value for the
+      # key itself: Hiva Ask degrades to "not configured" rather than failing to boot if unset.
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

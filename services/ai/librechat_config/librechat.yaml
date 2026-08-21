@@ -13,6 +13,24 @@ cache: true
 
 endpoints:
   custom:
+    # Hiva Ask — the concierge/router chat. No HIVA product API involved at all (just an LLM,
+    # via app/backends/hiva_ask.py), so no per-user API key needed; listed first so it's the
+    # first thing a new user sees. Explains HIVA's products and recommends which model to pick
+    # from this same dropdown based on the user's described need — see hiva_ask.py's
+    # SYSTEM_PROMPT for exactly what it knows about each product.
+    - name: "Hiva Ask"
+      apiKey: "not_required_enter_any_value"
+      baseURL: "http://librechat_adapter:8500/v1"
+      iconURL: "/assets/icon-192x192.png"
+      models:
+        default: ["hiva-ask"]
+        fetch: false
+      titleConvo: true
+      titleModel: "hiva-ask"
+      summarize: false
+      forcePrompt: false
+      modelDisplayLabel: "Hiva Ask"
+
     - name: "HivaLink"
       apiKey: "user_provided"
       baseURL: "http://librechat_adapter:8500/v1"

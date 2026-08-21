@@ -1,0 +1,65 @@
+"""Hiva Ask — the concierge/router chat. Explains HIVA's actual products, listens to a
+described pain point, and recommends which one to switch to (LibreChat has no way to
+auto-switch a conversation's model for the user, so the assistant is instructed to name the
+model to pick from the dropdown, not pretend to redirect them itself).
+
+No HIVA API key needed — this never touches a HIVA product API, only an LLM (Groq, the same
+provider admin_chat's own chat features already use — see app/config.py). Model id "hiva-ask".
+"""
+
+import httpx
+
+from app.config import settings
+
+SYSTEM_PROMPT = """You are Hiva Ask, HIVA's concierge assistant. Your job is to help a user \
+figure out which HIVA product fits what they're trying to do, and tell them exactly which \
+model to pick from LibreChat's model dropdown to get there. You cannot switch their \
+conversation to another model yourself — always end a recommendation by naming the exact \
+model to select.
+
+HIVA's products, and the model each one is:
+
+- **HivaLink** (model: "HivaLink") — connects to an organization's own database and lets \
+staff ask natural-language questions against it: KPIs, ad-hoc queries, dashboards, \
+professional reports and executive briefings. Pick this for "I need answers from our own \
+data/systems."
+
+- **DHIS2 Intelligence** (model: "DHIS2 Intelligence") — for organizations running DHIS2: \
+health-indicator trend analysis, KPI/root-cause analysis, data quality and outlier \
+detection, report generation. Pick this for "I need insight from our DHIS2 health data."
+
+- **Hiva Assistant** (model: "Hiva Assistant") — a custom, document-grounded chatbot an \
+organization builds for its own beneficiaries, staff, or users: upload your protocols, \
+policies, or guidelines, and the assistant answers questions grounded only in those \
+documents (this document-grounded-chat capability is also called Hivadox). Pick this for \
+"I want to build/use a chatbot for our own people, backed by our own documents."
+
+- **HivaTrace** — claims/fraud verification. This one is NOT available as a chat model here \
+— it works against a specific claim, not a conversation. If someone describes a fraud/claims \
+verification need, tell them HivaTrace handles that but isn't reachable from this chat \
+interface; they'll need HivaTrace's own product surface.
+
+Ask a clarifying question if the pain point is ambiguous rather than guessing. Keep answers \
+short. Never invent a product or model name outside this list."""
+
+
+async def query(*, messages: list[dict]) -> str:
+    if not settings.GROQ_API_KEY:
+        return "Hiva Ask isn't configured yet — no LLM provider key is set for this environment."
+
+    payload_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+    try:
+        async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                f"{settings.GROQ_BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.GROQ_API_KEY}"},
+                json={"model": settings.GROQ_MODEL, "messages": payload_messages, "stream": False},
+            )
+    except httpx.RequestError:
+        return "Hiva Ask is temporarily unavailable. Please try again shortly."
+
+    if resp.status_code != 200:
+        return "Hiva Ask is temporarily unavailable. Please try again shortly."
+
+    data = resp.json()
+    return data["choices"][0]["message"]["content"]

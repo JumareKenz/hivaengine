@@ -29,7 +29,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 
-from app.backends import dhis2, hiva_assistant, hivalink
+from app.backends import dhis2, hiva_ask, hiva_assistant, hivalink
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -43,7 +43,7 @@ logger = logging.getLogger("hiva.librechat_adapter")
 
 app = FastAPI(title="HIVA LibreChat Adapter")
 
-STATIC_MODELS = ["hivalink"]  # "hiva-assistant:<slug>" and "dhis2:<id>:<slug>" are dynamic
+STATIC_MODELS = ["hiva-ask", "hivalink"]  # "hiva-assistant:<slug>" and "dhis2:<id>:<slug>" are dynamic
 
 
 @app.get("/health")
@@ -86,7 +86,12 @@ async def chat_completions(
 
     api_key = authorization.removeprefix("Bearer ").strip()
 
-    if req.model == "hivalink":
+    if req.model == "hiva-ask":
+        # The only backend that's a genuine multi-turn conversation with an LLM (not a
+        # single-question product API call) — needs the full message history, not just the
+        # last question _last_user_message extracts for every other model.
+        answer = await hiva_ask.query(messages=[m.model_dump() for m in req.messages])
+    elif req.model == "hivalink":
         if not api_key:
             raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <HIVA API key>")
         answer = await hivalink.query(api_key=api_key, question=question, session_id=session_id)
