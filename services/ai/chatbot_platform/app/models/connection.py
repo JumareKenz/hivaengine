@@ -25,6 +25,14 @@ class OrgDbConnection(Base):
     display_name: Mapped[str] = mapped_column(String(255), nullable=False)
     db_type: Mapped[str] = mapped_column(String(32), nullable=False)  # postgresql|mysql|mongodb
 
+    # Which product this connection serves — 'is_primary' is unique per (org_id, purpose), not per
+    # org, since one org may need a HivaLink analytics DB AND a HivaTrace claims DB simultaneously
+    # (see uq_org_primary_active in alembic/versions/016_add_connection_purpose.py). Default
+    # 'analytics' preserves every pre-existing row's behavior unchanged.
+    purpose: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="analytics"
+    )  # analytics | vetting
+
     # Encrypted credential fields — never stored in plaintext
     host_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
     port: Mapped[int] = mapped_column(SmallInteger, nullable=False)

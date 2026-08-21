@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.exceptions import PlatformError
+from app.core.hip_pool_manager import NoVettingConnectionConfigured, get_hip_pool_manager
 from app.core.security import require_scoped_org
 from app.models.organization import Organization
 from app.schemas.vetting import ListClaimsResponse, VetClaimRequest, VetClaimResponse
@@ -32,6 +33,31 @@ MAX_LIST_CLAIMS = 50
 """Same fan-out-bound posture as the orchestrator's MAX_FOR_EACH_ITEMS/MAX_CLAIM_IDS — this route
 is the thing those bounds ultimately protect a caller from exceeding, so it enforces its own cap
 independent of any caller above it."""
+
+
+async def _resolve_hip_pool(
+    org: Organization,
+    org_id: UUID,
+    connection_id: Optional[UUID],
+    db: AsyncSession,
+):
+    """Resolve which MySQL pool to vet a claim against.
+
+    Tries the org's own registered 'vetting'-purpose connection first (self-service, per-org —
+    see app/core/hip_pool_manager.py and alembic/versions/016_add_connection_purpose.py). Falls
+    back to the legacy single hardcoded global pool (app/core/hip_connection.py) only for an org
+    still linked via the old Organization.hip_agency_id mechanism and with no such connection
+    registered yet — this is what makes rolling out per-org connections a zero-risk deploy for
+    the one real partner (Hayok Medicare) using that legacy path today. Raises
+    NoVettingConnectionConfigured if neither resolves.
+    """
+    try:
+        return await get_hip_pool_manager().get_pool_for_org(org_id, db, connection_id)
+    except NoVettingConnectionConfigured:
+        if org.hip_agency_id is None:
+            raise
+        from app.core.hip_connection import get_hip_pool
+        return await get_hip_pool()
 
 
 @router.post("/claim", response_model=VetClaimResponse)
@@ -79,10 +105,7 @@ async def vet_claim(
             f"checks={request.options.checks or 'all'}"
         )
 
-        # Get HIP database connection pool
-        from app.core.hip_connection import get_hip_pool
-
-        pool = await get_hip_pool()
+        pool = await _resolve_hip_pool(org, org_id, request.connection_id, db)
 
         # Acquire connection from pool (will be auto-released via context manager)
         async with pool.acquire() as connection:
@@ -110,6 +133,15 @@ async def vet_claim(
             detail="Vetting request timed out after 60 seconds",
         )
 
+    except NoVettingConnectionConfigured:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "No claims database is configured for your organisation. Register one via "
+                "POST /agency/connections with purpose='vetting'."
+            ),
+        )
+
     except PlatformError:
         # Re-raise custom exceptions (they have status codes)
         raise
@@ -133,40 +165,52 @@ async def list_claims(
     since: datetime = Query(..., description="Only claims created at or after this timestamp"),
     limit: int = Query(20, ge=1, le=MAX_LIST_CLAIMS, description=f"Max claims to return (<= {MAX_LIST_CLAIMS})"),
     org: Organization = Depends(_require_vetting_scope),
+    db: AsyncSession = Depends(get_db),
 ) -> ListClaimsResponse:
     """
-    List recent claims for the requesting org's linked HIP agency.
+    List recent claims for the requesting org.
 
     This is a discovery index (claim_id/created_at/status/total_amount), not a vetting result —
-    callers vet individual claims via POST /claim. Requires the org to be linked to a HIP agency
-    (PATCH /organizations/{id} sets hip_agency_id); an unlinked org has no way to know which
-    agency's claims belong to it, so this route refuses to guess.
+    callers vet individual claims via POST /claim. Resolves the org's own registered 'vetting'
+    connection first (every row already belongs to that org, no agency filter needed); falls
+    back to the legacy hip_agency_id-linked shared database (PATCH /organizations/{id} sets
+    hip_agency_id) only if no such connection is registered.
 
     **Authentication**: Requires X-API-Key header
 
     Raises:
-        422: Org not linked to a HIP agency, or the claim database is unreachable
+        422: Neither a 'vetting' connection nor a linked HIP agency is configured, or the claim
+             database is unreachable
     """
-    if org.hip_agency_id is None:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "This organization is not linked to a HIP agency. Set hip_agency_id via "
-                "PATCH /organizations/{id} before listing claims."
-            ),
-        )
+    from app.services.vetting.data_loader import VettingDataLoader
+
+    agency_id: Optional[int] = None
+    try:
+        pool = await get_hip_pool_manager().get_pool_for_org(org.id, db)
+    except NoVettingConnectionConfigured:
+        if org.hip_agency_id is None:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "No claims database is configured for your organisation. Register one via "
+                    "POST /agency/connections with purpose='vetting', or set hip_agency_id via "
+                    "PATCH /organizations/{id} to use the shared legacy database."
+                ),
+            )
+        agency_id = org.hip_agency_id
+        pool = None  # resolved just below, inside the same error handling as the query itself
 
     try:
-        from app.core.hip_connection import get_hip_pool
-        from app.services.vetting.data_loader import VettingDataLoader
+        if pool is None:
+            from app.core.hip_connection import get_hip_pool
+            pool = await get_hip_pool()
 
-        pool = await get_hip_pool()
         async with pool.acquire() as connection:
             connection._connection_type = "aiomysql"
             loader = VettingDataLoader()
             rows = await asyncio.wait_for(
                 loader.list_recent_claims(
-                    connection, agency_id=org.hip_agency_id, since=since, limit=limit
+                    connection, since=since, limit=limit, agency_id=agency_id
                 ),
                 timeout=30.0,
             )
@@ -180,7 +224,7 @@ async def list_claims(
         raise
 
     except Exception as e:
-        logger.error(f"Claim listing failed for org {org.id} (agency {org.hip_agency_id}): {e}", exc_info=True)
+        logger.error(f"Claim listing failed for org {org.id} (agency {agency_id}): {e}", exc_info=True)
         raise HTTPException(status_code=422, detail=f"The claim database could not be queried: {e}")
 
 

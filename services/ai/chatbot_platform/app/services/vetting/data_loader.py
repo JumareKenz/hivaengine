@@ -72,6 +72,22 @@ ORDER BY created_at DESC
 LIMIT %(limit)s
 """
 
+# Used for an org with its own dedicated 'vetting' connection (app/core/hip_pool_manager.py) —
+# unlike the shared Hayok Medicare database (many agencies, filtered by SQL_LIST_RECENT_CLAIMS'
+# agency_id), every row in a dedicated per-org database already belongs to that one org, so no
+# agency filter applies.
+SQL_LIST_RECENT_CLAIMS_ALL_AGENCIES = """
+SELECT
+    COALESCE(claim_unique_id, authorization_code, CAST(id AS CHAR)) as claim_id,
+    created_at,
+    status,
+    total_cost as total_amount
+FROM claims
+WHERE created_at >= %(since)s
+ORDER BY created_at DESC
+LIMIT %(limit)s
+"""
+
 SQL_FETCH_ENROLLEE = """
 SELECT
     u.id as enrollee_id,
@@ -141,7 +157,9 @@ class VettingDataLoader:
     """
     Loads all data required for vetting a claim.
 
-    Uses the existing DynamicConnectionManager to query org databases.
+    Takes an already-acquired aiomysql connection — resolved per-org by
+    app/core/hip_pool_manager.py's HipPoolManager (or, for the one legacy-linked org, by
+    app/core/hip_connection.py's single shared pool) — rather than managing connections itself.
     All queries are async and read-only.
     """
 
@@ -277,21 +295,29 @@ class VettingDataLoader:
     async def list_recent_claims(
         self,
         connection: Any,
-        agency_id: int,
         since: Any,
         limit: int,
+        agency_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """List claims for one agency created at or after `since`, most recent first.
+        """List claims created at or after `since`, most recent first.
 
         Discovery index only (claim_id/created_at/status/total_amount) — a caller wanting the
-        full vetting picture still calls load_claim_data per claim_id. Scoped by agency_id so
-        this never returns another agency's claims (see GET /api/v1/vetting/claims for how
-        agency_id is resolved from the requesting org).
+        full vetting picture still calls load_claim_data per claim_id.
+
+        agency_id: pass this for the shared Hayok Medicare database (many agencies coexist,
+        filtered by column) — omit it for an org's own dedicated 'vetting' connection (every row
+        already belongs to that org; see GET /api/v1/vetting/claims for which case applies).
         """
+        if agency_id is not None:
+            return await self._fetch_all(
+                connection,
+                SQL_LIST_RECENT_CLAIMS,
+                {"agency_id": agency_id, "since": since, "limit": limit},
+            )
         return await self._fetch_all(
             connection,
-            SQL_LIST_RECENT_CLAIMS,
-            {"agency_id": agency_id, "since": since, "limit": limit},
+            SQL_LIST_RECENT_CLAIMS_ALL_AGENCIES,
+            {"since": since, "limit": limit},
         )
 
     async def _fetch_one(

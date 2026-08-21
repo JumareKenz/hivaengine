@@ -232,6 +232,14 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("event_retry_loop_start_failed: %s", exc)
 
+    # HivaTrace per-org HIP pool idle eviction
+    try:
+        from app.core.hip_pool_manager import evict_idle_hip_pools_loop
+        asyncio.create_task(evict_idle_hip_pools_loop())
+        logger.info("hip_pool_eviction_loop_started interval=60s")
+    except Exception as exc:
+        logger.warning("hip_pool_eviction_loop_start_failed: %s", exc)
+
     yield
 
     logger.info("chatbot_platform_shutting_down")
@@ -246,6 +254,12 @@ async def lifespan(app: FastAPI):
             await getattr(mod, cleanup_fn[1])()
         except Exception:
             pass
+
+    try:
+        from app.core.hip_pool_manager import get_hip_pool_manager
+        await get_hip_pool_manager().evict_all()
+    except Exception:
+        pass
 
 
 app = FastAPI(

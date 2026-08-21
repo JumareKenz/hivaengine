@@ -128,9 +128,22 @@ async def _emit(
     connection_id: str,
     action: str,
     db_type: str,
+    purpose: str,
     new_status: str | None = None,
 ) -> None:
-    """Fire-and-forget event emission. Never blocks the response."""
+    """Fire-and-forget event emission. Never blocks the response.
+
+    Only 'analytics'-purpose connections are ever synced to admin_chat — its HivaLink/DHIS2
+    NL2SQL resolution (synced_connections.get_primary(), a bare `WHERE org_id=... AND
+    is_primary=TRUE LIMIT 1` with no purpose concept of its own) has no way to distinguish two
+    simultaneous primaries once a 'vetting' connection can coexist with an 'analytics' one for
+    the same org (see alembic 016). admin_chat never needs to know about HivaTrace connections
+    at all — they're queried directly by chatbot_platform's own hip_pool_manager — so the
+    correct fix is to simply never tell it about them, rather than teach a second service about
+    purpose scoping it doesn't otherwise need.
+    """
+    if purpose != "analytics":
+        return
     try:
         from app.core.config import settings
         await emit_connection_event(
@@ -146,13 +159,16 @@ async def _emit(
         logger.warning("Event emission error (non-fatal): %s", exc)
 
 
-async def _clear_primary_flag(org_id: uuid.UUID, db: AsyncSession) -> None:
-    """Un-set is_primary on all active connections for this org."""
+async def _clear_primary_flag(org_id: uuid.UUID, purpose: str, db: AsyncSession) -> None:
+    """Un-set is_primary on all active connections for this org AND purpose — scoped the same
+    way as uq_org_primary_active (alembic 016), since an org may have a primary connection for
+    each purpose simultaneously (e.g. one HivaLink analytics DB, one HivaTrace claims DB)."""
     await db.execute(
         update(OrgDbConnection)
         .where(
             and_(
                 OrgDbConnection.org_id == org_id,
+                OrgDbConnection.purpose == purpose,
                 OrgDbConnection.is_primary.is_(True),
                 OrgDbConnection.status != "revoked",
             )
@@ -260,15 +276,16 @@ async def create_connection(
         finally:
             _zero_bytes(dek2)
 
-    # If this is the primary, clear existing primary flag first
+    # If this is the primary, clear existing primary flag first (scoped to this purpose)
     if body.is_primary:
-        await _clear_primary_flag(org.id, db)
+        await _clear_primary_flag(org.id, body.purpose, db)
 
     # Persist
     conn_row = OrgDbConnection(
         org_id=org.id,
         display_name=body.display_name,
         db_type=body.db_type,
+        purpose=body.purpose,
         host_encrypted=encrypted["host"],
         port=body.port,
         database_name_encrypted=encrypted["database_name"],
@@ -313,6 +330,7 @@ async def create_connection(
             connection_id=str(conn_row.id),
             action="created",
             db_type=body.db_type,
+            purpose=body.purpose,
             new_status=new_status,
         )
     )
@@ -386,7 +404,13 @@ async def update_connection(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(_require_crypto),
 ) -> OrgConnectionOut:
-    """Replace all connection details. Generates a fresh DEK for this update."""
+    """Replace all connection details. Generates a fresh DEK for this update.
+
+    `body.purpose` is intentionally ignored: purpose is fixed at creation, since it determines
+    which (org_id, purpose) uniqueness bucket this row's is_primary flag lives in — changing it
+    on an existing row would need the same clear-then-set dance as flipping is_primary itself,
+    which isn't something this endpoint's "full replace" semantics are meant to also do.
+    """
     row = await _get_connection_or_404(conn_id, org.id, db)
 
     # Check display_name uniqueness if changed
@@ -424,7 +448,7 @@ async def update_connection(
         _zero_bytes(dek)
 
     if body.is_primary and not row.is_primary:
-        await _clear_primary_flag(org.id, db)
+        await _clear_primary_flag(org.id, row.purpose, db)
 
     row.display_name = body.display_name
     row.db_type = body.db_type
@@ -442,6 +466,12 @@ async def update_connection(
     await db.commit()
     await db.refresh(row)
 
+    if row.purpose == "vetting":
+        # PUT always re-encrypts (fresh DEK, possibly new credentials) — a cached HIP pool would
+        # otherwise keep using the old ones.
+        from app.core.hip_pool_manager import get_hip_pool_manager
+        await get_hip_pool_manager().evict_pool(str(row.id))
+
     import asyncio
     asyncio.create_task(
         _emit(
@@ -449,6 +479,7 @@ async def update_connection(
             connection_id=str(row.id),
             action="updated",
             db_type=row.db_type,
+            purpose=row.purpose,
             new_status=row.status,
         )
     )
@@ -509,7 +540,7 @@ async def patch_connection(
 
     if body.is_primary is not None:
         if body.is_primary and not row.is_primary:
-            await _clear_primary_flag(org.id, db)
+            await _clear_primary_flag(org.id, row.purpose, db)
         row.is_primary = body.is_primary
 
     # Credential rotation — full re-encrypt with a fresh DEK
@@ -552,6 +583,11 @@ async def patch_connection(
     await db.commit()
     await db.refresh(row)
 
+    if body.password is not None and row.purpose == "vetting":
+        # Credentials changed — a cached HIP pool would otherwise keep using the old password.
+        from app.core.hip_pool_manager import get_hip_pool_manager
+        await get_hip_pool_manager().evict_pool(str(row.id))
+
     import asyncio
     asyncio.create_task(
         _emit(
@@ -559,6 +595,7 @@ async def patch_connection(
             connection_id=str(row.id),
             action="updated",
             db_type=row.db_type,
+            purpose=row.purpose,
             new_status=row.status,
         )
     )
@@ -584,6 +621,10 @@ async def delete_connection(
     row.updated_at = datetime.now(timezone.utc)
     await db.commit()
 
+    if row.purpose == "vetting":
+        from app.core.hip_pool_manager import get_hip_pool_manager
+        await get_hip_pool_manager().evict_pool(str(conn_id))
+
     import asyncio
     asyncio.create_task(
         _emit(
@@ -591,6 +632,7 @@ async def delete_connection(
             connection_id=str(conn_id),
             action="revoked",
             db_type=row.db_type,
+            purpose=row.purpose,
             new_status="revoked",
         )
     )
@@ -676,6 +718,7 @@ async def activate_connection(
             connection_id=str(row.id),
             action="status_changed",
             db_type=row.db_type,
+            purpose=row.purpose,
             new_status="active",
         )
     )
@@ -702,6 +745,10 @@ async def deactivate_connection(
     await db.commit()
     await db.refresh(row)
 
+    if row.purpose == "vetting":
+        from app.core.hip_pool_manager import get_hip_pool_manager
+        await get_hip_pool_manager().evict_pool(str(row.id))
+
     import asyncio
     asyncio.create_task(
         _emit(
@@ -709,6 +756,7 @@ async def deactivate_connection(
             connection_id=str(row.id),
             action="status_changed",
             db_type=row.db_type,
+            purpose=row.purpose,
             new_status="inactive",
         )
     )

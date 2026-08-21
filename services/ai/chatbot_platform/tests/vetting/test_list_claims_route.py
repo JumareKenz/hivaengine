@@ -19,8 +19,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.vetting import _require_vetting_scope
+from app.core.config import settings
+from app.core.database import get_db
 from app.models.organization import Organization
 from main import app
 
@@ -36,9 +39,28 @@ def _make_org(*, hip_agency_id: int | None) -> Organization:
     )
 
 
+async def _override_get_db():
+    """A fresh engine per test, bound to that test's own event loop.
+
+    list_claims() now also resolves a per-org 'vetting' connection (app/core/hip_pool_manager.py)
+    before falling back to the legacy hip_agency_id path, so it needs a real db session too —
+    unlike before this change. app.core.database's module-level engine is created once at import
+    time and binds to whichever event loop first uses it; reusing it across pytest-asyncio's
+    function-scoped loops (one per test) raises "attached to a different loop". A fresh engine
+    per test, same real DATABASE_URL, sidesteps that — same pattern as tests/conftest.py's own
+    per-test engine, just against Postgres instead of SQLite (this org_id is never persisted, so
+    the queries below only ever need to prove "no matching row", not read real data)."""
+    engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
+        yield session
+    await engine.dispose()
+
+
 @pytest_asyncio.fixture
 async def unmapped_org_client():
     app.dependency_overrides[_require_vetting_scope] = lambda: _make_org(hip_agency_id=None)
+    app.dependency_overrides[get_db] = _override_get_db
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
@@ -48,6 +70,7 @@ async def unmapped_org_client():
 @pytest_asyncio.fixture
 async def mapped_org_client():
     app.dependency_overrides[_require_vetting_scope] = lambda: _make_org(hip_agency_id=90)
+    app.dependency_overrides[get_db] = _override_get_db
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
@@ -56,14 +79,14 @@ async def mapped_org_client():
 
 @pytest.mark.asyncio
 async def test_list_claims_requires_hip_agency_id(unmapped_org_client):
-    """An org with no hip_agency_id has no way to know which agency's claims are theirs — the
-    route must refuse to guess rather than silently return an empty (or worse, cross-tenant)
-    list."""
+    """An org with no registered 'vetting' connection (app/core/hip_pool_manager.py) and no
+    hip_agency_id has no way to know which claims are theirs — the route must refuse to guess
+    rather than silently return an empty (or worse, cross-tenant) list."""
     response = await unmapped_org_client.get(
         "/api/v1/vetting/claims", params={"since": "2026-07-01T00:00:00Z"}
     )
     assert response.status_code == 422
-    assert "not linked to a HIP agency" in response.json()["detail"]["message"]
+    assert "No claims database is configured" in response.json()["detail"]["message"]
 
 
 @pytest.mark.asyncio

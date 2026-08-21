@@ -57,6 +57,10 @@ class OrgConnectionIn(BaseModel):
 
     display_name: str = Field(..., min_length=1, max_length=255)
     db_type: Literal["postgresql", "mysql", "mongodb"] = "postgresql"
+    # Which product this connection serves. 'is_primary' is unique per (org_id, purpose), not per
+    # org — an org may register both a HivaLink analytics DB and a HivaTrace claims DB, each its
+    # own primary. Defaults to 'analytics' (today's only real usage: HivaLink/DHIS2-style NL2SQL).
+    purpose: Literal["analytics", "vetting"] = "analytics"
     host: str = Field(..., min_length=1, max_length=512)
     port: int = Field(..., ge=1, le=65535)
     database_name: str = Field(..., min_length=1, max_length=255)
@@ -129,6 +133,7 @@ class OrgConnectionOut(BaseModel):
     org_id: uuid.UUID
     display_name: str
     db_type: str
+    purpose: str
     host_masked: str
     port: int
     database_name_masked: str
@@ -166,6 +171,7 @@ class OrgConnectionOut(BaseModel):
             org_id=row.org_id,
             display_name=row.display_name,
             db_type=row.db_type,
+            purpose=row.purpose,
             host_masked=host_masked,
             port=row.port,
             database_name_masked=db_masked,

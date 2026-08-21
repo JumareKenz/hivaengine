@@ -119,7 +119,11 @@ class ClaimSummary(BaseModel):
     """High-level claim summary."""
 
     claim_id: str
-    enrollee_id: Optional[str] = None
+    # Any, matching ServiceLineSummary.line_id above: the real HIP schema's enrollee_id (claims.
+    # client_name, a FK into users.id) is an integer, not a string — found via a real end-to-end
+    # vetting request that crashed on response serialization because this field was declared
+    # str-only.
+    enrollee_id: Optional[Any] = None
     facility: str
     total_submitted_amount: float
     total_recommended_amount: float
