@@ -3,11 +3,16 @@
   - Public: no auth (identified by chatbot slug)
   - Org Admin: X-API-Key header (hashed, looked up in api_keys table)
   - Platform Admin: X-Platform-Key header (matches PLATFORM_ADMIN_KEY)
+
+Org Admin keys may additionally carry a `scope` (which product surfaces they're allowed to call)
+and a `chatbot_id` (which single chatbot they're restricted to) — see require_scoped_org below.
+get_current_org itself stays unscoped/unchanged for any caller not yet updated to use it.
 """
 
 import hashlib
 import logging
 import secrets
+import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -37,11 +42,9 @@ def generate_api_key() -> tuple[str, str]:
     return raw_key, prefix
 
 
-async def get_current_org(
-    api_key: Optional[str] = Depends(api_key_header),
-    db: AsyncSession = Depends(get_db),
-) -> Organization:
-    """Authenticate org admin via X-API-Key header."""
+async def _resolve_active_api_key(api_key: Optional[str], db: AsyncSession) -> ApiKey:
+    """Shared by get_current_org and require_scoped_org: validates the header is present,
+    hashes it, and looks up an active, non-expired ApiKey row. Raises 401 on any failure."""
     if not api_key:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -75,27 +78,92 @@ async def get_current_org(
                 detail="API key expired",
             )
 
-    # Update last_used_at
+    return db_key
+
+
+async def _load_active_org(organization_id: uuid.UUID, db: AsyncSession) -> Organization:
+    result = await db.execute(
+        select(Organization)
+        .where(Organization.id == organization_id, Organization.is_active.is_(True))
+    )
+    org = result.scalar_one_or_none()
+    if not org:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Organization is inactive",
+        )
+    return org
+
+
+async def get_current_org(
+    api_key: Optional[str] = Depends(api_key_header),
+    db: AsyncSession = Depends(get_db),
+) -> Organization:
+    """Authenticate org admin via X-API-Key header. Unscoped: valid against any product
+    surface, exactly as before this module gained scope support — existing keys (scope=NULL)
+    and any caller still using this dependency directly are unaffected."""
+    db_key = await _resolve_active_api_key(api_key, db)
+
     await db.execute(
         update(ApiKey)
         .where(ApiKey.id == db_key.id)
         .values(last_used_at=datetime.now(timezone.utc))
     )
 
-    # Load organization
-    result = await db.execute(
-        select(Organization)
-        .where(Organization.id == db_key.organization_id, Organization.is_active.is_(True))
-    )
-    org = result.scalar_one_or_none()
+    return await _load_active_org(db_key.organization_id, db)
 
-    if not org:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Organization is inactive",
+
+def require_scoped_org(scope: str, *, collection_level: bool = False):
+    """Dependency factory: like get_current_org, but rejects a key whose `scope` doesn't
+    include this surface, and enforces a key's `chatbot_id` restriction (if any). A key with
+    scope=None (every key issued before scoping existed) is unrestricted and passes both checks
+    unchanged.
+
+    `chatbot_id` below has no Depends(...): FastAPI resolves it from the enclosing route's own
+    `{chatbot_id}` path parameter when present (chatbots.py, documents.py), and simply stays
+    None on routes with no such parameter (vetting.py — HivaTrace has no chatbot concept, so a
+    chatbot_id restriction is never checked there regardless of collection_level).
+
+    collection_level=True marks a route that manages the org's whole collection of chatbots
+    (create, list) rather than one specific chatbot — e.g. chatbots.py's create_chatbot/
+    list_chatbots. A chatbot_id-restricted key is always rejected here: by definition it may
+    act on only one chatbot, and these routes have no single chatbot_id to check it against."""
+
+    async def _dependency(
+        api_key: Optional[str] = Depends(api_key_header),
+        chatbot_id: Optional[uuid.UUID] = None,
+        db: AsyncSession = Depends(get_db),
+    ) -> Organization:
+        db_key = await _resolve_active_api_key(api_key, db)
+
+        if db_key.scope is not None and scope not in db_key.scope:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"This API key is not scoped for '{scope}' (allowed: {db_key.scope})",
+            )
+
+        if db_key.chatbot_id is not None:
+            if collection_level:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This API key is restricted to a single chatbot and cannot manage "
+                    "the organization's chatbot collection",
+                )
+            if chatbot_id is not None and db_key.chatbot_id != chatbot_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This API key is restricted to a different chatbot",
+                )
+
+        await db.execute(
+            update(ApiKey)
+            .where(ApiKey.id == db_key.id)
+            .values(last_used_at=datetime.now(timezone.utc))
         )
 
-    return org
+        return await _load_active_org(db_key.organization_id, db)
+
+    return _dependency
 
 
 async def require_platform_admin(

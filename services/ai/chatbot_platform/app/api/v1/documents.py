@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, get_current_org
+from app.api.deps import get_db, require_scoped_org
 from app.core.config import settings
 from app.models.chatbot import Chatbot
 from app.models.document import Document, DocumentStatus
@@ -16,6 +16,10 @@ from app.schemas.document import DocumentResponse
 from app.services.document_processor import SUPPORTED_TYPES, compute_file_hash
 
 router = APIRouter(prefix="/chatbots/{chatbot_id}/documents", tags=["documents"])
+
+# A "documents"-scoped key (optionally further restricted to one chatbot_id) authorizes every
+# route in this router — the Hivadox document-chat surface.
+_require_documents_scope = require_scoped_org("documents")
 
 
 async def _get_org_chatbot(chatbot_id: uuid.UUID, org: Organization, db: AsyncSession) -> Chatbot:
@@ -32,7 +36,7 @@ async def _get_org_chatbot(chatbot_id: uuid.UUID, org: Organization, db: AsyncSe
 async def upload_document(
     chatbot_id: uuid.UUID,
     file: UploadFile = File(...),
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_documents_scope),
     db: AsyncSession = Depends(get_db),
 ):
     chatbot = await _get_org_chatbot(chatbot_id, org, db)
@@ -93,7 +97,7 @@ async def list_documents(
     chatbot_id: uuid.UUID,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_documents_scope),
     db: AsyncSession = Depends(get_db),
 ):
     await _get_org_chatbot(chatbot_id, org, db)
@@ -122,7 +126,7 @@ async def list_documents(
 async def get_document(
     chatbot_id: uuid.UUID,
     doc_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_documents_scope),
     db: AsyncSession = Depends(get_db),
 ):
     await _get_org_chatbot(chatbot_id, org, db)
@@ -139,7 +143,7 @@ async def get_document(
 async def delete_document(
     chatbot_id: uuid.UUID,
     doc_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_documents_scope),
     db: AsyncSession = Depends(get_db),
 ):
     await _get_org_chatbot(chatbot_id, org, db)
@@ -158,7 +162,7 @@ async def delete_document(
 async def reprocess_document(
     chatbot_id: uuid.UUID,
     doc_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_documents_scope),
     db: AsyncSession = Depends(get_db),
 ):
     await _get_org_chatbot(chatbot_id, org, db)

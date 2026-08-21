@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_platform_admin
 from app.core.security import generate_api_key, hash_api_key
+from app.models.chatbot import Chatbot
 from app.models.organization import ApiKey, Organization
 from app.schemas.common import PaginatedResponse
 from app.schemas.organization import (
@@ -135,6 +136,16 @@ async def create_api_key(
     if not result.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Organization not found")
 
+    if data.chatbot_id is not None:
+        chatbot_result = await db.execute(
+            select(Chatbot).where(Chatbot.id == data.chatbot_id, Chatbot.organization_id == org_id)
+        )
+        if not chatbot_result.scalar_one_or_none():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Chatbot {data.chatbot_id} not found in this organization",
+            )
+
     raw_key, prefix = generate_api_key()
     expires_at = None
     if data.expires_in_days:
@@ -145,6 +156,8 @@ async def create_api_key(
         key_hash=hash_api_key(raw_key),
         key_prefix=prefix,
         label=data.label,
+        scope=data.scope,
+        chatbot_id=data.chatbot_id,
         expires_at=expires_at,
     )
     db.add(api_key)
@@ -156,6 +169,8 @@ async def create_api_key(
         key_prefix=api_key.key_prefix,
         label=api_key.label,
         is_active=api_key.is_active,
+        scope=api_key.scope,
+        chatbot_id=api_key.chatbot_id,
         expires_at=api_key.expires_at,
         last_used_at=api_key.last_used_at,
         created_at=api_key.created_at,

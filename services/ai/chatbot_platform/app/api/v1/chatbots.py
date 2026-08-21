@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, get_current_org
+from app.api.deps import get_db, require_scoped_org
 from app.models.chatbot import Chatbot, ChatbotStatus
 from app.models.organization import Organization
 from app.schemas.chatbot import ChatbotCreate, ChatbotResponse, ChatbotUpdate
@@ -14,6 +14,13 @@ from app.schemas.common import PaginatedResponse
 from app.services.slug_generator import generate_unique_slug
 
 router = APIRouter(prefix="/chatbots", tags=["chatbots"])
+
+# A "chatbots"-scoped key (optionally further restricted to one chatbot_id) authorizes the
+# per-chatbot routes below (get/update/delete/activate/pause/archive). The two collection-level
+# routes (create, list) use the stricter collection_level variant instead — a chatbot_id-
+# restricted key is always rejected there (see require_scoped_org's docstring).
+_require_chatbots_scope = require_scoped_org("chatbots")
+_require_chatbots_collection_scope = require_scoped_org("chatbots", collection_level=True)
 
 VALID_TRANSITIONS = {
     ChatbotStatus.DRAFT: {ChatbotStatus.ACTIVE, ChatbotStatus.ARCHIVED},
@@ -26,7 +33,7 @@ VALID_TRANSITIONS = {
 @router.post("", response_model=ChatbotResponse, status_code=201)
 async def create_chatbot(
     data: ChatbotCreate,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_collection_scope),
     db: AsyncSession = Depends(get_db),
 ):
     # Check chatbot quota
@@ -67,7 +74,7 @@ async def list_chatbots(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     status: ChatbotStatus | None = None,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_collection_scope),
     db: AsyncSession = Depends(get_db),
 ):
     query = select(Chatbot).where(Chatbot.organization_id == org.id)
@@ -108,7 +115,7 @@ async def _get_org_chatbot(
 @router.get("/{chatbot_id}", response_model=ChatbotResponse)
 async def get_chatbot(
     chatbot_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_scope),
     db: AsyncSession = Depends(get_db),
 ):
     return await _get_org_chatbot(chatbot_id, org, db)
@@ -118,7 +125,7 @@ async def get_chatbot(
 async def update_chatbot(
     chatbot_id: uuid.UUID,
     data: ChatbotUpdate,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_scope),
     db: AsyncSession = Depends(get_db),
 ):
     chatbot = await _get_org_chatbot(chatbot_id, org, db)
@@ -138,7 +145,7 @@ async def update_chatbot(
 @router.delete("/{chatbot_id}", status_code=204)
 async def delete_chatbot(
     chatbot_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_scope),
     db: AsyncSession = Depends(get_db),
 ):
     chatbot = await _get_org_chatbot(chatbot_id, org, db)
@@ -149,7 +156,7 @@ async def delete_chatbot(
 @router.post("/{chatbot_id}/activate", response_model=ChatbotResponse)
 async def activate_chatbot(
     chatbot_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_scope),
     db: AsyncSession = Depends(get_db),
 ):
     return await _transition(chatbot_id, ChatbotStatus.ACTIVE, org, db)
@@ -158,7 +165,7 @@ async def activate_chatbot(
 @router.post("/{chatbot_id}/pause", response_model=ChatbotResponse)
 async def pause_chatbot(
     chatbot_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_scope),
     db: AsyncSession = Depends(get_db),
 ):
     return await _transition(chatbot_id, ChatbotStatus.PAUSED, org, db)
@@ -167,7 +174,7 @@ async def pause_chatbot(
 @router.post("/{chatbot_id}/archive", response_model=ChatbotResponse)
 async def archive_chatbot(
     chatbot_id: uuid.UUID,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_chatbots_scope),
     db: AsyncSession = Depends(get_db),
 ):
     return await _transition(chatbot_id, ChatbotStatus.ARCHIVED, org, db)

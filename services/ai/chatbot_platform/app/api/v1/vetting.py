@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.exceptions import PlatformError
-from app.core.security import get_current_org
+from app.core.security import require_scoped_org
 from app.models.organization import Organization
 from app.schemas.vetting import ListClaimsResponse, VetClaimRequest, VetClaimResponse
 from app.services.vetting.engine import VettingEngine
@@ -23,6 +23,10 @@ from app.services.vetting.engine import VettingEngine
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/vetting", tags=["vetting"])
+
+# A "vetting"-scoped key authorizes every route in this router — the HivaTrace fraud/anomaly
+# surface. No chatbot_id concept applies here (HivaTrace has no chatbot).
+_require_vetting_scope = require_scoped_org("vetting")
 
 MAX_LIST_CLAIMS = 50
 """Same fan-out-bound posture as the orchestrator's MAX_FOR_EACH_ITEMS/MAX_CLAIM_IDS — this route
@@ -33,7 +37,7 @@ independent of any caller above it."""
 @router.post("/claim", response_model=VetClaimResponse)
 async def vet_claim(
     request: VetClaimRequest,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_vetting_scope),
     db: AsyncSession = Depends(get_db),
 ) -> VetClaimResponse:
     """
@@ -128,7 +132,7 @@ async def vet_claim(
 async def list_claims(
     since: datetime = Query(..., description="Only claims created at or after this timestamp"),
     limit: int = Query(20, ge=1, le=MAX_LIST_CLAIMS, description=f"Max claims to return (<= {MAX_LIST_CLAIMS})"),
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(_require_vetting_scope),
 ) -> ListClaimsResponse:
     """
     List recent claims for the requesting org's linked HIP agency.

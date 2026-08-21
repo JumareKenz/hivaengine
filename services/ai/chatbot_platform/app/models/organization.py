@@ -4,8 +4,15 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+# The three product surfaces a scoped API key can be restricted to — one per router that
+# authenticates via get_current_org/require_scoped_org: chatbots.py (Hiva Assistant management),
+# documents.py (Hivadox document-chat), vetting.py (HivaTrace fraud/anomaly detection). Kept as a
+# plain tuple rather than a DB enum so adding a fourth surface later is a one-line change, not a
+# migration.
+API_KEY_SCOPES: tuple[str, ...] = ("chatbots", "documents", "vetting")
 
 from app.core.database import Base
 
@@ -60,6 +67,17 @@ class ApiKey(Base):
     key_prefix: Mapped[str] = mapped_column(String(10), nullable=False)
     label: Mapped[str] = mapped_column(String(100), default="default")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # NULL = unrestricted (every existing key issued before this column existed keeps working
+    # against all three surfaces, unchanged). Non-null = only the listed API_KEY_SCOPES values
+    # are authorized — the key is rejected with 403 on any other surface.
+    scope: Mapped[list[str] | None] = mapped_column(ARRAY(String), nullable=True)
+    # Further restricts a "chatbots"/"documents"-scoped key to one specific chatbot (a partner
+    # embedding "their HivaDox corpus" or "their Hiva Assistant instance", not every chatbot the
+    # org happens to run). NULL = not restricted to one chatbot. Not meaningful for a
+    # "vetting"-only key (HivaTrace has no chatbot concept), so left unenforced there.
+    chatbot_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("chatbots.id", ondelete="CASCADE"), nullable=True,
+    )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

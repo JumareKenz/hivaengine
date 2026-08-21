@@ -3,13 +3,14 @@ Integration tests for GET /api/v1/vetting/claims — the claim-discovery route a
 "no route exists to list a tenant's claims" gap (see the HIVA orchestrator's For-Each Fan-Out /
 Executive Copilot increments).
 
-This route depends only on `get_current_org` (not chatbot_platform's own `get_db`) — it reads the
-requesting org's `hip_agency_id` and queries the separate HIP MySQL claims database. So these
-tests override `get_current_org` directly with an in-memory Organization instead of going through
-the full org-creation/API-key HTTP flow: it's a tighter test of this route's own logic, and it
-sidesteps this repo's pre-existing SQLite test-DB flakiness (confirmed unrelated to this change —
-tests/unit/test_organization.py, untouched by this work, fails identically with "no such table:
-organizations" when run standalone in this environment).
+This route depends on vetting.py's `_require_vetting_scope` (a require_scoped_org("vetting")
+closure, not chatbot_platform's own `get_db`) — it reads the requesting org's `hip_agency_id` and
+queries the separate HIP MySQL claims database. So these tests override `_require_vetting_scope`
+directly with an in-memory Organization instead of going through the full org-creation/API-key
+HTTP flow: it's a tighter test of this route's own logic, and it sidesteps this repo's pre-existing
+SQLite test-DB flakiness (confirmed unrelated to this change — tests/unit/test_organization.py,
+untouched by this work, fails identically with "no such table: organizations" when run standalone
+in this environment).
 """
 
 import uuid
@@ -19,7 +20,7 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
-from app.core.security import get_current_org
+from app.api.v1.vetting import _require_vetting_scope
 from app.models.organization import Organization
 from main import app
 
@@ -37,7 +38,7 @@ def _make_org(*, hip_agency_id: int | None) -> Organization:
 
 @pytest_asyncio.fixture
 async def unmapped_org_client():
-    app.dependency_overrides[get_current_org] = lambda: _make_org(hip_agency_id=None)
+    app.dependency_overrides[_require_vetting_scope] = lambda: _make_org(hip_agency_id=None)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
@@ -46,7 +47,7 @@ async def unmapped_org_client():
 
 @pytest_asyncio.fixture
 async def mapped_org_client():
-    app.dependency_overrides[get_current_org] = lambda: _make_org(hip_agency_id=90)
+    app.dependency_overrides[_require_vetting_scope] = lambda: _make_org(hip_agency_id=90)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
