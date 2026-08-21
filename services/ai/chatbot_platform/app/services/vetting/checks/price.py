@@ -126,10 +126,18 @@ def check_price_variance(
                 status = CheckStatus.QUERY
                 remark_code = "PRICE_ABOVE_TYPICAL"
 
-            # Build reason with context
+            # Build reason with context. get_price_threshold() (stats_loader.py) returns
+            # 'unit_price_stats' or 'line_total_stats' for a stats-driven threshold — never the
+            # literal string 'stats' — so this check always fell through to the generic
+            # "% tolerance" wording even when a real historical P90 (and provider-risk
+            # adjustment) drove the flag. Found via a live vetting-engine test where a
+            # unit-price-stats-driven FAIL displayed "using 0.0% tolerance" instead of the
+            # actual P90 basis for the decision — a real explainability bug in a fraud-detection
+            # product where reviewers rely on this text to understand why a claim was flagged.
+            p90_value = thresholds.get("p90_unit_price", thresholds.get("p90_price"))
             method_desc = (
-                f"based on historical data (P90: ₦{thresholds.get('p90_price', 0):,.2f})"
-                if thresholds['method'] == 'stats'
+                f"based on historical data (P90: ₦{p90_value:,.2f})"
+                if thresholds["method"] in ("unit_price_stats", "line_total_stats") and p90_value is not None
                 else f"using {tolerance_pct}% tolerance"
             )
 
