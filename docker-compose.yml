@@ -758,8 +758,14 @@ services:
       dockerfile: Dockerfile
     container_name: hiva_librechat_adapter
     environment:
-      ADMIN_CHAT_BASE_URL: http://admin_chat:8001
-      CHATBOT_PLATFORM_BASE_URL: http://chatbot_platform:8400
+      # Defaults assume admin_chat/chatbot_platform run as compose services on this same
+      # network. On this box neither does — they run as bare uvicorn processes under
+      # systemd (hiva-admin-chat.service port 8001, hiva-chatbot-platform.service port
+      # 8400) — so production overrides both to host.docker.internal via .env.
+      ADMIN_CHAT_BASE_URL: ${ADMIN_CHAT_BASE_URL:-http://admin_chat:8001}
+      CHATBOT_PLATFORM_BASE_URL: ${CHATBOT_PLATFORM_BASE_URL:-http://chatbot_platform:8400}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       admin_chat:
         condition: service_started
@@ -791,6 +797,13 @@ services:
       # 2FA issuer naming, and the /api/config appTitle the frontend falls back to before its
       # own hardcoded "HIVA" defaults apply.
       APP_TITLE: HIVA
+      # api/server/routes/hiva.js's billing routes call chatbot_platform directly (not
+      # through librechat_adapter — billing/topup isn't a chat-completion concern). Same
+      # host-gateway reality as librechat_adapter's CHATBOT_PLATFORM_BASE_URL: chatbot_platform
+      # runs as a bare uvicorn process under systemd on this box, not a compose service.
+      HIVA_CHATBOT_PLATFORM_BASE_URL: ${HIVA_CHATBOT_PLATFORM_BASE_URL:-http://chatbot_platform:8400}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./services/ai/librechat_config/librechat.yaml:/app/librechat.yaml:ro
     depends_on:

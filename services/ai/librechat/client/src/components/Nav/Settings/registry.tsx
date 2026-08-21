@@ -34,6 +34,7 @@ import { TokenCredits, AutoRefill } from './BillingControls';
 import SharedLinks from '../SettingsTabs/Data/SharedLinks';
 import { showThinkingAtom } from '~/store/showThinking';
 import CreateAssistant from '../SettingsTabs/Hiva/CreateAssistant';
+import HivaBilling from '../SettingsTabs/Hiva/Billing';
 import ProviderKeys from '../SettingsTabs/ProviderKeys';
 import Avatar from '../SettingsTabs/Account/Avatar';
 import About from '../SettingsTabs/About/About';
@@ -549,6 +550,15 @@ export const registry: SettingEntry[] = [
     labelKey: 'com_ui_settings_label_auto_refill',
     show: (ctx) => ctx.balanceEnabled,
     Component: AutoRefill,
+  },
+  // Account · HIU Balance & Billing
+  {
+    id: 'hivaBilling',
+    tab: ACCOUNT,
+    section: 'hivaBilling',
+    labelKey: 'com_hiva_billing_label',
+    keywords: ['hiu', 'balance', 'billing', 'pricing', 'topup', 'top-up', 'credits'],
+    Component: HivaBilling,
   },
   // Account · Hiva Assistants
   {

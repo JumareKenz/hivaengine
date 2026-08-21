@@ -1,0 +1,81 @@
+import axios, { isAxiosError } from 'axios';
+
+/**
+ * HIU balance/top-up — calls chatbot_platform directly (services/ai/chatbot_platform/app/
+ * api/v1/billing.py), not through librechat_adapter, since billing isn't a chat-completion
+ * concern. See api/server/routes/hiva.js for the Express routes that resolve the calling
+ * user's stored HIVA API key and call these.
+ */
+
+const CHATBOT_PLATFORM_BASE_URL =
+  process.env.HIVA_CHATBOT_PLATFORM_BASE_URL || 'http://chatbot_platform:8400';
+
+export class HivaBillingError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function toBillingError(error: unknown, fallbackMessage: string): HivaBillingError {
+  if (isAxiosError(error) && error.response) {
+    const message =
+      (error.response.data as { detail?: string })?.detail ?? fallbackMessage;
+    return new HivaBillingError(error.response.status, message);
+  }
+  return new HivaBillingError(502, 'chatbot_platform is temporarily unavailable.');
+}
+
+export interface HiuPack {
+  hius: number;
+  price_usd: number;
+  price_per_hiu: number;
+}
+
+export async function listHiuPacks(): Promise<HiuPack[]> {
+  try {
+    const { data } = await axios.get<HiuPack[]>(
+      `${CHATBOT_PLATFORM_BASE_URL}/api/v1/billing/topup/packs`,
+    );
+    return data;
+  } catch (error) {
+    throw toBillingError(error, 'Failed to load HIU packs.');
+  }
+}
+
+export async function getHiuBalance(apiKey: string): Promise<number> {
+  try {
+    const { data } = await axios.get<{ balance: number }>(
+      `${CHATBOT_PLATFORM_BASE_URL}/api/v1/billing/hiu-balance`,
+      { headers: { 'X-API-Key': apiKey } },
+    );
+    return data.balance;
+  } catch (error) {
+    throw toBillingError(error, 'Failed to load your HIU balance.');
+  }
+}
+
+export interface InitiateTopupParams {
+  apiKey: string;
+  packHius: number;
+  provider: 'paystack' | 'stripe';
+}
+
+export async function initiateTopup({
+  apiKey,
+  packHius,
+  provider,
+}: InitiateTopupParams): Promise<string> {
+  try {
+    const { data } = await axios.post<{ checkout_url: string }>(
+      `${CHATBOT_PLATFORM_BASE_URL}/api/v1/billing/topup`,
+      { pack_hius: packHius, provider },
+      { headers: { 'X-API-Key': apiKey } },
+    );
+    return data.checkout_url;
+  } catch (error) {
+    throw toBillingError(error, 'Failed to start the top-up.');
+  }
+}
