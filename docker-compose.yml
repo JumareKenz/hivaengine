@@ -711,6 +711,71 @@ services:
       - hiva_network
     restart: unless-stopped
 
+  # ============================================
+  # LIBRECHAT (multi-product chat UI, wired to HIVA via librechat_adapter)
+  # ============================================
+  # LibreChat itself is unmodified upstream image + config for this first cut — the
+  # librechat.yaml custom-endpoints file points it at librechat_adapter, which is the piece
+  # that actually knows how to speak each HIVA product's real API. Config validated via
+  # `docker compose config --quiet`; not yet live-deployed (same treatment as the Lago stack
+  # above), and no LibreChat source has been vendored/forked into this repo yet — see
+  # services/ai/librechat_adapter/main.py's docstring for what's deliberately still missing
+  # (DHIS2 connection selection, HivaTrace) and why a source-level LibreChat fork may
+  # eventually be needed for those rather than an adapter alone.
+  librechat_mongo:
+    image: mongo:7
+    container_name: hiva_librechat_mongo
+    volumes:
+      - librechat_mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hiva_network
+
+  librechat_adapter:
+    build:
+      context: ./services/ai/librechat_adapter
+      dockerfile: Dockerfile
+    container_name: hiva_librechat_adapter
+    environment:
+      ADMIN_CHAT_BASE_URL: http://admin_chat:8001
+      CHATBOT_PLATFORM_BASE_URL: http://chatbot_platform:8400
+    depends_on:
+      admin_chat:
+        condition: service_started
+      chatbot_platform:
+        condition: service_healthy
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
+  librechat:
+    image: ghcr.io/danny-avila/librechat:latest
+    container_name: hiva_librechat
+    environment:
+      HOST: 0.0.0.0
+      MONGO_URI: mongodb://librechat_mongo:27017/librechat
+      JWT_SECRET: ${LIBRECHAT_JWT_SECRET:-changeme_librechat_jwt_secret}
+      JWT_REFRESH_SECRET: ${LIBRECHAT_JWT_REFRESH_SECRET:-changeme_librechat_jwt_refresh_secret}
+      CREDS_KEY: ${LIBRECHAT_CREDS_KEY:-changeme_32_byte_hex_creds_key___}
+      CREDS_IV: ${LIBRECHAT_CREDS_IV:-changeme_16byteiv}
+      CONFIG_PATH: /app/librechat.yaml
+    volumes:
+      - ./services/ai/librechat_config/librechat.yaml:/app/librechat.yaml:ro
+    depends_on:
+      librechat_mongo:
+        condition: service_healthy
+      librechat_adapter:
+        condition: service_started
+    ports:
+      - "3080:3080"
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
 # ============================================
 # VOLUMES
 # ============================================
@@ -735,6 +800,8 @@ volumes:
   lago_db_data:
     driver: local
   lago_redis_data:
+    driver: local
+  librechat_mongo_data:
     driver: local
 
 # ============================================

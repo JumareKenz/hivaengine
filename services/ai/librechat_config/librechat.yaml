@@ -1,0 +1,57 @@
+# LibreChat custom-endpoints config — wires LibreChat to HIVA's products through
+# services/ai/librechat_adapter (the OpenAI-chat-completions-compatible translation layer;
+# see that service's main.py docstring for why a translator exists at all and what it
+# deliberately does not cover yet: DHIS2's connection_id and HivaTrace's claim_id).
+#
+# Each org's own HIVA API key is entered by the user as this endpoint's apiKey in LibreChat's
+# UI (Settings > Endpoints) — LibreChat stores it per-user and sends it as a Bearer token,
+# which the adapter forwards to the real HIVA backend as X-API-Key. No HIVA credential lives
+# in this file or in LibreChat's own database in plaintext beyond LibreChat's existing
+# credential encryption (CREDS_KEY/CREDS_IV).
+version: 1.1.4
+cache: true
+
+endpoints:
+  custom:
+    - name: "HivaLink"
+      apiKey: "user_provided"
+      baseURL: "http://librechat_adapter:8500/v1"
+      models:
+        default: ["hivalink"]
+        fetch: false
+      titleConvo: true
+      titleModel: "hivalink"
+      summarize: false
+      forcePrompt: false
+      modelDisplayLabel: "HivaLink"
+
+    # Hiva Assistant (embeddable per-org widget) has no API-key auth at all — the model id
+    # itself (hiva-assistant:<slug>) selects which org's assistant to reach. A placeholder
+    # apiKey is still required by LibreChat's schema even though the adapter ignores it for
+    # this backend; any non-empty string works.
+    - name: "Hiva Assistant"
+      apiKey: "not_required_enter_any_value"
+      baseURL: "http://librechat_adapter:8500/v1"
+      models:
+        default: ["hiva-assistant:my-org-slug"]
+        fetch: false
+      titleConvo: true
+      titleModel: "hiva-assistant:my-org-slug"
+      summarize: false
+      forcePrompt: false
+      modelDisplayLabel: "Hiva Assistant"
+
+    # Connection picker solved via dynamic model listing, not a LibreChat UI fork: models.fetch
+    # calls the adapter's GET /v1/models with this endpoint's own apiKey as Bearer auth, and the
+    # adapter returns one synthetic model per DHIS2 connection the org actually has
+    # (dhis2:<connection_id>:<name>) — see services/ai/librechat_adapter/app/backends/dhis2.py.
+    # Selecting a "model" in LibreChat's UI IS selecting a DHIS2 connection.
+    - name: "DHIS2 Intelligence"
+      apiKey: "user_provided"
+      baseURL: "http://librechat_adapter:8500/v1"
+      models:
+        fetch: true
+      titleConvo: true
+      summarize: false
+      forcePrompt: false
+      modelDisplayLabel: "DHIS2 Intelligence"
