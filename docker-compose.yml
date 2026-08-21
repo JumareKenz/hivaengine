@@ -770,7 +770,14 @@ services:
     restart: unless-stopped
 
   librechat:
-    image: ghcr.io/danny-avila/librechat:latest
+    # Built from our vendored, rebranded fork (services/ai/librechat) — not the upstream
+    # ghcr.io/danny-avila/librechat image — since the HIVA rebrand (logo/favicon/colors/
+    # copy) requires editing LibreChat's own source, not just its external config surface.
+    # See services/ai/librechat/CLAUDE.md for the vendored repo's own dev conventions and
+    # this rebrand's commit for exactly what was changed vs. upstream v0.8.7.
+    build:
+      context: ./services/ai/librechat
+      dockerfile: Dockerfile
     container_name: hiva_librechat
     environment:
       HOST: 0.0.0.0
@@ -780,6 +787,10 @@ services:
       CREDS_KEY: ${LIBRECHAT_CREDS_KEY:-changeme_32_byte_hex_creds_key___}
       CREDS_IV: ${LIBRECHAT_CREDS_IV:-changeme_16byteiv}
       CONFIG_PATH: /app/librechat.yaml
+      # Read by the backend (AuthService.js, TwoFactorController.js, config.js) for emails,
+      # 2FA issuer naming, and the /api/config appTitle the frontend falls back to before its
+      # own hardcoded "HIVA" defaults apply.
+      APP_TITLE: HIVA
     volumes:
       - ./services/ai/librechat_config/librechat.yaml:/app/librechat.yaml:ro
     depends_on:
