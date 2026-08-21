@@ -172,9 +172,15 @@ async def list_claims(
 
     This is a discovery index (claim_id/created_at/status/total_amount), not a vetting result —
     callers vet individual claims via POST /claim. Resolves the org's own registered 'vetting'
-    connection first (every row already belongs to that org, no agency filter needed); falls
-    back to the legacy hip_agency_id-linked shared database (PATCH /organizations/{id} sets
-    hip_agency_id) only if no such connection is registered.
+    connection first, falling back to the legacy global pool (app/core/hip_connection.py) only
+    if no such connection is registered.
+
+    Filtering by agency_id is keyed on `org.hip_agency_id` alone, never on which mechanism
+    resolved the connection: hip_agency_id being set reflects a property of the database itself
+    — that it co-mingles multiple agencies' claims and needs row-level scoping — regardless of
+    whether that database is reached via the legacy global pool or a newly-registered per-org
+    'vetting' connection (e.g. a migrated-in-place shared partner database). An org with no
+    hip_agency_id is assumed to have a dedicated, single-tenant database and needs no filter.
 
     **Authentication**: Requires X-API-Key header
 
@@ -184,7 +190,7 @@ async def list_claims(
     """
     from app.services.vetting.data_loader import VettingDataLoader
 
-    agency_id: Optional[int] = None
+    agency_id = org.hip_agency_id
     try:
         pool = await get_hip_pool_manager().get_pool_for_org(org.id, db)
     except NoVettingConnectionConfigured:
@@ -197,7 +203,6 @@ async def list_claims(
                     "PATCH /organizations/{id} to use the shared legacy database."
                 ),
             )
-        agency_id = org.hip_agency_id
         pool = None  # resolved just below, inside the same error handling as the query itself
 
     try:

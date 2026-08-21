@@ -72,10 +72,12 @@ ORDER BY created_at DESC
 LIMIT %(limit)s
 """
 
-# Used for an org with its own dedicated 'vetting' connection (app/core/hip_pool_manager.py) —
-# unlike the shared Hayok Medicare database (many agencies, filtered by SQL_LIST_RECENT_CLAIMS'
-# agency_id), every row in a dedicated per-org database already belongs to that one org, so no
-# agency filter applies.
+# Used for an org with no hip_agency_id set — i.e. a dedicated, single-tenant claims database
+# (the common self-service case via app/core/hip_pool_manager.py), where every row already
+# belongs to that org, so no agency filter applies. An org whose designated database DOES
+# co-mingle multiple agencies (like the shared Hayok Medicare database) always sets
+# hip_agency_id and uses SQL_LIST_RECENT_CLAIMS below instead — regardless of whether that
+# database is reached via the legacy global pool or a registered per-org connection.
 SQL_LIST_RECENT_CLAIMS_ALL_AGENCIES = """
 SELECT
     COALESCE(claim_unique_id, authorization_code, CAST(id AS CHAR)) as claim_id,
