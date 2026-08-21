@@ -24,9 +24,26 @@ from app.core.config import settings
 from app.core.platform_db import get_platform_db, is_platform_db_available
 from app.models.org import InsightGenerateIn, InsightResponse
 
-from .auth import OrgUser, require_org_member_scoped
+from .auth import OrgUser, debit_hiu_action, require_org_member_scoped
 
-_require_hivalink = require_org_member_scoped("hivalink")
+# meter=False: this route's real cost depends on body.insight_type, known only after the request
+# is parsed — too late for a Depends()-level dependency. The handler debits explicitly below via
+# debit_hiu_action() once it knows which of the five insight types was requested.
+_require_hivalink = require_org_member_scoped("hivalink", meter=False)
+
+# insight_type -> (category, action). monthly_summary/top_diagnoses are KPI-tier reads;
+# claims_trend is a direct match for Analytics Intelligence's trend_analysis; facility_performance
+# compares multiple facilities against each other (cross_program_analysis); anomaly_detection is
+# a statistical outlier check ("claims 3sigma above average"), matching Data Quality
+# Intelligence's outlier_detection rather than the continuous-monitoring-flavored anomaly
+# detection under Monitoring & Alert Intelligence (this is a one-off query, not a standing watch).
+_INSIGHT_HIU_ACTIONS: dict[str, tuple[str, str]] = {
+    "monthly_summary": ("analytics_intelligence", "kpi_analysis"),
+    "top_diagnoses": ("analytics_intelligence", "kpi_analysis"),
+    "claims_trend": ("analytics_intelligence", "trend_analysis"),
+    "facility_performance": ("analytics_intelligence", "cross_program_analysis"),
+    "anomaly_detection": ("data_quality_intelligence", "outlier_detection"),
+}
 
 logger = logging.getLogger("hiva.agency.insights")
 
@@ -61,6 +78,13 @@ async def generate_insight(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Platform database is not configured. Contact your administrator.",
         )
+
+    # ── HIU metering: this route's cost depends on which insight_type was requested (see
+    # _INSIGHT_HIU_ACTIONS above) — an unrecognized insight_type isn't charged here; the engine
+    # call below returns its own clean error for that, same as before this metering existed.
+    hiu_action = _INSIGHT_HIU_ACTIONS.get(body.insight_type)
+    if hiu_action:
+        await debit_hiu_action(user, "hivalink", category=hiu_action[0], action=hiu_action[1])
 
     # ── Per-org rate limiting ─────────────────────────────────────────────────
     redis_client = _get_redis()

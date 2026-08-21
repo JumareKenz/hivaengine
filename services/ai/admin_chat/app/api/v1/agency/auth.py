@@ -292,21 +292,22 @@ def _check_scope(user: OrgUser, surface: str) -> OrgUser:
     return user
 
 
-async def _debit_hiu(user: OrgUser, surface: str) -> None:
-    """Meters every scoped call — a logged-in human portal user and an API-key partner call
-    both consume HIU, since it tracks whole-product usage, not just partner API access.
-    chatbot_platform owns the ledger (see services/ai/shared/hiu/__init__.py); this reaches it
-    over HTTP via the same X-Internal-Secret/PLATFORM_8400_INTERNAL_URL bridge already used
-    throughout this service (connection_sync.py, connection_manager.py, universal_nl2sql.py).
+async def debit_hiu_action(user: OrgUser, surface: str, *, category: str, action: str) -> None:
+    """Meters a specific, precisely-known action (e.g. one of agency/insights.py's five
+    insight_type values, resolved from the request body only after it's parsed — too late for a
+    Depends()-level dependency to know, which is why this is exposed for a route handler to call
+    directly rather than folded into require_org_member_scoped's automatic debit below).
 
-    HiuClient fails OPEN if the ledger service itself is unreachable (see its own docstring) —
-    only a genuine 402 (balance actually insufficient) blocks the call here."""
+    chatbot_platform owns the ledger (see services/ai/shared/hiu/__init__.py); reached over the
+    same X-Internal-Secret/PLATFORM_8400_INTERNAL_URL bridge already used throughout this
+    service. Fails OPEN if the ledger service is unreachable — only a genuine 402 (balance
+    actually insufficient) blocks the call."""
     from app.core.config import settings
     from shared.hiu import HiuClient, HiuInsufficientBalance  # lazy: shared may be unmounted locally
 
     client = HiuClient(settings.PLATFORM_8400_INTERNAL_URL, settings.INTERNAL_BRIDGE_SECRET or "")
     try:
-        await client.debit(user.org_id, surface, reference=user.user_id)
+        await client.debit(user.org_id, surface, reference=user.user_id, category=category, action=action)
     except HiuInsufficientBalance as exc:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
@@ -314,27 +315,77 @@ async def _debit_hiu(user: OrgUser, surface: str) -> None:
         )
 
 
-def require_org_member_scoped(surface: str):
-    """Dependency factory: require_org_member plus a product-surface scope check and HIU
-    metering. Use on any route that belongs to one specific product (e.g. 'hivalink' for
-    agency/*, 'dhis2' for portal/dhis2.py, nlq.py, connections.py, chat_sessions.py,
-    report_builder.py)."""
+async def _debit_hiu(
+    user: OrgUser, surface: str, *, category: Optional[str] = None, action: Optional[str] = None
+) -> None:
+    """The automatic path require_org_member_scoped/require_org_admin_scoped call after their
+    scope check passes — meters every scoped call whether the caller is a logged-in human
+    portal user or an API-key partner, since HIU tracks whole-product usage, not just partner
+    API access. category/action (pass both) meter a route's one, fixed, always-the-same action
+    at a specific HIU_ACTIONS cost instead of the coarser cost_for(scope) default; leave both
+    None for routes with no single well-defined action (e.g. metadata lookups)."""
+    await debit_hiu_action(user, surface, category=category, action=action)
+
+
+def require_org_member_scoped(
+    surface: str, *, hiu_category: Optional[str] = None, hiu_action: Optional[str] = None, meter: bool = True,
+):
+    """Dependency factory: require_org_member plus a product-surface scope check and (by
+    default) HIU metering. Use on any route that belongs to one specific product (e.g.
+    'hivalink' for agency/*, 'dhis2' for portal/dhis2.py, nlq.py, connections.py,
+    chat_sessions.py, report_builder.py).
+
+    hiu_category/hiu_action (pass both together): meter this specific action's real cost
+    instead of the coarser per-scope default — most routes in a 'dhis2'/'hivalink'-scoped
+    router are NOT interchangeable (a metadata lookup and a full analytics query cost
+    different real amounts), so most call sites should pass these rather than rely on the
+    default.
+
+    meter=False: skip the automatic debit entirely — for a route whose actual action can only
+    be known after its request body is parsed (agency/insights.py's insight_type), which the
+    route handler must then debit explicitly via debit_hiu_action() once it knows what it's
+    doing. Still enforces the scope check."""
 
     async def _dependency(user: OrgUser = Depends(require_org_member)) -> OrgUser:
         _check_scope(user, surface)
-        await _debit_hiu(user, surface)
+        if meter:
+            await _debit_hiu(user, surface, category=hiu_category, action=hiu_action)
         return user
 
     return _dependency
 
 
-def require_org_admin_scoped(surface: str):
+def require_org_admin_scoped(
+    surface: str, *, hiu_category: Optional[str] = None, hiu_action: Optional[str] = None, meter: bool = True,
+):
     """Same as require_org_member_scoped, but additionally requires org_admin (or
     platform_admin) — for the admin-only routes within a scoped product surface."""
 
     async def _dependency(user: OrgUser = Depends(require_org_admin)) -> OrgUser:
         _check_scope(user, surface)
-        await _debit_hiu(user, surface)
+        if meter:
+            await _debit_hiu(user, surface, category=hiu_category, action=hiu_action)
+        return user
+
+    return _dependency
+
+
+def require_org_member_any_scope(
+    surfaces: list[str], *, hiu_category: str, hiu_action: str,
+):
+    """For a route genuinely shared across multiple products (e.g. portal/export.py's PDF/PPTX/
+    DOCX generation, usable by both hivalink- and dhis2-scoped callers) — passes if the key is
+    unrestricted OR lists ANY of `surfaces`, rather than requiring one specific surface. Always
+    meters at the given action (report/dashboard generation has one real cost regardless of
+    which product's data is being exported)."""
+
+    async def _dependency(user: OrgUser = Depends(require_org_member)) -> OrgUser:
+        if user.scope is not None and not any(s in user.scope for s in surfaces):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"This API key is not scoped for any of {surfaces} (allowed: {user.scope})",
+            )
+        await _debit_hiu(user, surfaces[0], category=hiu_category, action=hiu_action)
         return user
 
     return _dependency

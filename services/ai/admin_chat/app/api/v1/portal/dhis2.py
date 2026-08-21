@@ -23,7 +23,20 @@ from app.api.v1.agency.auth import OrgUser, require_org_member_scoped
 from app.core.platform_db import get_platform_db, is_platform_db_available
 from app.services.dhis2_analytics import Dhis2AnalyticsQuery
 
-_require_dhis2 = require_org_member_scoped("dhis2")
+# Real per-action HIU costs, not one flat "dhis2" number: this router ranges from cheap
+# metadata lookups to genuine analytics/data-quality work — see each dependency's own name.
+_require_dhis2_query = require_org_member_scoped(
+    "dhis2", hiu_category="analytics_intelligence", hiu_action="trend_analysis",
+)
+_require_dhis2_lookup = require_org_member_scoped(
+    "dhis2", hiu_category="enterprise_intelligence", hiu_action="ask_simple_question",
+)
+_require_dhis2_outliers = require_org_member_scoped(
+    "dhis2", hiu_category="data_quality_intelligence", hiu_action="outlier_detection",
+)
+_require_dhis2_validation = require_org_member_scoped(
+    "dhis2", hiu_category="data_quality_intelligence", hiu_action="dataset_validation",
+)
 
 logger = logging.getLogger("hiva.portal.dhis2")
 
@@ -237,7 +250,7 @@ class MetadataDataElementsOut(BaseModel):
 async def query_analytics(
     connection_id: str,
     body: Dhis2AnalyticsIn,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_query),
     _: None = Depends(_require_platform_db),
 ) -> Dhis2AnalyticsOut:
     await _get_active_connection(connection_id, user.org_id)
@@ -328,7 +341,7 @@ async def query_analytics(
 )
 async def list_indicators(
     connection_id: str,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
     search: Optional[str] = Query(None, description="Filter by display name (ILIKE)"),
     page: int = Query(1, ge=1),
@@ -434,7 +447,7 @@ async def list_indicators(
 )
 async def list_org_units(
     connection_id: str,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
     search: Optional[str] = Query(None, description="Filter by display name (ILIKE)"),
     parent_id: Optional[str] = Query(None, description="Filter by parent UID (for hierarchical loading)"),
@@ -638,7 +651,7 @@ async def list_org_units(
 )
 async def list_data_elements(
     connection_id: str,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
     search: Optional[str] = Query(None, description="Filter by display name (ILIKE)"),
     page: int = Query(1, ge=1),
@@ -745,7 +758,7 @@ async def list_data_elements(
 )
 async def get_cache_summary(
     connection_id: str,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
 ) -> Dict[str, Any]:
     """
@@ -800,7 +813,7 @@ async def get_cache_summary(
 )
 async def get_sample_names(
     connection_id: str,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
     type: str = Query(..., description="Type: indicators | data-elements | org-units"),
     limit: int = Query(30, ge=1, le=100, description="Number of samples to return"),
@@ -980,7 +993,7 @@ class ValidationAnalysisOut(BaseModel):
 async def detect_outliers(
     connection_id: str,
     body: OutlierDetectionIn,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_outliers),
     _: None = Depends(_require_platform_db),
 ) -> OutlierDetectionOut:
     """
@@ -1057,7 +1070,7 @@ async def detect_outliers(
 )
 async def get_validation_rule_groups(
     connection_id: str,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
 ) -> ValidationRuleGroupsOut:
     """
@@ -1131,7 +1144,7 @@ async def get_validation_rule_groups(
 async def run_validation_analysis(
     connection_id: str,
     body: ValidationAnalysisIn,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_validation),
     _: None = Depends(_require_platform_db),
 ) -> ValidationAnalysisOut:
     """

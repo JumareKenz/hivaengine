@@ -43,7 +43,12 @@ from app.core.rate_limiter import check_and_record, get_org_rate_limits
 
 from app.services.dhis2_nl_query import get_dhis2_nl_query
 
-_require_dhis2 = require_org_member_scoped("dhis2")
+# The actual end-to-end chat interaction (unlike nlq.py's lower-level interpret/parse/resolve
+# steps for the NLQ widget) — this is what produces a real trend/indicator answer to the user,
+# DHIS2 Intelligence's core value.
+_require_dhis2 = require_org_member_scoped(
+    "dhis2", hiu_category="analytics_intelligence", hiu_action="trend_analysis",
+)
 
 
 def _get_redis():

@@ -27,7 +27,15 @@ from pydantic import BaseModel, Field
 from app.api.v1.agency.auth import OrgUser, require_org_member_scoped
 from app.services.groq_client import OpenRouterClient
 
-_require_dhis2 = require_org_member_scoped("dhis2")
+# interpret_nlq/resolve_nlq_full both call an LLM to understand the question (query
+# interpretation, not yet analytics execution); parse_nlq_fast is explicitly rule-based, "no LLM
+# call" per its own docstring — the cheap floor tier.
+_require_dhis2_nl_interpret = require_org_member_scoped(
+    "dhis2", hiu_category="enterprise_intelligence", hiu_action="query_database",
+)
+_require_dhis2_nl_parse_fast = require_org_member_scoped(
+    "dhis2", hiu_category="enterprise_intelligence", hiu_action="ask_simple_question",
+)
 
 logger = logging.getLogger("hiva.portal.nlq")
 
@@ -800,7 +808,7 @@ async def _enrich_query_with_context(
 )
 async def interpret_nlq(
     request: NLQInterpretRequest,
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_nl_interpret),
 ) -> NLQInterpretResponse:
     """
     Interpret a natural language DHIS2 query using AI.
@@ -1060,7 +1068,7 @@ Be smart about synonyms (e.g., ANC = antenatal care, delivery = childbirth, skil
     summary="Check NLQ interpreter availability",
 )
 async def nlq_health(
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_nl_parse_fast),
 ) -> Dict[str, Any]:
     """
     Check if the NLQ interpreter is available and configured.
@@ -1090,7 +1098,7 @@ async def nlq_health(
 )
 async def parse_nlq_fast(
     query: str = Body(..., embed=True, description="Natural language query"),
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_nl_parse_fast),
 ) -> Dict[str, Any]:
     """
     Fast rule-based natural language query parser (no LLM call).
@@ -1280,7 +1288,7 @@ async def resolve_nlq_full(
     query: str = Body(..., embed=True, description="Natural language query"),
     connection_id: str = Body(..., embed=True, description="DHIS2 connection ID"),
     use_ai: bool = Body(True, embed=True, description="Use AI for intelligent matching (recommended)"),
-    user: OrgUser = Depends(_require_dhis2),
+    user: OrgUser = Depends(_require_dhis2_nl_interpret),
 ) -> Dict[str, Any]:
     """
     Parse natural language query AND resolve all IDs from database cache.

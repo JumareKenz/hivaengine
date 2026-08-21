@@ -22,8 +22,19 @@ from app.core.platform_db import get_platform_db, is_platform_db_available
 from app.services.dhis2_analytics import get_dhis2_analytics
 from app.services.dhis2_metadata_cache import get_dhis2_metadata_cache
 
-_require_dhis2_admin = require_org_admin_scoped("dhis2")
-_require_dhis2_member = require_org_member_scoped("dhis2")
+# Real per-action HIU costs, not one flat "dhis2" number — see each name for the mapping.
+_require_dhis2_analytics_query = require_org_admin_scoped(
+    "dhis2", hiu_category="analytics_intelligence", hiu_action="trend_analysis",
+)
+_require_dhis2_nl_query = require_org_admin_scoped(
+    "dhis2", hiu_category="enterprise_intelligence", hiu_action="query_database",
+)
+_require_dhis2_cache_refresh = require_org_admin_scoped(
+    "dhis2", hiu_category="enterprise_intelligence", hiu_action="ask_simple_question",
+)
+_require_dhis2_lookup = require_org_member_scoped(
+    "dhis2", hiu_category="enterprise_intelligence", hiu_action="ask_simple_question",
+)
 
 logger = logging.getLogger("hiva.portal.report_builder")
 
@@ -94,7 +105,7 @@ async def _get_active_connection(connection_id: str, org_id: str) -> Dict[str, A
 )
 async def execute_analytics_query(
     body: AnalyticsQueryIn,
-    user: OrgUser = Depends(_require_dhis2_admin),
+    user: OrgUser = Depends(_require_dhis2_analytics_query),
     _: None = Depends(_require_platform_db),
 ) -> AnalyticsQueryOut:
     """Execute an analytics query against a DHIS2 instance."""
@@ -135,7 +146,7 @@ async def search_indicators(
     connection_id: str = Query(..., description="DHIS2 connection ID"),
     search: Optional[str] = Query(None, description="Search term"),
     limit: int = Query(50, ge=1, le=200, description="Max results"),
-    user: OrgUser = Depends(_require_dhis2_member),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
 ) -> List[Dict[str, Any]]:
     """Search cached indicators for a connection."""
@@ -164,7 +175,7 @@ async def search_data_elements(
     connection_id: str = Query(..., description="DHIS2 connection ID"),
     search: Optional[str] = Query(None, description="Search term"),
     limit: int = Query(50, ge=1, le=200, description="Max results"),
-    user: OrgUser = Depends(_require_dhis2_member),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
 ) -> List[Dict[str, Any]]:
     """Search cached data elements for a connection."""
@@ -193,7 +204,7 @@ async def search_org_units(
     connection_id: str = Query(..., description="DHIS2 connection ID"),
     search: Optional[str] = Query(None, description="Search term"),
     limit: int = Query(50, ge=1, le=200, description="Max results"),
-    user: OrgUser = Depends(_require_dhis2_member),
+    user: OrgUser = Depends(_require_dhis2_lookup),
     _: None = Depends(_require_platform_db),
 ) -> List[Dict[str, Any]]:
     """Search cached organisation units for a connection."""
@@ -223,7 +234,7 @@ async def search_org_units(
 )
 async def refresh_cache(
     connection_id: str,
-    user: OrgUser = Depends(_require_dhis2_admin),
+    user: OrgUser = Depends(_require_dhis2_cache_refresh),
     _: None = Depends(_require_platform_db),
 ) -> Dict[str, Any]:
     """Force-refresh the metadata cache for a connection."""
@@ -291,7 +302,7 @@ class NaturalLanguageQueryOut(BaseModel):
 )
 async def natural_language_query(
     body: NaturalLanguageQueryIn,
-    user: OrgUser = Depends(_require_dhis2_admin),
+    user: OrgUser = Depends(_require_dhis2_nl_query),
     _: None = Depends(_require_platform_db),
 ) -> NaturalLanguageQueryOut:
     """

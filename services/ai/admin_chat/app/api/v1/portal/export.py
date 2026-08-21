@@ -24,7 +24,18 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.api.v1.agency.auth import OrgUser, require_org_member
+from app.api.v1.agency.auth import OrgUser, require_org_member_any_scope
+
+# Genuinely shared across products (both HivaLink- and DHIS2-scoped callers export reports) —
+# require_org_member_any_scope accepts either, rather than locking this to one surface. PDF/DOCX
+# are full written reports (Enterprise Intelligence's generate_professional_report); PPTX is
+# closer to a visual dashboard deck (generate_dashboard).
+_require_report_export = require_org_member_any_scope(
+    ["hivalink", "dhis2"], hiu_category="enterprise_intelligence", hiu_action="generate_professional_report",
+)
+_require_dashboard_export = require_org_member_any_scope(
+    ["hivalink", "dhis2"], hiu_category="enterprise_intelligence", hiu_action="generate_dashboard",
+)
 
 logger = logging.getLogger("hiva.portal.export")
 
@@ -49,7 +60,7 @@ class ExportRequest(BaseModel):
 )
 async def export_pdf(
     body: ExportRequest,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_report_export),
 ) -> StreamingResponse:
     pdf_bytes = _build_pdf(body)
     filename = _safe_filename(body.title) + ".pdf"
@@ -128,7 +139,7 @@ def _build_pdf(body: ExportRequest) -> bytes:
 )
 async def export_pptx(
     body: ExportRequest,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dashboard_export),
 ) -> StreamingResponse:
     pptx_bytes = _build_pptx(body)
     filename = _safe_filename(body.title) + ".pptx"
@@ -253,7 +264,7 @@ def _add_data_slide(prs, title: str, columns: List[str], rows: List[Dict[str, An
 )
 async def export_docx(
     body: ExportRequest,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_report_export),
 ) -> StreamingResponse:
     docx_bytes = _build_docx(body)
     filename = _safe_filename(body.title) + ".docx"

@@ -53,7 +53,9 @@ from app.core.connection_manager import get_connection_manager
 
 from .auth import OrgUser, require_org_member_scoped
 
-_require_hivalink = require_org_member_scoped("hivalink")
+_require_hivalink = require_org_member_scoped(
+    "hivalink", hiu_category="enterprise_intelligence", hiu_action="query_database",
+)
 
 logger = logging.getLogger("hiva.agency.chat")
 
