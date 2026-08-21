@@ -39,6 +39,7 @@ from app.safety.security_filter import check_response_security
 from app.services.conversation_manager import get_recent_messages
 from app.services.embedding_service import embed_query
 from app.services.llm_client import call_llm
+from app.services import hiu_ledger
 
 logger = logging.getLogger(__name__)
 
@@ -526,6 +527,41 @@ _ANAPHORA_RE = re.compile(
 )
 
 
+async def _debit_chat_hiu(
+    db: AsyncSession, chatbot: Chatbot, *, category: str, action: str, reference: Optional[str],
+) -> Optional["RAGResult"]:
+    """Meters one real chat turn — the actual highest-volume action this whole service
+    performs, previously entirely unmetered (this public route has no API key to hang a debit
+    off; the ORG that owns the chatbot is billed, not the anonymous website visitor, resolved
+    directly from chatbot.organization_id, not from any caller-supplied identity).
+
+    Returns None if the debit succeeded (caller proceeds normally), or a ready-to-return
+    RAGResult if the balance is genuinely insufficient. On insufficient balance, the visitor
+    sees the chatbot's own configured fallback_message — the same graceful degradation this
+    engine already uses for an off-topic refusal above — never a raw billing error; a low
+    balance is the org's own problem to see on their dashboard, not the anonymous visitor's."""
+    from shared.hiu import HiuInsufficientBalance  # lazy: matches this module's existing
+    # shared.* import convention (see _get_translation_mw's own lazy shared.middleware import)
+
+    try:
+        await hiu_ledger.debit(
+            db, str(chatbot.organization_id), "chatbots",
+            category=category, action=action, reference=reference,
+        )
+        return None
+    except HiuInsufficientBalance:
+        logger.info(
+            "hiu_insufficient_balance chatbot_id=%s org_id=%s action=%s.%s — returning fallback_message",
+            chatbot.id, chatbot.organization_id, category, action,
+        )
+        return RAGResult(
+            answer=chatbot.fallback_message
+            or "This assistant is temporarily unavailable. Please contact the organization.",
+            confidence_level="NONE", confidence_score=0.0,
+            is_grounded=True, citations=[], is_refusal=True,
+        )
+
+
 async def query_chatbot(
     db: AsyncSession,
     chatbot: Chatbot,
@@ -544,9 +580,24 @@ async def query_chatbot(
       5. Grounded generation
       6. Safety gates (security + integrity + NLI grounding)
     """
+    # --- HIU metering ---
+    # Set once, the first time this call actually debits — so if the agentic path below debits
+    # then itself fails and falls back to plain RAG, the fallback doesn't debit a second time for
+    # the same user message (one message, one charge, even across an internal failure/retry).
+    hiu_charged = False
+
     # --- Agentic path ---
     if session_id and redis:
         try:
+            insufficient = await _debit_chat_hiu(
+                db, chatbot,
+                category="clinical_intelligence", action="clinical_recommendation",
+                reference=str(conversation_id) if conversation_id else session_id,
+            )
+            if insufficient is not None:
+                return insufficient
+            hiu_charged = True
+
             from app.services.agent_engine import process_agent_turn
             agent_result = await process_agent_turn(
                 session_id=session_id,
@@ -608,6 +659,18 @@ async def query_chatbot(
             confidence_level="NONE", confidence_score=0.0,
             is_grounded=True, citations=[], is_refusal=True,
         )
+
+    # Real retrieval + generation is about to happen — meter it now, not any earlier: greetings/
+    # thanks/acknowledgments/farewells/off-topic-refusals above all return before this point and
+    # correctly cost nothing, since none of them do real retrieval or call an LLM.
+    if not hiu_charged:
+        insufficient = await _debit_chat_hiu(
+            db, chatbot,
+            category="enterprise_intelligence", action="ask_simple_question",
+            reference=str(conversation_id) if conversation_id else session_id,
+        )
+        if insufficient is not None:
+            return insufficient
 
     # --- Layer 2: Build retrieval query ---
     retrieval_query = user_query
