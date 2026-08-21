@@ -42,6 +42,24 @@ class TestListTopupPacks:
         assert not any(p["hius"] == 50000 for p in packs)  # negotiated enterprise tier excluded
 
 
+class TestGetHiuBalance:
+    @pytest.mark.asyncio
+    async def test_returns_the_orgs_current_balance(self, client):
+        with patch("app.api.v1.billing.hiu_ledger.get_balance", new_callable=AsyncMock, return_value=42):
+            resp = await client.get("/api/v1/billing/hiu-balance")
+        assert resp.status_code == 200
+        assert resp.json() == {"balance": 42}
+
+    @pytest.mark.asyncio
+    async def test_queries_the_ledger_for_the_authenticated_org(self, client):
+        with patch(
+            "app.api.v1.billing.hiu_ledger.get_balance", new_callable=AsyncMock, return_value=0,
+        ) as mock_get_balance:
+            await client.get("/api/v1/billing/hiu-balance")
+        _, org_id_arg = mock_get_balance.call_args[0]
+        assert org_id_arg == "org-42"
+
+
 class TestInitiateTopup:
     @pytest.mark.asyncio
     async def test_paystack_missing_secret_is_503(self, client):

@@ -47,6 +47,19 @@ async def organization_usage(
     return await get_org_usage(db, org_id, period_start, now)
 
 
+@router.get("/hiu-balance")
+async def get_hiu_balance(
+    org: Organization = Depends(get_current_org),
+    db: AsyncSession = Depends(get_db),
+):
+    """The org's current real-time HIU balance — the same number the ledger's atomic
+    conditional-UPDATE gate (hiu_ledger.debit) checks against on every metered call. Org-
+    facing counterpart to the internal-only GET /internal/hiu/balance/{org_id} (gated by
+    X-Internal-Secret, meant for cross-service reads, not something a browser can reach)."""
+    balance = await hiu_ledger.get_balance(db, str(org.id))
+    return {"balance": balance}
+
+
 @router.post("/topup", response_model=TopupResponse)
 async def initiate_topup(
     body: TopupRequest,
