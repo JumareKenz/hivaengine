@@ -165,6 +165,25 @@ class TestRequireScopedOrg:
             result = await dependency(api_key="raw-key", chatbot_id=None, db=db)
         assert result is org
 
+    @pytest.mark.asyncio
+    async def test_hiu_category_and_action_reach_the_ledger_debit_call(self):
+        """A route wired with hiu_category/hiu_action (e.g. documents.py's
+        _require_documents_ingest vs _require_documents_crud) must have that specific action
+        reach hiu_ledger.debit, not just the coarse scope — otherwise upload and list would
+        silently bill at the same flat rate despite doing very different amounts of work."""
+        key = _make_key(scope=["documents"])
+        org = _make_org(key.organization_id)
+        db = _make_db(key, org)
+
+        dependency = require_scoped_org(
+            "documents", hiu_category="document_intelligence", hiu_action="extract_structured_data",
+        )
+        with patch("app.core.security.hiu_ledger.debit", new_callable=AsyncMock, return_value=99) as mock_debit:
+            await dependency(api_key="raw-key", chatbot_id=None, db=db)
+        _, kwargs = mock_debit.call_args
+        assert kwargs["category"] == "document_intelligence"
+        assert kwargs["action"] == "extract_structured_data"
+
 
 class TestApiKeyCreateScopeValidation:
     def test_unknown_scope_is_rejected(self):

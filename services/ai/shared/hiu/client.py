@@ -41,14 +41,35 @@ class HiuClient:
         self._service_key = service_key
         self._timeout = timeout
 
-    async def debit(self, org_id: str, scope: str, *, reference: Optional[str] = None) -> Optional[int]:
+    async def debit(
+        self,
+        org_id: str,
+        scope: str,
+        *,
+        reference: Optional[str] = None,
+        category: Optional[str] = None,
+        action: Optional[str] = None,
+    ) -> Optional[int]:
         """Returns the new balance, or None if the ledger service could not be reached
-        (fail-open — see module docstring). Raises HiuInsufficientBalance on a genuine 402."""
+        (fail-open — see module docstring). Raises HiuInsufficientBalance on a genuine 402.
+
+        category/action (both required together, e.g. category="analytics_intelligence",
+        action="trend_analysis") select a specific HIU_ACTIONS entry via cost_for_action()
+        instead of the coarser per-scope default from cost_for(scope) — use these whenever the
+        calling route knows precisely which of several distinct actions it's performing (see
+        e.g. admin_chat's portal/dhis2.py, where one router spans several real Intelligence
+        categories, not one flat per-scope cost)."""
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.post(
                     f"{self._base_url}/internal/hiu/debit",
-                    json={"org_id": org_id, "scope": scope, "reference": reference},
+                    json={
+                        "org_id": org_id,
+                        "scope": scope,
+                        "reference": reference,
+                        "category": category,
+                        "action": action,
+                    },
                     headers={"X-Internal-Secret": self._service_key},
                 )
             if resp.status_code == 402:

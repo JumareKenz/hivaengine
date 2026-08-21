@@ -28,15 +28,29 @@ async def _ensure_balance_row(db: AsyncSession, org_id: str) -> None:
 
 
 async def debit(
-    db: AsyncSession, org_id: str, scope: str, *, reference: Optional[str] = None
+    db: AsyncSession,
+    org_id: str,
+    scope: str,
+    *,
+    reference: Optional[str] = None,
+    category: Optional[str] = None,
+    action: Optional[str] = None,
 ) -> int:
-    """Debits cost_for(scope) HIU from org_id's balance. Returns the new balance. Raises
-    HiuInsufficientBalance (without debiting anything) if the balance is too low — the
-    conditional UPDATE's WHERE clause means an insufficient balance simply matches zero rows,
-    never partially debits."""
-    from shared.hiu import HiuInsufficientBalance, cost_for  # lazy: see module import convention
+    """Debits HIU from org_id's balance. Returns the new balance. Raises HiuInsufficientBalance
+    (without debiting anything) if the balance is too low — the conditional UPDATE's WHERE
+    clause means an insufficient balance simply matches zero rows, never partially debits.
 
-    amount = cost_for(scope)
+    category/action (pass both together) select a specific HIU_ACTIONS cost via
+    cost_for_action() instead of the coarser cost_for(scope) default — use this whenever the
+    caller knows precisely which of several distinct actions within one scope it's performing
+    (one API-key scope commonly spans several real Intelligence categories; see e.g. admin_chat's
+    portal/dhis2.py, which is all "dhis2" scope but ranges from cheap metadata lookups to
+    genuine outlier/validation analysis to report generation)."""
+    from shared.hiu import HiuInsufficientBalance, cost_for, cost_for_action  # lazy: see module import convention
+
+    amount = cost_for_action(category, action) if category and action else cost_for(scope)
+    reason = f"debit:{category}.{action}" if category and action else f"debit:{scope}"
+
     await _ensure_balance_row(db, org_id)
 
     result = await db.execute(
@@ -60,14 +74,14 @@ async def debit(
             org_id=org_id,
             delta=-amount,
             balance_after=new_balance,
-            reason=f"debit:{scope}",
+            reason=reason,
             scope=scope,
             reference=reference,
         )
     )
     await db.commit()
 
-    emit_usage_event(org_id, scope, amount, reference=reference)
+    emit_usage_event(org_id, action or scope, amount, reference=reference)
 
     return new_balance
 

@@ -34,6 +34,8 @@ class DebitRequest(BaseModel):
     org_id: str
     scope: str
     reference: Optional[str] = None
+    category: Optional[str] = None
+    action: Optional[str] = None
 
 
 class CreditRequest(BaseModel):
@@ -63,7 +65,10 @@ async def debit(
 
     _require_internal(request)
     try:
-        new_balance = await hiu_ledger.debit(db, body.org_id, body.scope, reference=body.reference)
+        new_balance = await hiu_ledger.debit(
+            db, body.org_id, body.scope,
+            reference=body.reference, category=body.category, action=body.action,
+        )
     except HiuInsufficientBalance as exc:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,

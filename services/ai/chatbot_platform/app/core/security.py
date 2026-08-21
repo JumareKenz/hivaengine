@@ -114,11 +114,23 @@ async def get_current_org(
     return await _load_active_org(db_key.organization_id, db)
 
 
-def require_scoped_org(scope: str, *, collection_level: bool = False):
+def require_scoped_org(
+    scope: str,
+    *,
+    collection_level: bool = False,
+    hiu_category: Optional[str] = None,
+    hiu_action: Optional[str] = None,
+):
     """Dependency factory: like get_current_org, but rejects a key whose `scope` doesn't
     include this surface, and enforces a key's `chatbot_id` restriction (if any). A key with
     scope=None (every key issued before scoping existed) is unrestricted and passes both checks
     unchanged.
+
+    hiu_category/hiu_action (pass both together): meter this route at a specific HIU_ACTIONS
+    cost instead of the coarser cost_for(scope) default — use when a route's real action is
+    more specific than "this scope's typical call" (none of chatbot_platform's three scopes
+    need this today — documents/chatbots/vetting each correspond to one real action — but
+    admin_chat's hivalink/dhis2 scopes each span several; see agency/auth.py's equivalent).
 
     `chatbot_id` below has no Depends(...): FastAPI resolves it from the enclosing route's own
     `{chatbot_id}` path parameter when present (chatbots.py, documents.py), and simply stays
@@ -167,7 +179,10 @@ def require_scoped_org(scope: str, *, collection_level: bool = False):
         from shared.hiu import HiuInsufficientBalance  # lazy: see module docstring
 
         try:
-            await hiu_ledger.debit(db, str(org.id), scope, reference=str(db_key.id))
+            await hiu_ledger.debit(
+                db, str(org.id), scope,
+                reference=str(db_key.id), category=hiu_category, action=hiu_action,
+            )
         except HiuInsufficientBalance as exc:
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
