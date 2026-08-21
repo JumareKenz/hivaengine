@@ -24,9 +24,12 @@ from urllib.parse import urlparse, urlunparse
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 
-from app.api.v1.agency.auth import OrgUser, require_org_admin, require_org_member
+from app.api.v1.agency.auth import OrgUser, require_org_admin_scoped, require_org_member_scoped
 from app.core.credential_crypto import get_crypto, _zero_bytes
 from app.core.platform_db import get_platform_db, is_platform_db_available
+
+_require_dhis2_admin = require_org_admin_scoped("dhis2")
+_require_dhis2_member = require_org_member_scoped("dhis2")
 
 logger = logging.getLogger("hiva.portal.connections")
 
@@ -197,7 +200,7 @@ def _row_to_out(row: Dict[str, Any]) -> Dhis2ConnectionOut:
 )
 async def create_dhis2_connection(
     body: Dhis2ConnectionIn,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_dhis2_admin),
     _: None = Depends(_require_platform_db),
 ) -> Dhis2ConnectionOut:
     crypto = get_crypto()
@@ -309,7 +312,7 @@ async def _seed_metadata_bg(
     summary="List DHIS2 connections for the caller's org",
 )
 async def list_dhis2_connections(
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2_member),
     _: None = Depends(_require_platform_db),
 ) -> List[Dhis2ConnectionOut]:
     pool = get_platform_db()
@@ -332,7 +335,7 @@ async def list_dhis2_connections(
 )
 async def test_dhis2_connection(
     conn_id: str,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_dhis2_admin),
     _: None = Depends(_require_platform_db),
 ) -> Dhis2TestResult:
     row = await _get_row_or_404(conn_id, user.org_id)
@@ -370,7 +373,7 @@ async def test_dhis2_connection(
 )
 async def refresh_dhis2_metadata(
     conn_id: str,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_dhis2_admin),
     _: None = Depends(_require_platform_db),
 ) -> Dict[str, Any]:
     """
@@ -414,7 +417,7 @@ async def refresh_dhis2_metadata(
 )
 async def delete_dhis2_connection(
     conn_id: str,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_dhis2_admin),
     _: None = Depends(_require_platform_db),
 ) -> None:
     await _get_row_or_404(conn_id, user.org_id)

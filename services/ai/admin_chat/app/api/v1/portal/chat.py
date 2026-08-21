@@ -36,12 +36,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app.api.v1.agency.auth import OrgUser, require_org_member
+from app.api.v1.agency.auth import OrgUser, require_org_member_scoped
 from app.core.config import settings
 from app.core.platform_db import get_platform_db, is_platform_db_available
 from app.core.rate_limiter import check_and_record, get_org_rate_limits
 
 from app.services.dhis2_nl_query import get_dhis2_nl_query
+
+_require_dhis2 = require_org_member_scoped("dhis2")
 
 
 def _get_redis():
@@ -275,7 +277,7 @@ async def chat_query(
     body: Dhis2ChatQueryIn,
     request: Request,
     response: Response,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
 ) -> Dhis2ChatQueryOut:
     """
@@ -481,7 +483,7 @@ async def chat_query(
 )
 async def get_session(
     session_id: str,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
 ) -> Dict[str, Any]:
     """Return stored context for an existing session."""
@@ -502,7 +504,7 @@ async def get_session(
     summary="Check if chat service is available",
 )
 async def chat_health(
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
 ) -> Dict[str, Any]:
     """Check if DHIS2 chat service is available."""

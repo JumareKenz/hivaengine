@@ -55,7 +55,10 @@ from app.services.schema_discovery import (
     refresh_schema_cache,
 )
 
-from .auth import OrgUser, require_org_admin, require_org_member
+from .auth import OrgUser, require_org_admin_scoped, require_org_member_scoped
+
+_require_hivalink_admin = require_org_admin_scoped("hivalink")
+_require_hivalink_member = require_org_member_scoped("hivalink")
 
 logger = logging.getLogger("hiva.agency.connections")
 
@@ -125,7 +128,7 @@ def _build_masked_out(
 )
 async def test_before_create(
     body: OrgConnectionTestIn,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_hivalink_admin),
     _: None = Depends(_require_platform_db),
 ) -> TestResult:
     """
@@ -156,7 +159,7 @@ async def test_before_create(
     summary="List all DB connections for the caller's org",
 )
 async def list_connections(
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_hivalink_member),
     _: None = Depends(_require_platform_db),
 ) -> List[OrgConnectionOut]:
     """
@@ -179,7 +182,7 @@ async def list_connections(
 async def create_connection(
     body: OrgConnectionIn,
     request: Request,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_hivalink_admin),
     _: None = Depends(_require_platform_db),
 ) -> CreateConnectionResponse:
     """
@@ -281,7 +284,7 @@ async def create_connection(
 )
 async def get_connection(
     conn_id: str,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_hivalink_member),
     _: None = Depends(_require_platform_db),
 ) -> OrgConnectionOut:
     row = await _get_row_or_404(conn_id, user.org_id)
@@ -296,7 +299,7 @@ async def get_connection(
 async def update_connection(
     conn_id: str,
     body: OrgConnectionPatch,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_hivalink_admin),
     _: None = Depends(_require_platform_db),
 ) -> OrgConnectionOut:
     """
@@ -388,7 +391,7 @@ async def update_connection(
 )
 async def delete_connection(
     conn_id: str,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_hivalink_admin),
     _: None = Depends(_require_platform_db),
 ) -> None:
     repo = OrgConnectionRepository(get_platform_db())
@@ -413,7 +416,7 @@ async def delete_connection(
 )
 async def test_connection_by_id(
     conn_id: str,
-    user: OrgUser = Depends(require_org_admin),
+    user: OrgUser = Depends(_require_hivalink_admin),
     _: None = Depends(_require_platform_db),
 ) -> TestResult:
     """
@@ -445,7 +448,7 @@ async def test_connection_by_id(
 )
 async def refresh_schema(
     conn_id: str,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_hivalink_member),
     _: None = Depends(_require_platform_db),
 ) -> SchemaResponse:
     """
@@ -499,7 +502,7 @@ async def refresh_schema(
 )
 async def get_schema(
     conn_id: str,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_hivalink_member),
     _: None = Depends(_require_platform_db),
 ) -> SchemaResponse:
     """

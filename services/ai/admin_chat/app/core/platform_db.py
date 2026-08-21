@@ -150,6 +150,9 @@ CREATE INDEX IF NOT EXISTS ix_sync_conn_sage
 
 -- Org API keys for external service-to-service integration
 -- Raw key is NEVER stored; only SHA-256 hex hash is persisted.
+-- scope: NULL = unrestricted (every key created before this column existed keeps working
+-- against every product surface, unchanged). Non-null = restricted to the listed surfaces
+-- ("hivalink", "dhis2" — see app/repositories/org_api_key_repo.py::API_KEY_SCOPES).
 CREATE TABLE IF NOT EXISTS org_api_keys (
     id           TEXT        PRIMARY KEY,
     org_id       TEXT        NOT NULL,
@@ -161,8 +164,13 @@ CREATE TABLE IF NOT EXISTS org_api_keys (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at   TIMESTAMPTZ,
     last_used_at TIMESTAMPTZ,
-    created_by   TEXT
+    created_by   TEXT,
+    scope        TEXT[]
 );
+
+-- CREATE TABLE IF NOT EXISTS is a no-op against an org_api_keys table that already existed
+-- before this column was added, so the column is added separately, idempotently, here.
+ALTER TABLE org_api_keys ADD COLUMN IF NOT EXISTS scope TEXT[];
 
 CREATE INDEX IF NOT EXISTS idx_org_api_keys_org_id
     ON org_api_keys (org_id);

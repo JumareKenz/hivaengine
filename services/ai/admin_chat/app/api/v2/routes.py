@@ -574,6 +574,7 @@ class PlatformUser:
     org_role: str  # org_admin | org_viewer
     user_id: str
     key_id: Optional[str] = None
+    scope: Optional[list[str]] = None
 
 
 # ── Auth dependencies ─────────────────────────────────────────────────────────
@@ -584,6 +585,11 @@ async def require_platform_api_key(
     """
     Validate an org API key against the org_api_keys table.
     Returns a PlatformUser on success; raises 401/403 on failure.
+
+    Every route in this v2 platform namespace (query/schema/connections/org-metadata) is the
+    HivaLink surface, so a scoped key must list "hivalink" — a key scoped only to "dhis2" (the
+    other admin_chat product, reached via /api/v1/portal/*) is rejected here. scope=None (every
+    key issued before scoping existed) is unrestricted, unchanged from before.
     """
     if not x_api_key:
         raise HTTPException(status_code=401, detail="Missing X-API-Key header")
@@ -597,6 +603,13 @@ async def require_platform_api_key(
     if not row:
         raise HTTPException(status_code=401, detail="Invalid or revoked API key")
 
+    scope = row.get("scope")
+    if scope is not None and "hivalink" not in scope:
+        raise HTTPException(
+            status_code=403,
+            detail=f"This API key is not scoped for 'hivalink' (allowed: {scope})",
+        )
+
     # Fire-and-forget last_used_at update
     import asyncio as _asyncio
     _asyncio.create_task(repo.touch_last_used(row["id"]))
@@ -606,6 +619,7 @@ async def require_platform_api_key(
         org_role=row["org_role"],
         user_id=row.get("created_by") or row["id"],
         key_id=row["id"],
+        scope=scope,
     )
 
 

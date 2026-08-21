@@ -21,8 +21,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app.api.v1.agency.auth import OrgUser, require_org_member
+from app.api.v1.agency.auth import OrgUser, require_org_member_scoped
 from app.core.platform_db import get_platform_db, is_platform_db_available
+
+_require_dhis2 = require_org_member_scoped("dhis2")
 
 logger = logging.getLogger("hiva.portal.chat_sessions")
 
@@ -135,7 +137,7 @@ class ChatSessionDeleteOut(BaseModel):
 )
 async def create_session(
     body: ChatSessionCreateIn,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
 ) -> ChatSessionCreateOut:
     """
@@ -186,7 +188,7 @@ async def create_session(
     summary="List user's chat sessions",
 )
 async def list_sessions(
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
     offset: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
@@ -254,7 +256,7 @@ async def list_sessions(
 )
 async def get_session(
     session_id: str,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
 ) -> ChatSessionDetailOut:
     """
@@ -333,7 +335,7 @@ async def get_session(
 async def update_session(
     session_id: str,
     body: ChatSessionPatchIn,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
 ) -> ChatSessionPatchOut:
     """
@@ -455,7 +457,7 @@ async def update_session(
 )
 async def delete_session(
     session_id: str,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
     _: None = Depends(_require_platform_db),
 ) -> ChatSessionDeleteOut:
     """

@@ -51,7 +51,9 @@ from app.core.config import settings
 from app.core.platform_db import get_platform_db, is_platform_db_available
 from app.core.connection_manager import get_connection_manager
 
-from .auth import OrgUser, require_org_member
+from .auth import OrgUser, require_org_member_scoped
+
+_require_hivalink = require_org_member_scoped("hivalink")
 
 logger = logging.getLogger("hiva.agency.chat")
 
@@ -170,7 +172,7 @@ async def chat_query(
     body: ChatQueryIn,
     request: Request,
     response: Response,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_hivalink),
 ) -> ChatQueryOut:
     """
     Run a natural-language query against the organisation's registered database.

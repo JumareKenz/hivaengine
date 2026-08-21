@@ -14,6 +14,14 @@ logger = logging.getLogger("hiva.org_api_key_repo")
 
 _PREFIX = "hiva-org-"
 
+# The two product surfaces a scoped org API key can be restricted to — "hivalink" covers both
+# /api/v2/platform/* (require_platform_api_key) and /api/v1/agency/* (require_org_member_scoped/
+# require_org_admin_scoped in app/api/v1/agency/auth.py), since both expose the same underlying
+# universal_nl2sql engine under two different route prefixes. "dhis2" covers /api/v1/portal/*'s
+# DHIS2-specific routes (dhis2.py, nlq.py, connections.py, chat_sessions.py, report_builder.py).
+# A plain tuple, not a DB enum, so a third surface later is a one-line change.
+API_KEY_SCOPES: tuple[str, ...] = ("hivalink", "dhis2")
+
 
 def generate_key() -> tuple[str, str, str]:
     """Return (raw_key, key_hash, key_prefix). Raw key is shown once; never stored.
@@ -44,17 +52,26 @@ class OrgApiKeyRepository:
         org_role: str = "org_admin",
         created_by: Optional[str] = None,
         expires_at: Optional[Any] = None,
+        scope: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        """scope=None (the default) is unrestricted — every key created before this parameter
+        existed keeps working against every surface, unchanged. Pass a subset of
+        API_KEY_SCOPES to restrict a key to specific product(s)."""
+        if scope is not None:
+            unknown = sorted(set(scope) - set(API_KEY_SCOPES))
+            if unknown:
+                raise ValueError(f"Unknown scope(s) {unknown}; must be a subset of {list(API_KEY_SCOPES)}")
+
         key_id = str(uuid.uuid4())
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
                 INSERT INTO org_api_keys
-                    (id, org_id, name, key_hash, key_prefix, org_role, created_by, expires_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    (id, org_id, name, key_hash, key_prefix, org_role, created_by, expires_at, scope)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                 RETURNING *
                 """,
-                key_id, org_id, name, key_hash, key_prefix, org_role, created_by, expires_at,
+                key_id, org_id, name, key_hash, key_prefix, org_role, created_by, expires_at, scope,
             )
         return dict(row)
 

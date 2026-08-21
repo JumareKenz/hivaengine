@@ -79,6 +79,12 @@ class OrgUser:
     user_id: str
     org_id: str
     org_role: str   # org_admin | org_viewer | platform_admin
+    # Which product surfaces an *API-key*-authenticated caller may reach — None means
+    # unrestricted. Always None for a JWT-authenticated human (see _validate_jwt): scoping is an
+    # API-key-only concept, a logged-in org member is never restricted by it. Checked by
+    # require_org_member_scoped/require_org_admin_scoped, not by the bare require_org_member/
+    # require_org_admin below (which stay unscoped for any route not yet updated to use them).
+    scope: Optional[list[str]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +159,7 @@ async def _validate_org_api_key(raw_key: str) -> Optional[OrgUser]:
         user_id=row["id"],
         org_id=row["org_id"],
         org_role=row["org_role"],
+        scope=row.get("scope"),
     )
 
 
@@ -271,3 +278,36 @@ async def require_org_member(
 ) -> OrgUser:
     """Require org_viewer, org_admin, or platform_admin (any authenticated org user)."""
     return _check_role(user, "org_viewer")
+
+
+def _check_scope(user: OrgUser, surface: str) -> OrgUser:
+    """A key with scope=None (every key issued before scoping existed, and every
+    JWT-authenticated human) is unrestricted and passes unchanged. A scoped key not listing
+    `surface` is rejected — same semantics as chatbot_platform's require_scoped_org."""
+    if user.scope is not None and surface not in user.scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"This API key is not scoped for '{surface}' (allowed: {user.scope})",
+        )
+    return user
+
+
+def require_org_member_scoped(surface: str):
+    """Dependency factory: require_org_member plus a product-surface scope check. Use on any
+    route that belongs to one specific product (e.g. 'hivalink' for agency/*, 'dhis2' for
+    portal/dhis2.py, nlq.py, connections.py, chat_sessions.py, report_builder.py)."""
+
+    async def _dependency(user: OrgUser = Depends(require_org_member)) -> OrgUser:
+        return _check_scope(user, surface)
+
+    return _dependency
+
+
+def require_org_admin_scoped(surface: str):
+    """Same as require_org_member_scoped, but additionally requires org_admin (or
+    platform_admin) — for the admin-only routes within a scoped product surface."""
+
+    async def _dependency(user: OrgUser = Depends(require_org_admin)) -> OrgUser:
+        return _check_scope(user, surface)
+
+    return _dependency

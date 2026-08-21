@@ -22,11 +22,11 @@ from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.api.v1.agency.auth import OrgUser, require_org_admin
 from app.core.platform_db import get_platform_db, is_platform_db_available
-from app.repositories.org_api_key_repo import OrgApiKeyRepository, generate_key
+from app.repositories.org_api_key_repo import API_KEY_SCOPES, OrgApiKeyRepository, generate_key
 
 logger = logging.getLogger("hiva.api_keys")
 
@@ -41,6 +41,23 @@ class CreateKeyRequest(BaseModel):
         None,
         description="Optional ISO-8601 expiry timestamp (e.g. 2027-01-01T00:00:00+00:00)",
     )
+    scope: Optional[List[str]] = Field(
+        None,
+        description=(
+            f"Restrict this key to specific product surfaces: {', '.join(API_KEY_SCOPES)}. "
+            "Omit (or pass null) for an unrestricted key, unchanged from today's behavior."
+        ),
+    )
+
+    @field_validator("scope")
+    @classmethod
+    def _validate_scope(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return value
+        unknown = sorted(set(value) - set(API_KEY_SCOPES))
+        if unknown:
+            raise ValueError(f"Unknown scope(s) {unknown}; must be a subset of {list(API_KEY_SCOPES)}")
+        return value
 
 
 class KeyOut(BaseModel):
@@ -49,6 +66,7 @@ class KeyOut(BaseModel):
     key_prefix: str
     org_role: str
     is_active: bool
+    scope: Optional[List[str]] = None
     created_at: Optional[str] = None
     expires_at: Optional[str] = None
     last_used_at: Optional[str] = None
@@ -128,6 +146,7 @@ async def create_api_key(
         org_role="org_admin",
         created_by=user.user_id,
         expires_at=expires,
+        scope=body.scope,
     )
 
     logger.info("Created API key %s for org %s by user %s", row["id"], user.org_id, user.user_id)
@@ -138,6 +157,7 @@ async def create_api_key(
         key_prefix=row["key_prefix"],
         org_role=row["org_role"],
         is_active=row["is_active"],
+        scope=row.get("scope"),
         created_at=_fmt_dt(row["created_at"]),
         expires_at=_fmt_dt(row.get("expires_at")),
         last_used_at=_fmt_dt(row.get("last_used_at")),
@@ -166,6 +186,7 @@ async def list_api_keys(
             key_prefix=r["key_prefix"],
             org_role=r["org_role"],
             is_active=r["is_active"],
+            scope=r.get("scope"),
             created_at=_fmt_dt(r["created_at"]),
             expires_at=_fmt_dt(r.get("expires_at")),
             last_used_at=_fmt_dt(r.get("last_used_at")),

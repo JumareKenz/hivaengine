@@ -24,7 +24,9 @@ from app.core.config import settings
 from app.core.platform_db import get_platform_db, is_platform_db_available
 from app.models.org import InsightGenerateIn, InsightResponse
 
-from .auth import OrgUser, require_org_member
+from .auth import OrgUser, require_org_member_scoped
+
+_require_hivalink = require_org_member_scoped("hivalink")
 
 logger = logging.getLogger("hiva.agency.insights")
 
@@ -40,7 +42,7 @@ router = APIRouter()
 async def generate_insight(
     body: InsightGenerateIn,
     response: Response,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_hivalink),
 ) -> InsightResponse:
     """
     Runs a deterministic aggregation query against the org's database and

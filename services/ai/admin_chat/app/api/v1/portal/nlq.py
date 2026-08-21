@@ -24,8 +24,10 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Body, status
 from pydantic import BaseModel, Field
 
-from app.api.v1.agency.auth import OrgUser, require_org_member
+from app.api.v1.agency.auth import OrgUser, require_org_member_scoped
 from app.services.groq_client import OpenRouterClient
+
+_require_dhis2 = require_org_member_scoped("dhis2")
 
 logger = logging.getLogger("hiva.portal.nlq")
 
@@ -798,7 +800,7 @@ async def _enrich_query_with_context(
 )
 async def interpret_nlq(
     request: NLQInterpretRequest,
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
 ) -> NLQInterpretResponse:
     """
     Interpret a natural language DHIS2 query using AI.
@@ -1058,7 +1060,7 @@ Be smart about synonyms (e.g., ANC = antenatal care, delivery = childbirth, skil
     summary="Check NLQ interpreter availability",
 )
 async def nlq_health(
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
 ) -> Dict[str, Any]:
     """
     Check if the NLQ interpreter is available and configured.
@@ -1088,7 +1090,7 @@ async def nlq_health(
 )
 async def parse_nlq_fast(
     query: str = Body(..., embed=True, description="Natural language query"),
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
 ) -> Dict[str, Any]:
     """
     Fast rule-based natural language query parser (no LLM call).
@@ -1278,7 +1280,7 @@ async def resolve_nlq_full(
     query: str = Body(..., embed=True, description="Natural language query"),
     connection_id: str = Body(..., embed=True, description="DHIS2 connection ID"),
     use_ai: bool = Body(True, embed=True, description="Use AI for intelligent matching (recommended)"),
-    user: OrgUser = Depends(require_org_member),
+    user: OrgUser = Depends(_require_dhis2),
 ) -> Dict[str, Any]:
     """
     Parse natural language query AND resolve all IDs from database cache.
