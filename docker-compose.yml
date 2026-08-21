@@ -322,7 +322,11 @@ services:
 
       # Lago (self-hosted) — async, best-effort usage-event sink for invoicing/reporting only,
       # never the real-time balance gate. Optional: usage events are silently skipped if unset.
-      LAGO_API_URL: ${LAGO_API_URL:-http://lago-api:3000}
+      # Default fixed to the actual working hostname (lago_api's "lagoapi" network alias,
+      # confirmed live) — the previous default, "lago-api" (hyphen), matched no container or
+      # alias in this file, so every usage event would have silently failed DNS resolution and
+      # been swallowed by lago_client.py's own try/except with no signal it was ever broken.
+      LAGO_API_URL: ${LAGO_API_URL:-http://lagoapi:3000}
       LAGO_API_KEY: ${LAGO_API_KEY}
 
       # Logging
@@ -621,7 +625,13 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      - hiva_network
+      hiva_network:
+        # Ruby's URI parser (used at Rails boot to parse DATABASE_URL) rejects hostnames
+        # containing underscores as an invalid "registry part" — an alias without one is
+        # needed for any hostname that appears inside a connection-string env var Ruby parses.
+        # Docker Compose service names (lago_db etc.) still work fine for everything else.
+        aliases:
+          - lagodb
 
   lago_redis:
     image: redis:7-alpine
@@ -634,17 +644,19 @@ services:
       timeout: 3s
       retries: 5
     networks:
-      - hiva_network
+      hiva_network:
+        aliases:
+          - lagoredis
 
   lago_api:
     image: getlago/api:v1.32.0
     container_name: hiva_lago_api
     environment:
-      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lago_db:5432/lago
-      REDIS_URL: redis://lago_redis:6379
+      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lagodb:5432/lago
+      REDIS_URL: redis://lagoredis:6379
       RAILS_ENV: production
       SECRET_KEY_BASE: ${LAGO_SECRET_KEY_BASE:-changeme_lago_secret_key_base}
-      LAGO_API_URL: http://lago_api:3000
+      LAGO_API_URL: http://lagoapi:3000
       LAGO_FRONT_URL: http://localhost:8100
       LAGO_RSA_PRIVATE_KEY: ${LAGO_RSA_PRIVATE_KEY:-}
     depends_on:
@@ -655,15 +667,17 @@ services:
     ports:
       - "3100:3000"
     networks:
-      - hiva_network
+      hiva_network:
+        aliases:
+          - lagoapi
     restart: unless-stopped
 
   lago_worker:
     image: getlago/api:v1.32.0
     container_name: hiva_lago_worker
     environment:
-      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lago_db:5432/lago
-      REDIS_URL: redis://lago_redis:6379
+      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lagodb:5432/lago
+      REDIS_URL: redis://lagoredis:6379
       RAILS_ENV: production
       SECRET_KEY_BASE: ${LAGO_SECRET_KEY_BASE:-changeme_lago_secret_key_base}
       LAGO_RSA_PRIVATE_KEY: ${LAGO_RSA_PRIVATE_KEY:-}
@@ -681,8 +695,8 @@ services:
     image: getlago/api:v1.32.0
     container_name: hiva_lago_clock
     environment:
-      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lago_db:5432/lago
-      REDIS_URL: redis://lago_redis:6379
+      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lagodb:5432/lago
+      REDIS_URL: redis://lagoredis:6379
       RAILS_ENV: production
       SECRET_KEY_BASE: ${LAGO_SECRET_KEY_BASE:-changeme_lago_secret_key_base}
       LAGO_RSA_PRIVATE_KEY: ${LAGO_RSA_PRIVATE_KEY:-}
