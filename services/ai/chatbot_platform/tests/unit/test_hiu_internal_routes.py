@@ -47,7 +47,7 @@ async def test_debit_happy_path_returns_new_balance():
     request = _fake_request()
     with patch("app.core.config.settings.INTERNAL_BRIDGE_SECRET", "correct-secret"):
         result = await debit(DebitRequest(org_id="org-1", scope="documents"), request, session)
-    assert result.balance == 9
+    assert result.balance == 2  # cost_for("documents") == 8
 
 
 @pytest.mark.asyncio

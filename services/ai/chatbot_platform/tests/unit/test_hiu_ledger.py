@@ -68,8 +68,8 @@ class _LedgerSession:
 async def test_debit_succeeds_and_decrements_balance():
     session = _LedgerSession(initial_balance=10)
     new_balance = await hiu_ledger.debit(session, "org-1", "documents", reference="req-1")
-    assert new_balance == 9
-    assert session.balance == 9
+    assert new_balance == 2  # cost_for("documents") == 8
+    assert session.balance == 2
     assert session.committed
 
 
@@ -87,8 +87,8 @@ async def test_debit_raises_when_balance_insufficient():
 @pytest.mark.asyncio
 async def test_debit_uses_the_scope_specific_cost():
     session = _LedgerSession(initial_balance=10)
-    new_balance = await hiu_ledger.debit(session, "org-1", "vetting")  # cost_for("vetting") == 5
-    assert new_balance == 5
+    new_balance = await hiu_ledger.debit(session, "org-1", "vetting")  # cost_for("vetting") == 10
+    assert new_balance == 0
 
 
 @pytest.mark.asyncio
