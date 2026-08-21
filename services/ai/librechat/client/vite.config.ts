@@ -137,11 +137,11 @@ export default defineConfig(({ command }) => ({
       },
       includeAssets: [],
       manifest: {
-        name: 'LibreChat',
-        short_name: 'LibreChat',
+        name: 'HIVA',
+        short_name: 'HIVA',
         display: 'standalone',
-        background_color: '#000000',
-        theme_color: '#009688',
+        background_color: '#04402c',
+        theme_color: '#04402c',
         icons: [
           {
             src: 'assets/favicon-32x32.png',
