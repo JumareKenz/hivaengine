@@ -60,15 +60,15 @@ function AuthLayout({
     <div className="relative flex min-h-screen flex-col bg-white dark:bg-gray-900">
       <Banner />
       <BlinkAnimation active={isFetching}>
-        <div className="mt-6 h-10 w-full bg-cover">
+        <div className="mt-6 h-32 w-full">
           <img
             src="assets/hiva-logo-light.png"
-            className="h-full w-full object-contain dark:hidden"
+            className="mx-auto h-full object-contain dark:hidden"
             alt={localize('com_ui_logo', { 0: startupConfig?.appTitle ?? 'HIVA' })}
           />
           <img
             src="assets/hiva-logo-dark.png"
-            className="hidden h-full w-full object-contain dark:block"
+            className="mx-auto hidden h-full object-contain dark:block"
             alt={localize('com_ui_logo', { 0: startupConfig?.appTitle ?? 'HIVA' })}
           />
         </div>

@@ -16,6 +16,7 @@ endpoints:
     - name: "HivaLink"
       apiKey: "user_provided"
       baseURL: "http://librechat_adapter:8500/v1"
+      iconURL: "/assets/icon-192x192.png"
       models:
         default: ["hivalink"]
         fetch: false
@@ -32,6 +33,7 @@ endpoints:
     - name: "Hiva Assistant"
       apiKey: "not_required_enter_any_value"
       baseURL: "http://librechat_adapter:8500/v1"
+      iconURL: "/assets/icon-192x192.png"
       models:
         default: ["hiva-assistant:my-org-slug"]
         fetch: false
@@ -49,6 +51,7 @@ endpoints:
     - name: "DHIS2 Intelligence"
       apiKey: "user_provided"
       baseURL: "http://librechat_adapter:8500/v1"
+      iconURL: "/assets/icon-192x192.png"
       models:
         # `default` is required by LibreChat's config schema even with fetch: true (confirmed
         # live — omitting it is a ZodError at boot, not just an empty-list fallback); it's only
