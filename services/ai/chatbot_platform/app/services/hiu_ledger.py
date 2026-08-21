@@ -81,7 +81,7 @@ async def debit(
     )
     await db.commit()
 
-    emit_usage_event(org_id, action or scope, amount, reference=reference)
+    emit_usage_event(org_id, scope, amount, reference=reference, category=category, action=action)
 
     return new_balance
 

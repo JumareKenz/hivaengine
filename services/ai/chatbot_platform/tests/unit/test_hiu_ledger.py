@@ -8,6 +8,8 @@ Python-level structure (its type and bound parameters), not compiled SQL text â€
 tests/unit/test_api_key_scope.py's fakes.
 """
 
+from unittest.mock import patch
+
 import pytest
 from sqlalchemy.sql.dml import Insert, Update
 
@@ -111,3 +113,28 @@ async def test_credit_rejects_non_positive_amount():
 async def test_get_balance_reads_current_value():
     session = _LedgerSession(initial_balance=42)
     assert await hiu_ledger.get_balance(session, "org-1") == 42
+
+
+@pytest.mark.asyncio
+async def test_debit_forwards_scope_category_and_action_to_lago():
+    """A successful debit must report scope AND category/action to Lago as event properties
+    under one stable metric code (see lago_client.py's docstring for why the code itself must
+    not vary by action) â€” otherwise usage-analytics/plan overage billing can't distinguish which
+    real action a charge came from."""
+    session = _LedgerSession(initial_balance=10)
+    with patch("app.services.hiu_ledger.emit_usage_event") as mock_emit:
+        await hiu_ledger.debit(
+            session, "org-1", "dhis2",
+            reference="req-1", category="analytics_intelligence", action="trend_analysis",
+        )
+    mock_emit.assert_called_once_with(
+        "org-1", "dhis2", 4, reference="req-1", category="analytics_intelligence", action="trend_analysis",
+    )
+
+
+@pytest.mark.asyncio
+async def test_debit_forwards_none_category_action_when_not_action_aware():
+    session = _LedgerSession(initial_balance=10)
+    with patch("app.services.hiu_ledger.emit_usage_event") as mock_emit:
+        await hiu_ledger.debit(session, "org-1", "vetting")
+    mock_emit.assert_called_once_with("org-1", "vetting", 10, reference=None, category=None, action=None)
