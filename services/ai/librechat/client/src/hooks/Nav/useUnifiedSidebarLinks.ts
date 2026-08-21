@@ -7,6 +7,7 @@ import type { TEndpointsConfig } from 'librechat-data-provider';
 import type { NavLink } from '~/common';
 import ConversationsSection from '~/components/UnifiedSidebar/ConversationsSection';
 import { useGetEndpointsQuery, useGetStartupConfig } from '~/data-provider';
+import useHivaProductLinks from '~/hooks/Nav/useHivaProductLinks';
 import useSideNavLinks from '~/hooks/Nav/useSideNavLinks';
 import store from '~/store';
 
@@ -48,6 +49,7 @@ export default function useUnifiedSidebarLinks() {
     endpointsConfig,
     includeHidePanel: false,
   });
+  const hivaProductLinks = useHivaProductLinks();
 
   const links = useMemo(() => {
     const conversationLink: NavLink = {
@@ -58,8 +60,8 @@ export default function useUnifiedSidebarLinks() {
       Component: ConversationsSection,
     };
 
-    return [conversationLink, ...sideNavLinks];
-  }, [sideNavLinks]);
+    return [conversationLink, ...hivaProductLinks, ...sideNavLinks];
+  }, [hivaProductLinks, sideNavLinks]);
 
   return links;
 }

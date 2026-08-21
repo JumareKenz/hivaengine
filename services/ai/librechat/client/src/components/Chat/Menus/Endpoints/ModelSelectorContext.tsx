@@ -63,7 +63,12 @@ export function ModelSelectorProvider({ children, startupConfig }: ModelSelector
   const localize = useLocalize();
   const { announcePolite } = useLiveAnnouncer();
   const modelSpecs = useMemo(() => {
-    const specs = startupConfig?.modelSpecs?.list ?? [];
+    /**
+     * A spec marked `default: true` is applied automatically to every new conversation, so it
+     * has nothing to offer as a manually-picked menu entry — exclude it here rather than adding
+     * a UI affordance for choosing what already happens by default.
+     */
+    const specs = (startupConfig?.modelSpecs?.list ?? []).filter((spec) => !spec.default);
     if (!agentsMap) {
       return specs;
     }

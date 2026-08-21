@@ -86,14 +86,15 @@ endpoints:
 
 # modelSpecs pins each product to one fixed, clickable preset (endpoint+model) instead of a
 # raw endpoint+model dropdown pair, and is the mechanism behind two things:
-#  1. `default: true` on the Hiva Ask spec makes it the default for every new conversation.
-#  2. Deep-linking: LibreChat's own useQueryParams hook already looks up a spec by name from
-#     a `?spec=<name>` URL param and applies its preset — confirmed by reading that hook's
-#     source (client/src/hooks/Input/useQueryParams.ts) rather than assumed. This is what the
-#     new sidebar "Products" launcher (client/src/components/UnifiedSidebar/HivaProducts.tsx)
-#     uses to make each product a one-click sidebar link instead of only reachable via the
-#     endpoint dropdown — no new state-management code needed, this is an existing, already-
-#     tested LibreChat mechanism.
+#  1. `default: true` on the Hiva Ask spec makes it the default for every new conversation
+#     (applied by useNewConvo.ts's getDefaultModelSpec) — it's excluded from every selectable
+#     list (the endpoint dropdown, client/src/hooks/Nav/useHivaProductLinks.ts's sidebar icons)
+#     precisely because it's already automatic and has nothing left to "select".
+#  2. The other three specs back the sidebar's product-launcher icons (in the icon rail next
+#     to Agents/Memories/etc, see useHivaProductLinks.ts), which apply a spec via the same
+#     onSelectSpec handler the built-in model dropdown uses (ModelSelectorContext.tsx) rather
+#     than the `?spec=` URL deep-link — that query-param effect (useQueryParams.ts) only
+#     processes once per ChatForm mount, so it can't be reused for repeated in-session clicks.
 # `enforce` is deliberately left at its default (false): the raw endpoint dropdown stays
 # available too, since Hiva Assistant/DHIS2 Intelligence each need their own per-org dynamic
 # model list (which chatbot/connection) that a single fixed preset can't express — those two
