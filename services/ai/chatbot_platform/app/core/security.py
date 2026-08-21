@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.organization import ApiKey, Organization
+from app.services import hiu_ledger
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,19 @@ def require_scoped_org(scope: str, *, collection_level: bool = False):
             .values(last_used_at=datetime.now(timezone.utc))
         )
 
-        return await _load_active_org(db_key.organization_id, db)
+        org = await _load_active_org(db_key.organization_id, db)
+
+        from shared.hiu import HiuInsufficientBalance  # lazy: see module docstring
+
+        try:
+            await hiu_ledger.debit(db, str(org.id), scope, reference=str(db_key.id))
+        except HiuInsufficientBalance as exc:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail={"message": str(exc), "balance": exc.balance},
+            )
+
+        return org
 
     return _dependency
 

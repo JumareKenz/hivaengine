@@ -299,6 +299,9 @@ app.include_router(api_router)
 from app.api.internal.credentials import router as internal_router
 app.include_router(internal_router)
 
+from app.api.internal.hiu import router as internal_hiu_router
+app.include_router(internal_hiu_router)
+
 from app.api.public.ask import router as public_ask_router
 app.include_router(public_ask_router)
 

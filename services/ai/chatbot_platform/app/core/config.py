@@ -44,6 +44,25 @@ class PlatformSettings(BaseSettings):
         description="Master key for platform admin operations",
     )
 
+    # Paystack — used only to verify webhook signatures (HMAC-SHA512 over the raw body).
+    # Never previously configured: the webhook handler had no signature check at all before this.
+    PAYSTACK_SECRET_KEY: Optional[str] = Field(
+        default=None,
+        description="Paystack secret key. Required for /billing/webhooks/paystack to verify "
+        "the x-paystack-signature header; the webhook is rejected with 503 if unset.",
+    )
+    STRIPE_WEBHOOK_SECRET: Optional[str] = Field(
+        default=None,
+        description="Stripe webhook signing secret. Required for /billing/webhooks/stripe to "
+        "verify the Stripe-Signature header; the webhook is rejected with 503 if unset.",
+    )
+
+    # Lago — async, best-effort usage-event sink for invoicing/reporting only (never the
+    # real-time balance gate; see services/ai/shared/hiu/__init__.py). Both optional: usage
+    # events are silently skipped, not queued or retried, when either is unset.
+    LAGO_API_URL: Optional[str] = Field(default=None, description="Self-hosted Lago API base URL")
+    LAGO_API_KEY: Optional[str] = Field(default=None, description="Lago API key")
+
     # Vault — JWT signing key lives in Vault Transit (exportable=false)
     VAULT_ENABLED: bool = False
     VAULT_ADDR: str = "https://127.0.0.1:8200"

@@ -12,7 +12,7 @@ function (or the resolve helper it shares with get_current_org) directly.
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -20,6 +20,12 @@ from pydantic import ValidationError
 
 from app.core.security import _resolve_active_api_key, require_scoped_org
 from app.schemas.organization import ApiKeyCreate
+
+# require_scoped_org now also debits the HIU ledger once scope/chatbot_id checks pass — mocked
+# out in every "accepting" test below so this file stays focused on scope/chatbot_id logic; the
+# ledger's own correctness is covered separately in tests/unit/test_hiu_ledger.py.
+def _patch_hiu_debit():
+    return patch("app.core.security.hiu_ledger.debit", new_callable=AsyncMock, return_value=99)
 
 
 def _make_key(
@@ -86,7 +92,8 @@ class TestRequireScopedOrg:
         db = _make_db(key, org)
 
         dependency = require_scoped_org("vetting")
-        result = await dependency(api_key="raw-key", chatbot_id=None, db=db)
+        with _patch_hiu_debit():
+            result = await dependency(api_key="raw-key", chatbot_id=None, db=db)
         assert result is org
 
     @pytest.mark.asyncio
@@ -107,7 +114,8 @@ class TestRequireScopedOrg:
         db = _make_db(key, org)
 
         dependency = require_scoped_org("vetting")
-        result = await dependency(api_key="raw-key", chatbot_id=None, db=db)
+        with _patch_hiu_debit():
+            result = await dependency(api_key="raw-key", chatbot_id=None, db=db)
         assert result is org
 
     @pytest.mark.asyncio
@@ -129,7 +137,8 @@ class TestRequireScopedOrg:
         db = _make_db(key, org)
 
         dependency = require_scoped_org("documents")
-        result = await dependency(api_key="raw-key", chatbot_id=cid, db=db)
+        with _patch_hiu_debit():
+            result = await dependency(api_key="raw-key", chatbot_id=cid, db=db)
         assert result is org
 
     @pytest.mark.asyncio
@@ -152,7 +161,8 @@ class TestRequireScopedOrg:
         db = _make_db(key, org)
 
         dependency = require_scoped_org("chatbots", collection_level=True)
-        result = await dependency(api_key="raw-key", chatbot_id=None, db=db)
+        with _patch_hiu_debit():
+            result = await dependency(api_key="raw-key", chatbot_id=None, db=db)
         assert result is org
 
 
