@@ -185,6 +185,11 @@ const MessageRender = memo(function MessageRender({
     focus: 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-xheavy',
   };
 
+  // Left/right message-app arrangement instead of every turn reading the same as the last:
+  // reverse the avatar+content row for the user's own turns (skipped for hasParallelContent —
+  // multi-response layouts have their own side-by-side arrangement this shouldn't fight with).
+  const isUserTurn = msg.isCreatedByUser && !hasParallelContent;
+
   return (
     <div
       id={msg.messageId}
@@ -193,6 +198,7 @@ const MessageRender = memo(function MessageRender({
         baseClasses.common,
         baseClasses.chat,
         conditionalClasses.focus,
+        isUserTurn ? 'flex-row-reverse' : '',
         'message-render',
       )}
     >
@@ -207,7 +213,7 @@ const MessageRender = memo(function MessageRender({
       <div
         className={cn(
           'relative flex flex-col',
-          hasParallelContent ? 'w-full' : 'w-11/12',
+          hasParallelContent ? 'w-full' : isUserTurn ? 'ml-auto w-fit max-w-[85%] items-end' : 'w-11/12',
           msg.isCreatedByUser ? 'user-turn' : 'agent-turn',
         )}
       >
