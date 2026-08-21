@@ -48,12 +48,17 @@ def parse_connection_id(model: str) -> str:
 
 
 async def query(*, api_key: str, connection_id: str, question: str, session_id: str) -> str:
-    async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
-        resp = await client.post(
-            f"{settings.ADMIN_CHAT_BASE_URL}/api/v1/portal/chat/query",
-            headers={"X-API-Key": api_key},
-            json={"connection_id": connection_id, "query": question, "session_id": session_id, "narrate": True},
-        )
+    try:
+        async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                f"{settings.ADMIN_CHAT_BASE_URL}/api/v1/portal/chat/query",
+                headers={"X-API-Key": api_key},
+                json={"connection_id": connection_id, "query": question, "session_id": session_id, "narrate": True},
+            )
+    except httpx.RequestError:
+        # admin_chat unreachable — see hiva_assistant.py's identical fix for why this must not
+        # propagate as an unhandled exception (a live smoke test surfaced it as a raw 500).
+        return "DHIS2 Intelligence is temporarily unavailable. Please try again shortly."
     if resp.status_code == 402:
         return "Your organization's HIVA Intelligence Unit balance is insufficient for this request."
     if resp.status_code in (401, 403):

@@ -17,12 +17,17 @@ from app.config import settings
 
 
 async def query(*, api_key: str, question: str, session_id: str) -> str:
-    async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
-        resp = await client.post(
-            f"{settings.ADMIN_CHAT_BASE_URL}/api/v2/platform/query",
-            headers={"X-API-Key": api_key},
-            json={"query": question, "session_id": session_id, "narrate": True},
-        )
+    try:
+        async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                f"{settings.ADMIN_CHAT_BASE_URL}/api/v2/platform/query",
+                headers={"X-API-Key": api_key},
+                json={"query": question, "session_id": session_id, "narrate": True},
+            )
+    except httpx.RequestError:
+        # admin_chat unreachable — see hiva_assistant.py's identical fix for why this must not
+        # propagate as an unhandled exception (a live smoke test surfaced it as a raw 500).
+        return "HivaLink is temporarily unavailable. Please try again shortly."
     if resp.status_code == 402:
         return "Your organization's HIVA Intelligence Unit balance is insufficient for this request."
     if resp.status_code == 401 or resp.status_code == 403:

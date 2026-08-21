@@ -50,6 +50,12 @@ endpoints:
       apiKey: "user_provided"
       baseURL: "http://librechat_adapter:8500/v1"
       models:
+        # `default` is required by LibreChat's config schema even with fetch: true (confirmed
+        # live — omitting it is a ZodError at boot, not just an empty-list fallback); it's only
+        # ever used before the first successful fetch (e.g. if the adapter/backend is briefly
+        # unreachable when LibreChat starts), so a placeholder is fine — it's blown away by the
+        # real per-org connection list on the next successful fetch.
+        default: ["dhis2:placeholder"]
         fetch: true
       titleConvo: true
       summarize: false

@@ -71,6 +71,21 @@ class TestHivaLinkRouting:
         assert resp.status_code == 200
         assert "not authorized" in resp.json()["choices"][0]["message"]["content"].lower()
 
+    @respx.mock
+    def test_admin_chat_unreachable_degrades_to_a_chat_message_not_a_500(self):
+        """A live smoke test against a real LibreChat instance surfaced this exact case as an
+        unhandled httpx.ConnectError -> raw 500 when the backend service wasn't running."""
+        respx.post("http://admin_chat:8001/api/v2/platform/query").mock(
+            side_effect=httpx.ConnectError("Temporary failure in name resolution")
+        )
+        resp = client.post(
+            "/v1/chat/completions",
+            json=_body("hivalink"),
+            headers={"Authorization": "Bearer sk-test-123"},
+        )
+        assert resp.status_code == 200
+        assert "unavailable" in resp.json()["choices"][0]["message"]["content"].lower()
+
 
 class TestHivaAssistantRouting:
     @respx.mock
@@ -96,6 +111,17 @@ class TestHivaAssistantRouting:
         resp = client.post("/v1/chat/completions", json=_body("hiva-assistant:nonexistent"))
         assert resp.status_code == 200
         assert "no hiva assistant found" in resp.json()["choices"][0]["message"]["content"].lower()
+
+    @respx.mock
+    def test_chatbot_platform_unreachable_degrades_to_a_chat_message_not_a_500(self):
+        """Surfaced by a live smoke test against a real LibreChat instance with
+        chatbot_platform not running: this previously raised an unhandled httpx.ConnectError."""
+        respx.post("http://chatbot_platform:8400/api/v1/chat/acme-support").mock(
+            side_effect=httpx.ConnectError("Temporary failure in name resolution")
+        )
+        resp = client.post("/v1/chat/completions", json=_body("hiva-assistant:acme-support"))
+        assert resp.status_code == 200
+        assert "unavailable" in resp.json()["choices"][0]["message"]["content"].lower()
 
 
 class TestUnknownModel:

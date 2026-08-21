@@ -99,3 +99,18 @@ class TestDhis2ChatRouting:
         )
         assert resp.status_code == 200
         assert "no longer exists" in resp.json()["choices"][0]["message"]["content"].lower()
+
+    @respx.mock
+    def test_admin_chat_unreachable_degrades_to_a_chat_message_not_a_500(self):
+        """Surfaced by a live smoke test against a real LibreChat instance with admin_chat not
+        running: this previously raised an unhandled httpx.ConnectError -> raw 500."""
+        respx.post("http://admin_chat:8001/api/v1/portal/chat/query").mock(
+            side_effect=httpx.ConnectError("Temporary failure in name resolution")
+        )
+        resp = client.post(
+            "/v1/chat/completions",
+            json=_body("dhis2:conn-1:x"),
+            headers={"Authorization": "Bearer sk-test-123"},
+        )
+        assert resp.status_code == 200
+        assert "unavailable" in resp.json()["choices"][0]["message"]["content"].lower()
