@@ -319,6 +319,9 @@ services:
       # webhooks 503 until their secret is set.
       PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET}
+      # Distinct from STRIPE_WEBHOOK_SECRET above — this one authenticates outbound calls to
+      # Stripe's API (POST /billing/topup) rather than verifying inbound webhooks.
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY}
 
       # Lago (self-hosted) — async, best-effort usage-event sink for invoicing/reporting only,
       # never the real-time balance gate. Optional: usage events are silently skipped if unset.

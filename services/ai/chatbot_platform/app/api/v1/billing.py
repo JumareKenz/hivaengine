@@ -15,8 +15,8 @@ from app.api.deps import get_db, get_current_org, require_platform_admin
 from app.core.config import settings
 from app.models.billing import BillingPlan
 from app.models.organization import Organization
-from app.schemas.billing import BillingPlanResponse
-from app.services import hiu_ledger
+from app.schemas.billing import BillingPlanResponse, TopupRequest, TopupResponse
+from app.services import hiu_ledger, payment_client
 from app.services.billing_service import get_org_usage
 
 logger = logging.getLogger("hiva.billing")
@@ -47,6 +47,48 @@ async def organization_usage(
     return await get_org_usage(db, org_id, period_start, now)
 
 
+@router.post("/topup", response_model=TopupResponse)
+async def initiate_topup(
+    body: TopupRequest,
+    org: Organization = Depends(get_current_org),
+):
+    """Starts a real payment for a HIU pack — returns a hosted checkout URL (Paystack's
+    authorization_url / Stripe's Checkout Session url) to redirect the org admin to. Nothing
+    is credited here: the ledger is only credited once the corresponding webhook below receives
+    a verified success event carrying the org_id/hiu_amount metadata this call embeds. Only
+    packs listed in shared/hiu/costs.py's HIU_PACKS are sellable (see payment_client.py's
+    docstring for why an arbitrary caller-supplied amount is never accepted here)."""
+    try:
+        if body.provider == "paystack":
+            if not settings.PAYSTACK_SECRET_KEY:
+                raise HTTPException(status_code=503, detail="PAYSTACK_SECRET_KEY is not configured")
+            checkout_url = await payment_client.initiate_paystack_topup(
+                org_id=str(org.id), email=org.contact_email, pack_hius=body.pack_hius,
+            )
+        else:
+            if not settings.STRIPE_SECRET_KEY:
+                raise HTTPException(status_code=503, detail="STRIPE_SECRET_KEY is not configured")
+            checkout_url = await payment_client.initiate_stripe_topup(
+                org_id=str(org.id), pack_hius=body.pack_hius,
+            )
+    except payment_client.InvalidHiuPack:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{body.pack_hius} is not a valid HIU pack size. See GET /billing/topup/packs.",
+        )
+
+    return TopupResponse(checkout_url=checkout_url)
+
+
+@router.get("/topup/packs")
+async def list_topup_packs():
+    """The published, sellable HIU pack price list — the only pack_hius values POST /billing/
+    topup will accept. Straight from shared/hiu/costs.py's HIU_PACKS, not duplicated here."""
+    from shared.hiu import HIU_PACKS  # lazy: shared may be unmounted locally
+
+    return [pack for pack in HIU_PACKS if pack["price_usd"] is not None]
+
+
 @router.post("/webhooks/paystack")
 async def paystack_webhook(
     request: Request,
@@ -61,12 +103,10 @@ async def paystack_webhook(
     gap is closed here, not carried forward.
 
     HIU crediting expects `data.metadata.org_id` and `data.metadata.hiu_amount` on the charge —
-    i.e. whoever *initiates* the Paystack transaction must set that metadata so this handler can
-    read it back. That initiation endpoint does not exist yet in this codebase (there was never
-    a real payment-initiation flow behind this webhook, only the unverified stub it replaces) —
-    building it requires a real Naira-per-HIU pricing decision this change does not make. Until
-    an initiation flow sets that metadata, a charge.success with metadata missing is logged and
-    the payment is NOT silently dropped, but no ledger credit happens (nothing to safely infer).
+    set by POST /billing/topup (provider=paystack; see payment_client.py), the only path that
+    initiates a real Paystack transaction in this codebase. A charge.success whose metadata is
+    missing anyway (e.g. a transaction created outside that endpoint) is logged and the payment
+    is NOT silently dropped, but no ledger credit happens (nothing to safely infer).
     """
     raw_body = await request.body()
 
@@ -119,9 +159,9 @@ async def stripe_webhook(
 
     Same posture as paystack_webhook above: verifies Stripe's signature (HMAC-SHA256 over
     `{timestamp}.{raw_body}` using the webhook signing secret, per Stripe's documented scheme)
-    rather than trusting an unverified POST, and expects
-    `metadata.org_id`/`metadata.hiu_amount` on the Checkout Session for the same reason —
-    no payment-initiation flow setting that metadata exists in this codebase yet.
+    rather than trusting an unverified POST, and expects `metadata.org_id`/`metadata.hiu_amount`
+    on the Checkout Session — set by POST /billing/topup (provider=stripe; see
+    payment_client.py), the only path that creates a real Stripe Checkout Session here.
     """
     raw_body = await request.body()
 

@@ -1,12 +1,21 @@
 """Billing schemas."""
 
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 from app.models.billing import PlanTier
+
+
+class TopupRequest(BaseModel):
+    pack_hius: int = Field(..., description="Must match one of shared/hiu/costs.py's HIU_PACKS tiers exactly")
+    provider: Literal["paystack", "stripe"]
+
+
+class TopupResponse(BaseModel):
+    checkout_url: str
 
 
 class BillingPlanResponse(BaseModel):

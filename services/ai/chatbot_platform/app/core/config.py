@@ -56,6 +56,12 @@ class PlatformSettings(BaseSettings):
         description="Stripe webhook signing secret. Required for /billing/webhooks/stripe to "
         "verify the Stripe-Signature header; the webhook is rejected with 503 if unset.",
     )
+    STRIPE_SECRET_KEY: Optional[str] = Field(
+        default=None,
+        description="Stripe API secret key (sk_...) — distinct from STRIPE_WEBHOOK_SECRET above; "
+        "this one authenticates outbound calls to Stripe's API to actually create a Checkout "
+        "Session, not to verify inbound webhooks. Required for POST /billing/topup/stripe.",
+    )
 
     # Lago — async, best-effort usage-event sink for invoicing/reporting only (never the
     # real-time balance gate; see services/ai/shared/hiu/__init__.py). Both optional: usage
