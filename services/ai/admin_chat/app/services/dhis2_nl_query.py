@@ -620,7 +620,10 @@ class Dhis2NaturalLanguageQuery:
                     prompt=user_prompt,
                     system_prompt=system_prompt,
                     temperature=0.4,
-                    max_tokens=150,
+                    # 150 was cutting the model off mid-sentence before it finished the ~80-word
+                    # response the system prompt itself asks for (found via a real "what data is
+                    # available" query against a live DHIS2 instance with 5 programs listed).
+                    max_tokens=300,
                 )
                 narration = narration.strip()
             except Exception as exc:
