@@ -160,18 +160,32 @@ services:
       ANALYTICS_DB_NAME: analytics
       ANALYTICS_DB_USER: hiva_readonly
       ANALYTICS_DB_PASSWORD: hiva_readonly_password
-      
+
+      # Platform DB (org_api_keys, org_db_connections, DHIS2 connections — schema-isolated on
+      # the same shared Postgres chatbot_platform uses). Was entirely absent from this file
+      # before — PLATFORM_DB_URL defaults to None, so every /api/v1/agency/* and
+      # /api/v1/portal/* route was silently returning 503 in this exact compose topology.
+      PLATFORM_DB_URL: postgresql://hiva:hiva_dev_password@postgres:5432/hiva_shared?options=-csearch_path=admin_chat,public
+      PLATFORM_DB_AUTO_MIGRATE: "true"
+
+      # Internal service bridge to chatbot_platform (Port 8400) — credential lookups, connection
+      # sync, and the HIU ledger's debit/credit/balance routes all go through this. Also absent
+      # before: PLATFORM_8400_INTERNAL_URL defaulted to http://localhost:8400, which inside this
+      # container's own network namespace never reaches the chatbot_platform container.
+      PLATFORM_8400_INTERNAL_URL: http://chatbot_platform:8400
+      INTERNAL_BRIDGE_SECRET: ${INTERNAL_BRIDGE_SECRET}
+
       # JWT Configuration
       JWT_PUBLIC_KEY: /run/secrets/jwt-public.pem
       JWT_PRIVATE_KEY: /run/secrets/jwt-private.pem
       JWT_ISSUER: hiva-auth
-      
+
       # Redis
       REDIS_URL: redis://redis:6379/2
-      
+
       # Groq API
       GROQ_API_KEY: ${GROQ_API_KEY}
-      
+
       # Legacy Migration (backward compat)
       ADMIN_API_KEY: ${ADMIN_API_KEY}
       MIGRATION_PHASE: grace
@@ -197,6 +211,8 @@ services:
       mysql:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
@@ -293,7 +309,22 @@ services:
       # Legacy Migration
       PLATFORM_ADMIN_KEY: ${PLATFORM_ADMIN_KEY}
       MIGRATION_PHASE: grace
-      
+
+      # Internal service bridge to admin_chat (Port 8001) — gates /internal/* on this side too,
+      # including the HIU ledger's debit/credit/balance routes admin_chat calls into. Must match
+      # the same value set on admin_chat above.
+      INTERNAL_BRIDGE_SECRET: ${INTERNAL_BRIDGE_SECRET}
+
+      # HIU ledger top-ups — signature verification only; see app/api/v1/billing.py. Both
+      # webhooks 503 until their secret is set.
+      PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET}
+
+      # Lago (self-hosted) — async, best-effort usage-event sink for invoicing/reporting only,
+      # never the real-time balance gate. Optional: usage events are silently skipped if unset.
+      LAGO_API_URL: ${LAGO_API_URL:-http://lago-api:3000}
+      LAGO_API_KEY: ${LAGO_API_KEY}
+
       # Logging
       LOG_LEVEL: INFO
       LOG_FORMAT: json
@@ -557,6 +588,129 @@ services:
     restart: unless-stopped
     command: -config.file=/etc/promtail/config.yml
 
+  # ============================================
+  # LAGO (self-hosted, open-source usage-based billing)
+  # ============================================
+  # Async, best-effort usage-event sink for invoicing/revenue reporting only — chatbot_platform's
+  # own hiu_balances/hiu_transactions tables (services/ai/chatbot_platform/app/models/hiu.py)
+  # remain the real-time balance gate; Lago's own wallet balance isn't real-time enough to
+  # authorize a live request (see services/ai/shared/hiu/__init__.py). A metered call succeeds
+  # or fails on that ledger alone, whether or not this whole stack is even running.
+  #
+  # Deliberately isolated: its own Postgres (with the pg_partman extension Lago's event-table
+  # partitioning requires — a vanilla postgres image cannot substitute) and its own Redis
+  # (Sidekiq queues + Rails cache), not the hiva_postgres/hiva_redis instances every other
+  # service shares, so Lago's operational load and schema never touch the rest of the platform.
+  #
+  # Still needs a human to configure billing plans, billable metrics, and per-org customer
+  # records through Lago's own UI/API before any of this reflects on an actual invoice — that is
+  # a pricing decision, not something any of this compose config or the application code does
+  # for you.
+  lago_db:
+    image: getlago/postgres-partman:15.0-alpine
+    container_name: hiva_lago_db
+    environment:
+      POSTGRES_USER: lago
+      POSTGRES_PASSWORD: ${LAGO_DB_PASSWORD:-lago_dev_password}
+      POSTGRES_DB: lago
+    volumes:
+      - lago_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lago -d lago"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hiva_network
+
+  lago_redis:
+    image: redis:7-alpine
+    container_name: hiva_lago_redis
+    volumes:
+      - lago_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - hiva_network
+
+  lago_api:
+    image: getlago/api:v1.32.0
+    container_name: hiva_lago_api
+    environment:
+      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lago_db:5432/lago
+      REDIS_URL: redis://lago_redis:6379
+      RAILS_ENV: production
+      SECRET_KEY_BASE: ${LAGO_SECRET_KEY_BASE:-changeme_lago_secret_key_base}
+      LAGO_API_URL: http://lago_api:3000
+      LAGO_FRONT_URL: http://localhost:8100
+      LAGO_RSA_PRIVATE_KEY: ${LAGO_RSA_PRIVATE_KEY:-}
+    depends_on:
+      lago_db:
+        condition: service_healthy
+      lago_redis:
+        condition: service_healthy
+    ports:
+      - "3100:3000"
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
+  lago_worker:
+    image: getlago/api:v1.32.0
+    container_name: hiva_lago_worker
+    environment:
+      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lago_db:5432/lago
+      REDIS_URL: redis://lago_redis:6379
+      RAILS_ENV: production
+      SECRET_KEY_BASE: ${LAGO_SECRET_KEY_BASE:-changeme_lago_secret_key_base}
+      LAGO_RSA_PRIVATE_KEY: ${LAGO_RSA_PRIVATE_KEY:-}
+    depends_on:
+      lago_db:
+        condition: service_healthy
+      lago_redis:
+        condition: service_healthy
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: sidekiq
+
+  lago_clock:
+    image: getlago/api:v1.32.0
+    container_name: hiva_lago_clock
+    environment:
+      DATABASE_URL: postgresql://lago:${LAGO_DB_PASSWORD:-lago_dev_password}@lago_db:5432/lago
+      REDIS_URL: redis://lago_redis:6379
+      RAILS_ENV: production
+      SECRET_KEY_BASE: ${LAGO_SECRET_KEY_BASE:-changeme_lago_secret_key_base}
+      LAGO_RSA_PRIVATE_KEY: ${LAGO_RSA_PRIVATE_KEY:-}
+    depends_on:
+      lago_db:
+        condition: service_healthy
+      lago_redis:
+        condition: service_healthy
+    networks:
+      - hiva_network
+    restart: unless-stopped
+    command: clockwork
+
+  lago_front:
+    image: getlago/front:v1.32.0
+    container_name: hiva_lago_front
+    environment:
+      API_URL: http://localhost:3100
+      APP_ENV: production
+      LAGO_DISABLE_SIGNUP: "true"
+    depends_on:
+      - lago_api
+    ports:
+      - "8100:80"
+    networks:
+      - hiva_network
+    restart: unless-stopped
+
 # ============================================
 # VOLUMES
 # ============================================
@@ -577,6 +731,10 @@ volumes:
   grafana_data:
     driver: local
   loki_data:
+    driver: local
+  lago_db_data:
+    driver: local
+  lago_redis_data:
     driver: local
 
 # ============================================
