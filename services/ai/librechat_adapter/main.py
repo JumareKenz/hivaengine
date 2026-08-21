@@ -25,11 +25,19 @@ natural-language question and doesn't fit the chat paradigm at all.
 
 import logging
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 
 from app.backends import dhis2, hiva_assistant, hivalink
-from app.schemas import ChatCompletionRequest, ChatCompletionResponse, ModelCard, ModelList
+from app.schemas import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    CreateAssistantRequest,
+    CreateAssistantResponse,
+    ModelCard,
+    ModelList,
+)
 
 logger = logging.getLogger("hiva.librechat_adapter")
 
@@ -48,12 +56,16 @@ async def list_models(authorization: str = Header(default="")):
     models = list(STATIC_MODELS)
     api_key = authorization.removeprefix("Bearer ").strip()
     if api_key:
-        # Best-effort: an org with no DHIS2 connections (or a key not scoped for dhis2) just
-        # sees no dhis2:* entries, same as if this endpoint weren't configured at all.
+        # Best-effort: an org with no DHIS2 connections/Hiva Assistants (or a key not scoped
+        # for that surface) just sees no entries, same as if the endpoint weren't configured.
         try:
             models.extend(await dhis2.list_connection_models(api_key=api_key))
         except Exception:
             logger.warning("Failed to list DHIS2 connections for model listing", exc_info=True)
+        try:
+            models.extend(await hiva_assistant.list_org_chatbots(api_key=api_key))
+        except Exception:
+            logger.warning("Failed to list Hiva Assistants for model listing", exc_info=True)
     return ModelList(data=[ModelCard(id=m) for m in models])
 
 
@@ -79,9 +91,10 @@ async def chat_completions(
             raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <HIVA API key>")
         answer = await hivalink.query(api_key=api_key, question=question, session_id=session_id)
     elif req.model.startswith("hiva-assistant:"):
-        slug = req.model.split(":", 1)[1]
-        if not slug:
-            raise HTTPException(status_code=400, detail="Missing chatbot slug in model id")
+        try:
+            slug = hiva_assistant.parse_slug(req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         answer = await hiva_assistant.query(slug=slug, question=question, session_id=session_id)
     elif req.model.startswith("dhis2:"):
         if not api_key:
@@ -95,6 +108,32 @@ async def chat_completions(
         raise HTTPException(status_code=404, detail=f"Unknown model '{req.model}'")
 
     return ChatCompletionResponse.from_answer(req.model, answer)
+
+
+@app.post("/v1/hiva-assistants", response_model=CreateAssistantResponse)
+async def create_hiva_assistant(
+    body: CreateAssistantRequest,
+    authorization: str = Header(default=""),
+):
+    """Called by LibreChat's own backend (api/server/routes/hiva.js in the vendored fork),
+    not directly by the browser — that route resolves the calling user's stored "Hiva
+    Assistant" endpoint API key server-side and forwards it here as Authorization: Bearer."""
+    api_key = authorization.removeprefix("Bearer ").strip()
+    if not api_key:
+        raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <HIVA API key>")
+    try:
+        result = await hiva_assistant.create_and_activate(
+            api_key=api_key, name=body.name, instructions=body.instructions,
+        )
+    except hiva_assistant.HivaPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except hiva_assistant.HivaInsufficientBalanceError as exc:
+        raise HTTPException(status_code=402, detail=str(exc))
+    except hiva_assistant.HivaQuotaExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="chatbot_platform is temporarily unavailable. Please try again shortly.")
+    return CreateAssistantResponse(**result)
 
 
 @app.exception_handler(HTTPException)

@@ -26,19 +26,20 @@ endpoints:
       forcePrompt: false
       modelDisplayLabel: "HivaLink"
 
-    # Hiva Assistant (embeddable per-org widget) has no API-key auth at all — the model id
-    # itself (hiva-assistant:<slug>) selects which org's assistant to reach. A placeholder
-    # apiKey is still required by LibreChat's schema even though the adapter ignores it for
-    # this backend; any non-empty string works.
+    # Hiva Assistant (embeddable per-org widget). Chatting itself has no API-key auth at all
+    # (the slug alone selects which org's assistant to reach), but *listing* an org's
+    # existing assistants (as models, same dynamic-fetch trick as DHIS2 below) and *creating*
+    # a new one (the "Create Assistant" settings panel, api/server/routes/hiva.js) both need
+    # a real "chatbots"-scoped HIVA API key — so this endpoint now requires one too, unlike
+    # before.
     - name: "Hiva Assistant"
-      apiKey: "not_required_enter_any_value"
+      apiKey: "user_provided"
       baseURL: "http://librechat_adapter:8500/v1"
       iconURL: "/assets/icon-192x192.png"
       models:
-        default: ["hiva-assistant:my-org-slug"]
-        fetch: false
+        default: ["hiva-assistant:placeholder"]
+        fetch: true
       titleConvo: true
-      titleModel: "hiva-assistant:my-org-slug"
       summarize: false
       forcePrompt: false
       modelDisplayLabel: "Hiva Assistant"

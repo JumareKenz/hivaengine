@@ -55,3 +55,14 @@ class ModelCard(BaseModel):
 class ModelList(BaseModel):
     object: str = "list"
     data: List[ModelCard]
+
+
+class CreateAssistantRequest(BaseModel):
+    name: str
+    instructions: Optional[str] = None
+
+
+class CreateAssistantResponse(BaseModel):
+    slug: str
+    name: str
+    model: str

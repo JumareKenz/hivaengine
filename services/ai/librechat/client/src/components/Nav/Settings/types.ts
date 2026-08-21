@@ -31,6 +31,7 @@ export type SectionId =
   | 'profile'
   | 'security'
   | 'billing'
+  | 'hiva'
   | 'about';
 
 export interface SettingsContextValue {
@@ -123,6 +124,7 @@ export const TABS: TabMeta[] = [
       { id: 'profile', labelKey: 'com_ui_settings_section_profile' },
       { id: 'security', labelKey: 'com_ui_settings_section_security' },
       { id: 'billing', labelKey: 'com_ui_settings_section_billing' },
+      { id: 'hiva', labelKey: 'com_ui_settings_section_hiva' },
       { id: 'danger', labelKey: 'com_ui_settings_section_danger_zone', danger: true },
     ],
   },

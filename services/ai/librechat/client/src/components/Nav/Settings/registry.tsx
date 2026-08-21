@@ -33,6 +33,7 @@ import { ClearChats } from '../SettingsTabs/Data/ClearChats';
 import { TokenCredits, AutoRefill } from './BillingControls';
 import SharedLinks from '../SettingsTabs/Data/SharedLinks';
 import { showThinkingAtom } from '~/store/showThinking';
+import CreateAssistant from '../SettingsTabs/Hiva/CreateAssistant';
 import ProviderKeys from '../SettingsTabs/ProviderKeys';
 import Avatar from '../SettingsTabs/Account/Avatar';
 import About from '../SettingsTabs/About/About';
@@ -548,6 +549,15 @@ export const registry: SettingEntry[] = [
     labelKey: 'com_ui_settings_label_auto_refill',
     show: (ctx) => ctx.balanceEnabled,
     Component: AutoRefill,
+  },
+  // Account · Hiva Assistants
+  {
+    id: 'createHivaAssistant',
+    tab: ACCOUNT,
+    section: 'hiva',
+    labelKey: 'com_hiva_assistant_create_label',
+    keywords: ['assistant', 'chatbot', 'beneficiary', 'staff'],
+    Component: CreateAssistant,
   },
   // Account · Danger zone
   {

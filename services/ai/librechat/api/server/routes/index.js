@@ -1,5 +1,6 @@
 const accessPermissions = require('./accessPermissions');
 const assistants = require('./assistants');
+const hiva = require('./hiva');
 const categories = require('./categories');
 const adminAuth = require('./admin/auth');
 const adminConfig = require('./admin/config');
@@ -40,6 +41,7 @@ const rum = require('./rum');
 module.exports = {
   rum,
   mcp,
+  hiva,
   auth,
   adminAuth,
   adminConfig,
