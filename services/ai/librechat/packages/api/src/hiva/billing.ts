@@ -19,10 +19,21 @@ export class HivaBillingError extends Error {
   }
 }
 
+interface ChatbotPlatformErrorDetail {
+  code?: string;
+  message?: string;
+  details?: unknown;
+}
+
 function toBillingError(error: unknown, fallbackMessage: string): HivaBillingError {
   if (isAxiosError(error) && error.response) {
+    // chatbot_platform wraps every HTTPException in a standard {code, message, details}
+    // envelope (services/ai/shared/middleware/error_handling.py), not a plain string detail —
+    // a route that raised `detail="some string"` still comes back as detail.message here.
+    const detail = (error.response.data as { detail?: string | ChatbotPlatformErrorDetail })
+      ?.detail;
     const message =
-      (error.response.data as { detail?: string })?.detail ?? fallbackMessage;
+      typeof detail === 'string' ? detail : (detail?.message ?? fallbackMessage);
     return new HivaBillingError(error.response.status, message);
   }
   return new HivaBillingError(502, 'chatbot_platform is temporarily unavailable.');
