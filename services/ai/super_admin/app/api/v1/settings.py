@@ -26,6 +26,9 @@ DEFAULT_SETTINGS = [
     ("platform.whatsapp_enabled", "true", "boolean", "Global WhatsApp integration toggle"),
     ("platform.voice_enabled", "true", "boolean", "Global voice service toggle"),
     ("platform.max_message_length", "2000", "number", "Max user message length in characters"),
+    ("billing.estimated_cost_per_hiu", "0.02", "number",
+     "Estimated infra cost (USD) per HIU consumed, used only for the admin dashboard's margin "
+     "estimate — no real per-call cost ledger exists yet, so this is an editable assumption."),
 ]
 
 

@@ -53,6 +53,13 @@ class SuperAdminSettings(BaseSettings):
     ADMIN_CHAT_URL: str = "http://localhost:8001"
     CHATBOT_PLATFORM_URL: str = "http://localhost:8400"
     VOICE_SERVICE_URL: str = "http://localhost:8500"
+    ORCHESTRATOR_URL: str = "http://localhost:8793"
+    HIVA_COMPILER_URL: str = "http://localhost:8700"
+
+    # Must match INTERNAL_BRIDGE_SECRET in chatbot_platform's .env — used to call its
+    # loopback-only /internal/hiu/* endpoints (see app/api/internal/credentials.py's
+    # _require_internal for the security invariants this reuses).
+    INTERNAL_BRIDGE_SECRET: Optional[str] = None
 
     # Nginx access log path for tailing
     NGINX_ACCESS_LOG: str = "/var/log/nginx/api_hiva_chat_access.log"

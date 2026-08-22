@@ -5,6 +5,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,13 +20,17 @@ def _ensure_tz(dt) -> datetime:
 
 from app.api.deps import get_db, require_super_admin
 from app.core.audit_middleware import write_audit_log
+from app.core.config import settings
 from app.models.super_admin import SuperAdmin
 from app.schemas.common import PaginatedResponse
 from app.schemas.users import (
     GeneratedApiKey,
+    HiuCreditRequest,
+    HiuTransactionOut,
     OrgActivity,
     OrgCreate,
     OrgDetail,
+    OrgHiuDetail,
     OrgResponse,
     OrgUpdate,
 )
@@ -39,7 +44,7 @@ from sqlalchemy.dialects.postgresql import UUID
 
 async def _get_org_or_404(org_id: uuid.UUID, db: AsyncSession):
     result = await db.execute(
-        text("SELECT * FROM organizations WHERE id = :id").bindparams(id=str(org_id))
+        text("SELECT * FROM organizations WHERE id = CAST(:id AS uuid)").bindparams(id=str(org_id))
     )
     row = result.mappings().first()
     if not row:
@@ -111,22 +116,22 @@ async def get_organization(
     row = await _get_org_or_404(org_id, db)
     base = _row_to_org_response(row)
 
-    since_30d = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    since_30d = datetime.now(timezone.utc) - timedelta(days=30)
 
     chatbot_count_row = await db.execute(
-        text("SELECT COUNT(*) FROM chatbots WHERE organization_id = :oid").bindparams(oid=str(org_id))
+        text("SELECT COUNT(*) FROM chatbots WHERE organization_id = CAST(:oid AS uuid)").bindparams(oid=str(org_id))
     )
     chatbot_count = chatbot_count_row.scalar() or 0
 
     active_chatbot_count_row = await db.execute(
-        text("SELECT COUNT(*) FROM chatbots WHERE organization_id = :oid AND status = 'active'")
+        text("SELECT COUNT(*) FROM chatbots WHERE organization_id = CAST(:oid AS uuid) AND status = 'active'")
         .bindparams(oid=str(org_id))
     )
     active_chatbot_count = active_chatbot_count_row.scalar() or 0
 
     conv_count_row = await db.execute(
         text("SELECT COUNT(*) FROM conversations c JOIN chatbots b ON c.chatbot_id = b.id "
-             "WHERE b.organization_id = :oid AND c.created_at >= :since")
+             "WHERE b.organization_id = CAST(:oid AS uuid) AND c.created_at >= :since")
         .bindparams(oid=str(org_id), since=since_30d)
     )
     conv_count = conv_count_row.scalar() or 0
@@ -134,13 +139,13 @@ async def get_organization(
     msg_count_row = await db.execute(
         text("SELECT COUNT(*) FROM messages m JOIN conversations c ON m.conversation_id = c.id "
              "JOIN chatbots b ON c.chatbot_id = b.id "
-             "WHERE b.organization_id = :oid AND m.created_at >= :since")
+             "WHERE b.organization_id = CAST(:oid AS uuid) AND m.created_at >= :since")
         .bindparams(oid=str(org_id), since=since_30d)
     )
     msg_count = msg_count_row.scalar() or 0
 
     api_key_row = await db.execute(
-        text("SELECT COUNT(*) FROM api_keys WHERE organization_id = :oid AND is_active = true")
+        text("SELECT COUNT(*) FROM api_keys WHERE organization_id = CAST(:oid AS uuid) AND is_active = true")
         .bindparams(oid=str(org_id))
     )
     api_key_count = api_key_row.scalar() or 0
@@ -200,7 +205,7 @@ async def update_organization(
     updates["org_id"] = str(org_id)
     updates["now"] = datetime.now(timezone.utc)
     await db.execute(
-        text(f"UPDATE organizations SET {set_clause}, updated_at = :now WHERE id = :org_id")
+        text(f"UPDATE organizations SET {set_clause}, updated_at = :now WHERE id = CAST(:org_id AS uuid)")
         .bindparams(**updates)
     )
     await db.commit()
@@ -220,7 +225,7 @@ async def deactivate_organization(
 ):
     await _get_org_or_404(org_id, db)
     await db.execute(
-        text("UPDATE organizations SET is_active = false, updated_at = :now WHERE id = :org_id")
+        text("UPDATE organizations SET is_active = false, updated_at = :now WHERE id = CAST(:org_id AS uuid)")
         .bindparams(org_id=str(org_id), now=datetime.now(timezone.utc))
     )
     await db.commit()
@@ -238,7 +243,7 @@ async def activate_organization(
 ):
     await _get_org_or_404(org_id, db)
     await db.execute(
-        text("UPDATE organizations SET is_active = true, updated_at = :now WHERE id = :org_id")
+        text("UPDATE organizations SET is_active = true, updated_at = :now WHERE id = CAST(:org_id AS uuid)")
         .bindparams(org_id=str(org_id), now=datetime.now(timezone.utc))
     )
     await db.commit()
@@ -254,7 +259,7 @@ async def reset_api_key(
     await _get_org_or_404(org_id, db)
     # Revoke all existing keys
     await db.execute(
-        text("UPDATE api_keys SET is_active = false WHERE organization_id = :oid")
+        text("UPDATE api_keys SET is_active = false WHERE organization_id = CAST(:oid AS uuid)")
         .bindparams(oid=str(org_id))
     )
     raw_key = f"cp_{secrets.token_urlsafe(32)}"
@@ -286,13 +291,13 @@ async def get_org_activity(
     db: AsyncSession = Depends(get_db),
 ):
     await _get_org_or_404(org_id, db)
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    since = datetime.now(timezone.utc) - timedelta(days=days)
     rows = await db.execute(
         text(
             "SELECT DATE(c.created_at) as date, COUNT(*) as conv_count, "
             "SUM(c.message_count) as msg_count, c.channel "
             "FROM conversations c JOIN chatbots b ON c.chatbot_id = b.id "
-            "WHERE b.organization_id = :oid AND c.created_at >= :since "
+            "WHERE b.organization_id = CAST(:oid AS uuid) AND c.created_at >= :since "
             "GROUP BY DATE(c.created_at), c.channel "
             "ORDER BY date DESC"
         ).bindparams(oid=str(org_id), since=since)
@@ -306,3 +311,68 @@ async def get_org_activity(
         data[d]["message_count"] += int(row["msg_count"] or 0)
         data[d]["channel_breakdown"][row["channel"] or "web"] = int(row["conv_count"] or 0)
     return list(data.values())
+
+
+@router.get("/{org_id}/hiu", response_model=OrgHiuDetail)
+async def get_org_hiu(
+    org_id: uuid.UUID,
+    admin: SuperAdmin = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Balance + recent ledger entries, read directly from hiu_balances/hiu_transactions —
+    chatbot_platform's tables in this same shared Postgres DB (see users.py's own precedent of
+    reading `organizations`/`chatbots`/etc. directly rather than hopping over HTTP for reads)."""
+    await _get_org_or_404(org_id, db)
+    balance_row = await db.execute(
+        text("SELECT balance FROM hiu_balances WHERE org_id = :oid").bindparams(oid=str(org_id))
+    )
+    balance = balance_row.scalar() or 0
+
+    tx_rows = await db.execute(
+        text(
+            "SELECT id, delta, balance_after, reason, scope, reference, created_at "
+            "FROM hiu_transactions WHERE org_id = :oid ORDER BY created_at DESC LIMIT 50"
+        ).bindparams(oid=str(org_id))
+    )
+    transactions = [
+        HiuTransactionOut(
+            id=r["id"], delta=r["delta"], balance_after=r["balance_after"], reason=r["reason"],
+            scope=r["scope"], reference=r["reference"], created_at=_ensure_tz(r["created_at"]),
+        )
+        for r in tx_rows.mappings().all()
+    ]
+    return OrgHiuDetail(org_id=org_id, balance=balance, recent_transactions=transactions)
+
+
+@router.post("/{org_id}/hiu/credit", response_model=OrgHiuDetail)
+async def credit_org_hiu(
+    org_id: uuid.UUID,
+    body: HiuCreditRequest,
+    admin: SuperAdmin = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Manual HIU top-up. Goes through chatbot_platform's own internal HIU ledger (the atomic
+    conditional-UPDATE + append-only transaction owner — see hiu_ledger.py there) over its
+    loopback-only /internal/hiu/credit endpoint, rather than writing hiu_balances directly here,
+    so every credit still gets a proper audit-trail transaction row on the ledger's own terms."""
+    await _get_org_or_404(org_id, db)
+    if not settings.INTERNAL_BRIDGE_SECRET:
+        raise HTTPException(status_code=503, detail="INTERNAL_BRIDGE_SECRET is not configured")
+
+    reason = f"manual_credit:{admin.email}:{body.reason}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{settings.CHATBOT_PLATFORM_URL}/internal/hiu/credit",
+                json={"org_id": str(org_id), "amount": body.amount, "reason": reason},
+                headers={"X-Internal-Secret": settings.INTERNAL_BRIDGE_SECRET},
+            )
+        resp.raise_for_status()
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"HIU credit failed: {e}")
+
+    await write_audit_log(
+        db, "CREDIT_HIU", "organization", "POST", f"/api/v1/admin/users/{org_id}/hiu/credit",
+        resource_id=str(org_id), new_value={"amount": body.amount, "reason": body.reason},
+    )
+    return await get_org_hiu(org_id, admin, db)

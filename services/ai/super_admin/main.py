@@ -4,11 +4,17 @@ Standalone service; shares chatbot_platform PostgreSQL DB (new tables).
 """
 
 import logging
+import sys
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+
+# Makes `shared.hiu` (billing.py's real HIU pricing table) importable — same convention
+# chatbot_platform's own main.py uses to reach the same services/ai/shared package.
+if "/opt/hiva/services/ai" not in sys.path:
+    sys.path.insert(0, "/opt/hiva/services/ai")
 
 from app.core.config import settings
 from app.core.database import engine

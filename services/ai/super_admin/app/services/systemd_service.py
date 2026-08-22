@@ -32,7 +32,26 @@ KNOWN_SERVICES = {
         "port": None,
         "health_path": None,
     },
+    "hiva-celery-beat": {
+        "display_name": "Celery Beat Scheduler",
+        "port": None,
+        "health_path": None,
+    },
+    "hiva-orchestrator": {
+        "display_name": "Orchestrator (Capability Fabric)",
+        "port": 8793,
+        "health_path": "/health",
+    },
+    "hiva-super-admin": {
+        "display_name": "Super Admin API",
+        "port": 8600,
+        "health_path": "/health",
+    },
 }
+"""Deliberately excludes `hiva-api.service` and `hiva.service` — both also bind port 8000 (the
+same port hiva-main-rag already owns) and are currently failed/stuck-activating legacy units,
+not anything the platform depends on today. Adding them here would just be permanent false-alarm
+noise; flagged to the user instead of silently auto-including or auto-fixing them."""
 
 
 def get_systemd_status(unit_name: str) -> dict:

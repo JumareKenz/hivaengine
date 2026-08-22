@@ -30,6 +30,20 @@ SERVICE_URLS = {
     "hiva-chatbot-platform": settings.CHATBOT_PLATFORM_URL,
     "hiva-voice": settings.VOICE_SERVICE_URL,
     "hiva-celery-worker": None,
+    "hiva-celery-beat": None,
+    "hiva-orchestrator": settings.ORCHESTRATOR_URL,
+    "hiva-super-admin": f"http://localhost:{settings.PORT}",
+}
+
+# hiva-compiler runs in Docker, not systemd — no systemd unit to query, so it gets its own
+# HTTP-only status path (_build_docker_service_status) instead of going through KNOWN_SERVICES.
+DOCKER_SERVICES = {
+    "hiva-compiler": {
+        "display_name": "HIVA Compiler",
+        "port": 8700,
+        "health_path": "/api/health",
+        "url": settings.HIVA_COMPILER_URL,
+    },
 }
 
 
@@ -42,6 +56,26 @@ async def _http_health(url: str | None, path: str | None) -> tuple[bool, int | N
             return resp.status_code < 500, resp.status_code
     except Exception:
         return False, None
+
+
+async def _build_docker_service_status(name: str, meta: dict) -> ServiceStatus:
+    """No systemd unit to query for a Docker-run service — reports HTTP health only,
+    systemd fields left as 'n/a' so the frontend can render this distinctly from a systemd
+    unit that's actually down."""
+    healthy, code = await _http_health(meta["url"], meta.get("health_path"))
+    return ServiceStatus(
+        name=name,
+        display_name=meta["display_name"],
+        port=meta.get("port") or 0,
+        systemd_unit="n/a (docker)",
+        systemd_state="n/a",
+        systemd_sub_state="n/a",
+        http_healthy=healthy,
+        http_status_code=code,
+        memory_mb=None,
+        cpu_percent=None,
+        uptime_seconds=None,
+    )
 
 
 async def _build_service_status(unit: str, meta: dict) -> ServiceStatus:
@@ -66,8 +100,12 @@ async def _build_service_status(unit: str, meta: dict) -> ServiceStatus:
 @router.get("", response_model=ServicesOverview)
 async def list_services(admin: SuperAdmin = Depends(require_super_admin)):
     tasks = [_build_service_status(unit, meta) for unit, meta in KNOWN_SERVICES.items()]
+    tasks += [_build_docker_service_status(name, meta) for name, meta in DOCKER_SERVICES.items()]
     statuses = await asyncio.gather(*tasks)
-    healthy_count = sum(1 for s in statuses if s.systemd_state == "active" and s.http_healthy)
+    healthy_count = sum(
+        1 for s in statuses
+        if s.http_healthy and (s.systemd_state == "active" or s.systemd_state == "n/a")
+    )
     all_healthy = healthy_count == len([s for s in statuses if s.port and s.port > 0])
     return ServicesOverview(
         services=list(statuses),

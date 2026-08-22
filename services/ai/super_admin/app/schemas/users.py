@@ -56,3 +56,24 @@ class OrgActivity(BaseModel):
     conversation_count: int
     message_count: int
     channel_breakdown: dict[str, int]
+
+
+class HiuTransactionOut(BaseModel):
+    id: uuid.UUID
+    delta: int
+    balance_after: int
+    reason: str
+    scope: Optional[str]
+    reference: Optional[str]
+    created_at: datetime
+
+
+class OrgHiuDetail(BaseModel):
+    org_id: uuid.UUID
+    balance: int
+    recent_transactions: list[HiuTransactionOut]
+
+
+class HiuCreditRequest(BaseModel):
+    amount: int = Field(gt=0, le=1_000_000)
+    reason: str = Field(min_length=1, max_length=255)
