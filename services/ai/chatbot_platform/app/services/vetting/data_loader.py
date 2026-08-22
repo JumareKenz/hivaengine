@@ -173,6 +173,7 @@ class VettingDataLoader:
         self,
         claim_id: str,
         connection: Any,  # Database connection from ConnectionManager
+        expected_agency_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Fetch all data needed to vet a claim.
@@ -180,6 +181,14 @@ class VettingDataLoader:
         Args:
             claim_id: Claim identifier
             connection: Database connection (from DynamicConnectionManager)
+            expected_agency_id: the requesting org's Organization.hip_agency_id, when set. The
+                claim lookup below matches purely on claim_id/authorization_code/id, with no
+                agency scoping in the SQL itself — fine for an org with its own dedicated,
+                single-tenant connection (nothing else could match), but a real gap for an org
+                sharing a multi-agency database (e.g. Hayok Medicare): without this check, any
+                org holding a valid vetting-scoped key could vet another agency's claim just by
+                knowing its claim_id. Pass None (the default) only when the org has no
+                hip_agency_id — i.e. its connection is known to be single-tenant.
 
         Returns:
             Dictionary containing:
@@ -191,7 +200,10 @@ class VettingDataLoader:
                 - drugs: Map of drug_code -> drug data
 
         Raises:
-            ClaimNotFoundError: If claim does not exist
+            PlatformError (404): If the claim does not exist, OR exists but belongs to a
+                different agency than expected_agency_id — deliberately the same error and
+                status in both cases, so a caller can't distinguish "no such claim" from
+                "that's someone else's claim" and enumerate valid claim_ids across agencies.
         """
         # Step 1: Fetch claim header
         claim = await self._fetch_one(connection, SQL_FETCH_CLAIM_HEADER, {"claim_id": claim_id})
@@ -202,6 +214,14 @@ class VettingDataLoader:
 
         # Extract agency_id for filtering tariffs and drugs
         agency_id = claim.get("agency_id")
+
+        if expected_agency_id is not None and agency_id != expected_agency_id:
+            from app.core.exceptions import PlatformError
+            logger.warning(
+                f"Claim {claim_id} belongs to agency {agency_id}, "
+                f"not the requesting org's agency {expected_agency_id} — refusing"
+            )
+            raise PlatformError(f"Claim {claim_id} not found", status_code=404)
         if not agency_id:
             logger.warning(f"Claim {claim_id} has no agency_id - tariff/drug lookups may be incorrect")
 

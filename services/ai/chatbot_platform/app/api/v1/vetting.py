@@ -37,11 +37,15 @@ independent of any caller above it."""
 
 async def _resolve_hip_pool(
     org: Organization,
-    org_id: UUID,
     connection_id: Optional[UUID],
     db: AsyncSession,
 ):
-    """Resolve which MySQL pool to vet a claim against.
+    """Resolve which MySQL pool to vet a claim against, for the authenticated `org`.
+
+    Deliberately takes only `org` (never a separately-passed org_id) — connection resolution is
+    authorization-sensitive now that a per-org connection genuinely gates access to different
+    data, so there must be no way to pass a different org_id than the one the caller actually
+    authenticated as.
 
     Tries the org's own registered 'vetting'-purpose connection first (self-service, per-org —
     see app/core/hip_pool_manager.py and alembic/versions/016_add_connection_purpose.py). Falls
@@ -52,7 +56,7 @@ async def _resolve_hip_pool(
     NoVettingConnectionConfigured if neither resolves.
     """
     try:
-        return await get_hip_pool_manager().get_pool_for_org(org_id, db, connection_id)
+        return await get_hip_pool_manager().get_pool_for_org(org.id, db, connection_id)
     except NoVettingConnectionConfigured:
         if org.hip_agency_id is None:
             raise
@@ -97,15 +101,12 @@ async def vet_claim(
         500: Internal server error
     """
     try:
-        # Resolve org_id (use from request if provided, else from API key)
-        org_id = request.org_id or org.id
-
         logger.info(
-            f"Vetting request: claim={request.claim_id}, org={org_id}, "
+            f"Vetting request: claim={request.claim_id}, org={org.id}, "
             f"checks={request.options.checks or 'all'}"
         )
 
-        pool = await _resolve_hip_pool(org, org_id, request.connection_id, db)
+        pool = await _resolve_hip_pool(org, request.connection_id, db)
 
         # Acquire connection from pool (will be auto-released via context manager)
         async with pool.acquire() as connection:
@@ -117,9 +118,10 @@ async def vet_claim(
             result = await asyncio.wait_for(
                 engine.vet_claim(
                     claim_id=request.claim_id,
-                    org_id=org_id,
+                    org_id=reported_org_id,
                     connection=connection,
                     options=request.options.model_dump(),
+                    expected_agency_id=org.hip_agency_id,
                 ),
                 timeout=60.0
             )

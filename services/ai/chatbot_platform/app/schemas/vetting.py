@@ -56,11 +56,6 @@ class VetClaimRequest(BaseModel):
         max_length=100,
     )
 
-    org_id: Optional[UUID] = Field(
-        None,
-        description="Organization ID (optional — inferred from API key if omitted)",
-    )
-
     connection_id: Optional[UUID] = Field(
         None,
         description="Explicit database connection ID (optional — uses primary connection if omitted)",

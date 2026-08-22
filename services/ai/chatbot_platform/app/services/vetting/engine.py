@@ -55,6 +55,7 @@ class VettingEngine:
         org_id: UUID,
         connection: Any,
         options: Optional[Dict] = None,
+        expected_agency_id: Optional[int] = None,
     ) -> Dict:
         """
         Execute complete vetting workflow for a claim.
@@ -64,6 +65,9 @@ class VettingEngine:
             org_id: Organization ID (for logging and tracking)
             connection: Database connection (from DynamicConnectionManager)
             options: Vetting options (checks to run, thresholds, etc.)
+            expected_agency_id: the requesting org's Organization.hip_agency_id, when set —
+                passed straight through to data_loader.load_claim_data(), which is where the
+                actual cross-tenant check lives (see that method's docstring for why).
 
         Returns:
             Complete vetting response dictionary
@@ -83,7 +87,9 @@ class VettingEngine:
         try:
             # Step 1: Load all data
             logger.info(f"[{vetting_id}] Loading claim data")
-            data = await self.data_loader.load_claim_data(claim_id, connection)
+            data = await self.data_loader.load_claim_data(
+                claim_id, connection, expected_agency_id=expected_agency_id
+            )
 
             claim = data["claim"]
             service_lines = data["service_lines"]
