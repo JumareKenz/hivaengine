@@ -118,7 +118,7 @@ async def vet_claim(
             result = await asyncio.wait_for(
                 engine.vet_claim(
                     claim_id=request.claim_id,
-                    org_id=reported_org_id,
+                    org_id=org.id,
                     connection=connection,
                     options=request.options.model_dump(),
                     expected_agency_id=org.hip_agency_id,
