@@ -61,6 +61,15 @@ class SuperAdminSettings(BaseSettings):
     # _require_internal for the security invariants this reuses).
     INTERNAL_BRIDGE_SECRET: Optional[str] = None
 
+    # LibreChat's Mongo (hiva_librechat_mongo) publishes no host port — this reaches it via
+    # its docker bridge IP directly (the host can always route to containers on the same
+    # bridge network without a published port). That IP is stable across container restarts
+    # but would change if the container were ever recreated with a different network/order —
+    # a real but modest fragility, acceptable for a monitoring-only read path wrapped in its
+    # own error handling (see monitoring.py's hiva_ask endpoint).
+    LIBRECHAT_MONGO_URI: str = "mongodb://172.20.0.3:27017"
+    LIBRECHAT_MONGO_DB: str = "librechat"
+
     # Nginx access log path for tailing
     NGINX_ACCESS_LOG: str = "/var/log/nginx/api_hiva_chat_access.log"
 

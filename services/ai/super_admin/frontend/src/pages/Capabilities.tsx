@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
-import type { CapabilityStats, AnswerQualityStats } from '../api/types';
+import type { CapabilityStats, AnswerQualityStats, HivaAskStats } from '../api/types';
 import { Card, PageHeader, Badge, Spinner, ErrorNote, InfoNote } from '../components/ui';
 
 export default function Capabilities() {
@@ -15,6 +15,10 @@ export default function Capabilities() {
   const quality = useQuery({
     queryKey: ['answer-quality', days],
     queryFn: () => api.get<AnswerQualityStats>('/billing/answer-quality', { params: { days } }).then((r) => r.data),
+  });
+  const hivaAsk = useQuery({
+    queryKey: ['hiva-ask-stats', days],
+    queryFn: () => api.get<HivaAskStats>('/monitoring/hiva-ask', { params: { days } }).then((r) => r.data),
   });
 
   return (
@@ -105,6 +109,36 @@ export default function Capabilities() {
           </Card>
         ))}
       </div>
+
+      <Card>
+        <div className="flex items-center justify-between">
+          <h3 className="font-semibold text-slate-900">Hiva Ask (concierge chat)</h3>
+          <Badge tone="neutral">not HIU-metered</Badge>
+        </div>
+        <p className="mt-1 text-xs text-slate-400">
+          Lives in ask.hiva.chat's own datastore (LibreChat's Mongo), not this database — usage isn't part of the HIU ledger above.
+        </p>
+        {hivaAsk.isLoading && <Spinner />}
+        {hivaAsk.data && (
+          <>
+            <div className="mt-3 grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <Stat label="Conversations" value={hivaAsk.data.conversation_count} />
+              <Stat label="Replies sent" value={hivaAsk.data.message_count} />
+              <Stat
+                label="Empty-reply rate"
+                value={hivaAsk.data.empty_response_rate_pct !== null ? `${hivaAsk.data.empty_response_rate_pct}%` : '—'}
+              />
+              <Stat
+                label="Avg reply length"
+                value={hivaAsk.data.avg_response_chars !== null ? `${hivaAsk.data.avg_response_chars.toFixed(0)} chars` : '—'}
+              />
+            </div>
+            <div className="mt-3">
+              <InfoNote message={hivaAsk.data.note} />
+            </div>
+          </>
+        )}
+      </Card>
     </div>
   );
 }

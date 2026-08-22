@@ -110,11 +110,17 @@ async def list_services(admin: SuperAdmin = Depends(require_super_admin)):
     tasks = [_build_service_status(unit, meta) for unit, meta in KNOWN_SERVICES.items()]
     tasks += [_build_docker_service_status(name, meta) for name, meta in DOCKER_SERVICES.items()]
     statuses = await asyncio.gather(*tasks)
-    healthy_count = sum(
-        1 for s in statuses
-        if s.http_healthy and (s.systemd_state == "active" or s.systemd_state == "n/a")
-    )
-    all_healthy = healthy_count == len([s for s in statuses if s.port and s.port > 0])
+    # http_healthy already IS the right single signal per service — a real HTTP check where one
+    # exists, systemd's own active/running state for services with no HTTP surface (celery),
+    # and the Docker health check for hiva-compiler (see _build_service_status /
+    # _build_docker_service_status). Additionally requiring systemd_state == "active" here on
+    # top of that double-counted the same signal and could disagree with it: hiva-main-rag's
+    # systemd unit can show "inactive" while a different unit that also binds port 8000 is
+    # actually the one answering — http_healthy correctly reflects that port 8000 is fine, but
+    # this second check didn't, once making all_healthy=true even with a genuinely down service
+    # elsewhere purely by coincidence of the numbers matching.
+    healthy_count = sum(1 for s in statuses if s.http_healthy)
+    all_healthy = healthy_count == len(statuses)
     return ServicesOverview(
         services=list(statuses),
         all_healthy=all_healthy,

@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
-import type { Paginated, Alert } from '../api/types';
-import { Card, PageHeader, Badge, Button, Spinner, ErrorNote } from '../components/ui';
+import type { Paginated, Alert, HealthCheckResult } from '../api/types';
+import { Card, PageHeader, Badge, Button, Spinner, ErrorNote, InfoNote } from '../components/ui';
 
 export default function Alerts() {
   const [showResolved, setShowResolved] = useState(false);
@@ -21,17 +21,38 @@ export default function Alerts() {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['alerts'] }),
   });
 
+  const healthCheck = useMutation({
+    mutationFn: () => api.post<HealthCheckResult>('/monitoring/health-check').then((r) => r.data),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['alerts'] }),
+  });
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Alerts"
-        description="System health alerts."
+        description="System health alerts — some created manually, others by the health check below."
         action={
-          <Button variant="secondary" onClick={() => setShowResolved((v) => !v)}>
-            {showResolved ? 'Show open' : 'Show resolved'}
-          </Button>
+          <div className="flex gap-2">
+            <Button onClick={() => healthCheck.mutate()} disabled={healthCheck.isPending}>
+              {healthCheck.isPending ? 'Checking…' : 'Run health check'}
+            </Button>
+            <Button variant="secondary" onClick={() => setShowResolved((v) => !v)}>
+              {showResolved ? 'Show open' : 'Show resolved'}
+            </Button>
+          </div>
         }
       />
+
+      {healthCheck.data && (
+        <InfoNote
+          message={
+            healthCheck.data.healthy
+              ? `Health check ran at ${new Date(healthCheck.data.checked_at).toLocaleTimeString()} — no issues found.`
+              : `Health check ran at ${new Date(healthCheck.data.checked_at).toLocaleTimeString()} — ${healthCheck.data.findings.length} condition(s) found (new alerts created below where applicable).`
+          }
+        />
+      )}
+      {healthCheck.isError && <ErrorNote message="Health check failed to run." />}
 
       {alerts.isLoading && <Spinner />}
       {alerts.isError && <ErrorNote message="Failed to load alerts." />}

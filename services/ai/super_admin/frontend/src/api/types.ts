@@ -178,6 +178,30 @@ export interface AnswerQualityStats {
   note: string;
 }
 
+export interface HivaAskStats {
+  period_days: number;
+  conversation_count: number;
+  message_count: number;
+  empty_response_count: number;
+  empty_response_rate_pct: number | null;
+  avg_response_chars: number | null;
+  note: string;
+}
+
+export interface HealthCheckFinding {
+  severity: string;
+  service: string;
+  title: string;
+  message: string;
+  created: boolean;
+}
+
+export interface HealthCheckResult {
+  checked_at: string;
+  findings: HealthCheckFinding[];
+  healthy: boolean;
+}
+
 export interface AuditLogEntry {
   id: string;
   admin_id: string | null;

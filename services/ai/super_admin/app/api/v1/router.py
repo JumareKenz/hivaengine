@@ -10,6 +10,7 @@ from app.api.v1 import (
     billing,
     channels,
     languages,
+    monitoring,
     rag,
     services,
     settings,
@@ -22,6 +23,7 @@ api_router = APIRouter(prefix="/api/v1/admin")
 api_router.include_router(auth.router)
 api_router.include_router(users.router)
 api_router.include_router(billing.router)
+api_router.include_router(monitoring.router)
 api_router.include_router(states.router)
 api_router.include_router(services.router)
 api_router.include_router(rag.router)
