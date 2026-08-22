@@ -66,6 +66,33 @@ class TestQuery:
             answer = await query(messages=[{"role": "user", "content": "hello"}])
         assert "temporarily unavailable" in answer.lower()
 
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_sets_a_token_budget_and_low_reasoning_effort(self):
+        """Regression test for the real production bug this was built to fix: gpt-oss's
+        reasoning tokens share the same completion budget as the final answer, and with no
+        cap at all Groq's default was small enough that reasoning alone sometimes consumed
+        the whole thing — every real Hiva Ask reply came back as an empty string."""
+        route = respx.post("https://api.groq.com/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json={"choices": [{"message": {"content": "Hi there."}}]})
+        )
+        with _patched_settings():
+            await query(messages=[{"role": "user", "content": "hi"}])
+        body = json.loads(route.calls.last.request.content)
+        assert body["max_tokens"] >= 512
+        assert body["reasoning_effort"] == "low"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_empty_content_degrades_to_a_message_instead_of_a_blank_reply(self):
+        respx.post("https://api.groq.com/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json={"choices": [{"message": {"content": ""}}]})
+        )
+        with _patched_settings():
+            answer = await query(messages=[{"role": "user", "content": "hi"}])
+        assert answer != ""
+        assert "rephrasing" in answer.lower()
+
 
 class TestChatCompletionsRouting:
     @respx.mock

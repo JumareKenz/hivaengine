@@ -54,7 +54,21 @@ async def query(*, messages: list[dict]) -> str:
             resp = await client.post(
                 f"{settings.GROQ_BASE_URL}/chat/completions",
                 headers={"Authorization": f"Bearer {settings.GROQ_API_KEY}"},
-                json={"model": settings.GROQ_MODEL, "messages": payload_messages, "stream": False},
+                json={
+                    "model": settings.GROQ_MODEL,
+                    "messages": payload_messages,
+                    "stream": False,
+                    # gpt-oss is a reasoning model: its "reasoning" tokens count against the
+                    # same completion budget as the final answer. With no cap at all, Groq's
+                    # default was small enough that reasoning alone sometimes consumed the whole
+                    # budget, cutting the response off (finish_reason "length") before any answer
+                    # content was emitted — every real reply came back as an empty string.
+                    # reasoning_effort=low keeps this concierge chat's reasoning short (it's meant
+                    # to be quick routing advice, not deep analysis) so max_tokens rarely matters,
+                    # but both are set since either alone can still starve content on its own.
+                    "max_tokens": 1024,
+                    "reasoning_effort": "low",
+                },
             )
     except httpx.RequestError:
         return "Hiva Ask is temporarily unavailable. Please try again shortly."
@@ -63,4 +77,11 @@ async def query(*, messages: list[dict]) -> str:
         return "Hiva Ask is temporarily unavailable. Please try again shortly."
 
     data = resp.json()
-    return data["choices"][0]["message"]["content"]
+    content = data["choices"][0]["message"]["content"]
+    if not content:
+        # Defensive fallback, not the primary fix: a long conversation history could still
+        # starve content of its share of max_tokens even with reasoning_effort=low. An empty
+        # string here renders as a blank bubble in LibreChat with no indication anything went
+        # wrong, which is exactly the failure this whole function exists to avoid.
+        return "Sorry, I couldn't put together an answer that time — could you try rephrasing?"
+    return content
