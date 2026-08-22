@@ -81,7 +81,15 @@ async def _build_docker_service_status(name: str, meta: dict) -> ServiceStatus:
 async def _build_service_status(unit: str, meta: dict) -> ServiceStatus:
     sd = get_systemd_status(unit)
     url = SERVICE_URLS.get(unit)
-    healthy, code = await _http_health(url, meta.get("health_path"))
+    health_path = meta.get("health_path")
+    if health_path is None:
+        # No HTTP surface to probe (e.g. celery workers) — systemd's own active/running state
+        # is the only signal available, so that's what "healthy" means here. Falling through to
+        # _http_health would always report unhealthy (no url/path to hit), permanently showing
+        # a false "Down" on every otherwise-fine background worker.
+        healthy, code = sd["active_state"] == "active", None
+    else:
+        healthy, code = await _http_health(url, health_path)
     return ServiceStatus(
         name=unit,
         display_name=meta["display_name"],

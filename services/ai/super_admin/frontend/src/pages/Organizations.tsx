@@ -3,7 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
 import type { Paginated, Organization } from '../api/types';
-import { Card, Table, Badge, Button, Spinner, ErrorNote } from '../components/ui';
+import { Card, PageHeader, Table, Badge, Button, Spinner, ErrorNote } from '../components/ui';
 
 export default function Organizations() {
   const [search, setSearch] = useState('');
@@ -30,13 +30,11 @@ export default function Organizations() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold text-slate-900">Organizations</h1>
-          <p className="text-sm text-slate-500">Health agencies registered on the platform.</p>
-        </div>
-        <Button onClick={() => setShowCreate((v) => !v)}>{showCreate ? 'Cancel' : 'New organization'}</Button>
-      </div>
+      <PageHeader
+        title="Organizations"
+        description="Health agencies registered on the platform."
+        action={<Button onClick={() => setShowCreate((v) => !v)}>{showCreate ? 'Cancel' : 'New organization'}</Button>}
+      />
 
       {showCreate && <CreateOrgForm onSubmit={(body) => createOrg.mutate(body)} pending={createOrg.isPending} />}
       {createOrg.isError && <ErrorNote message="Failed to create organization." />}

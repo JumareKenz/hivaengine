@@ -3,7 +3,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
 import type { BillingOverview, OrgBillingRow, PlatformSetting } from '../api/types';
-import { Card, StatCard, Table, Bar, Button, Spinner, ErrorNote } from '../components/ui';
+import { DollarSign, Zap, TrendingUp, TrendingDown } from 'lucide-react';
+import { Card, PageHeader, StatCard, Table, Bar, Button, Spinner, ErrorNote, InfoNote } from '../components/ui';
 
 const COST_SETTING_KEY = 'billing.estimated_cost_per_hiu';
 
@@ -43,34 +44,43 @@ export default function Billing() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold text-slate-900">Billing &amp; Margin</h1>
-          <p className="text-sm text-slate-500">
-            Revenue is real (paid HIU top-ups only). Cost/margin are estimates — no infra-cost ledger exists yet.
-          </p>
-        </div>
-        <select value={days} onChange={(e) => setDays(Number(e.target.value))} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
-          <option value={7}>Last 7 days</option>
-          <option value={30}>Last 30 days</option>
-          <option value={90}>Last 90 days</option>
-        </select>
-      </div>
+      <PageHeader
+        title="Billing & Margin"
+        description="Revenue is real (paid HIU top-ups only). Cost/margin are estimates — no infra-cost ledger exists yet."
+        action={
+          <select value={days} onChange={(e) => setDays(Number(e.target.value))} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+            <option value={7}>Last 7 days</option>
+            <option value={30}>Last 30 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+        }
+      />
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <StatCard label="Real revenue" value={`$${b.revenue_usd.toFixed(2)}`} sub={`${b.hius_sold.toLocaleString()} HIU sold`} />
-        <StatCard label="HIU consumed" value={b.hius_consumed.toLocaleString()} />
-        <StatCard label="Estimated cost" value={`$${b.estimated_cost_usd.toFixed(2)}`} sub={`@ $${b.estimated_cost_per_hiu}/HIU`} />
+        <StatCard
+          label="Real revenue"
+          value={`$${b.revenue_usd.toFixed(2)}`}
+          sub={`${b.hius_sold.toLocaleString()} HIU sold`}
+          icon={<DollarSign className="size-4" />}
+        />
+        <StatCard label="HIU consumed" value={b.hius_consumed.toLocaleString()} icon={<Zap className="size-4" />} />
+        <StatCard
+          label="Estimated cost"
+          value={`$${b.estimated_cost_usd.toFixed(2)}`}
+          sub={`@ $${b.estimated_cost_per_hiu}/HIU`}
+          icon={<TrendingDown className="size-4" />}
+        />
         <StatCard
           label="Estimated margin"
           value={`$${b.estimated_margin_usd.toFixed(2)}`}
           tone={b.estimated_margin_usd >= 0 ? 'good' : 'bad'}
           sub={b.estimated_margin_pct !== null ? `${b.estimated_margin_pct}%` : 'no revenue in period'}
+          icon={<TrendingUp className="size-4" />}
         />
       </div>
 
       {b.revenue_usd === 0 && (
-        <ErrorNote message="No real paid HIU top-ups recorded in this period yet (Paystack/Stripe topups are the only revenue counted) — margin is entirely negative until paid top-ups start flowing." />
+        <InfoNote message="No real paid HIU top-ups recorded in this period yet (Paystack/Stripe topups are the only revenue counted) — margin is entirely negative until paid top-ups start flowing." />
       )}
 
       <Card>

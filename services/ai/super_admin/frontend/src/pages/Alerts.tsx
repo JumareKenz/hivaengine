@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { Paginated, Alert } from '../api/types';
-import { Card, Badge, Button, Spinner, ErrorNote } from '../components/ui';
+import { Card, PageHeader, Badge, Button, Spinner, ErrorNote } from '../components/ui';
 
 export default function Alerts() {
   const [showResolved, setShowResolved] = useState(false);
@@ -23,21 +23,21 @@ export default function Alerts() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold text-slate-900">Alerts</h1>
-          <p className="text-sm text-slate-500">System health alerts.</p>
-        </div>
-        <Button variant="secondary" onClick={() => setShowResolved((v) => !v)}>
-          {showResolved ? 'Show open' : 'Show resolved'}
-        </Button>
-      </div>
+      <PageHeader
+        title="Alerts"
+        description="System health alerts."
+        action={
+          <Button variant="secondary" onClick={() => setShowResolved((v) => !v)}>
+            {showResolved ? 'Show open' : 'Show resolved'}
+          </Button>
+        }
+      />
 
       {alerts.isLoading && <Spinner />}
       {alerts.isError && <ErrorNote message="Failed to load alerts." />}
       {alerts.data && alerts.data.items.length === 0 && (
         <Card>
-          <p className="text-sm text-slate-500">{showResolved ? 'No resolved alerts.' : 'No open alerts. 🎉'}</p>
+          <p className="text-sm text-slate-500">{showResolved ? 'No resolved alerts.' : 'No open alerts.'}</p>
         </Card>
       )}
 

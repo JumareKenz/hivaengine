@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { DailyStats, TopQuery, ResponseTimeStats, StateAnalytics } from '../api/types';
-import { Card, Bar, Table, Spinner, ErrorNote } from '../components/ui';
+import { Card, PageHeader, Bar, Table, Spinner, ErrorNote } from '../components/ui';
 
 export default function Analytics() {
   const [days, setDays] = useState(30);
@@ -29,21 +29,21 @@ export default function Analytics() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold text-slate-900">Analytics</h1>
-          <p className="text-sm text-slate-500">Real usage across every registered chatbot.</p>
-        </div>
-        <select
-          value={days}
-          onChange={(e) => setDays(Number(e.target.value))}
-          className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-        >
-          <option value={7}>Last 7 days</option>
-          <option value={30}>Last 30 days</option>
-          <option value={90}>Last 90 days</option>
-        </select>
-      </div>
+      <PageHeader
+        title="Analytics"
+        description="Real usage across every registered chatbot."
+        action={
+          <select
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value))}
+            className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+          >
+            <option value={7}>Last 7 days</option>
+            <option value={30}>Last 30 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+        }
+      />
 
       <Card>
         <h2 className="mb-3 font-medium text-slate-800">Conversations by day</h2>

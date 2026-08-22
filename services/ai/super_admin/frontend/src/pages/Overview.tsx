@@ -1,8 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
+import { Building2, Bot, MessagesSquare, Mail, DollarSign, TrendingUp, Zap } from 'lucide-react';
 import { api } from '../api/client';
 import type { OverviewStats, ServicesOverview, BillingOverview } from '../api/types';
-import { Card, StatCard, Badge, Spinner, ErrorNote } from '../components/ui';
+import { Card, PageHeader, StatCard, Badge, Spinner, ErrorNote } from '../components/ui';
 
 export default function Overview() {
   const stats = useQuery({
@@ -29,12 +30,9 @@ export default function Overview() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold text-slate-900">Platform Overview</h1>
-        <p className="text-sm text-slate-500">Last 30 days, refreshed live from production data.</p>
-      </div>
+      <PageHeader title="Platform Overview" description="Last 30 days, refreshed live from production data." />
 
-      <Card className={svc.all_healthy ? 'border-emerald-200 bg-emerald-50' : 'border-amber-200 bg-amber-50'}>
+      <Card className={svc.all_healthy ? 'border-brand-200 bg-brand-50' : 'border-amber-200 bg-amber-50'}>
         <div className="flex items-center justify-between">
           <div>
             <div className="font-medium text-slate-800">
@@ -51,21 +49,32 @@ export default function Overview() {
       </Card>
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <StatCard label="Organizations" value={s.total_organizations} sub={`${s.active_organizations} active`} />
-        <StatCard label="Chatbots" value={s.total_chatbots} sub={`${s.active_chatbots} active`} />
-        <StatCard label="Conversations (30d)" value={s.total_conversations.toLocaleString()} />
-        <StatCard label="Messages (30d)" value={s.total_messages.toLocaleString()} />
+        <StatCard label="Organizations" value={s.total_organizations} sub={`${s.active_organizations} active`} icon={<Building2 className="size-4" />} />
+        <StatCard label="Chatbots" value={s.total_chatbots} sub={`${s.active_chatbots} active`} icon={<Bot className="size-4" />} />
+        <StatCard label="Conversations (30d)" value={s.total_conversations.toLocaleString()} icon={<MessagesSquare className="size-4" />} />
+        <StatCard label="Messages (30d)" value={s.total_messages.toLocaleString()} icon={<Mail className="size-4" />} />
       </div>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <StatCard label="Revenue (30d, real)" value={`$${b.revenue_usd.toFixed(2)}`} sub={`${b.hius_sold.toLocaleString()} HIU sold`} />
+        <StatCard
+          label="Revenue (30d, real)"
+          value={`$${b.revenue_usd.toFixed(2)}`}
+          sub={`${b.hius_sold.toLocaleString()} HIU sold`}
+          icon={<DollarSign className="size-4" />}
+        />
         <StatCard
           label="Estimated margin (30d)"
           value={`$${b.estimated_margin_usd.toFixed(2)}`}
           tone={b.estimated_margin_usd >= 0 ? 'good' : 'bad'}
           sub={b.estimated_margin_pct !== null ? `${b.estimated_margin_pct}% margin (estimated)` : 'no revenue yet'}
+          icon={<TrendingUp className="size-4" />}
         />
-        <StatCard label="HIU consumed (30d)" value={b.hius_consumed.toLocaleString()} sub={`est. cost $${b.estimated_cost_usd.toFixed(2)}`} />
+        <StatCard
+          label="HIU consumed (30d)"
+          value={b.hius_consumed.toLocaleString()}
+          sub={`est. cost $${b.estimated_cost_usd.toFixed(2)}`}
+          icon={<Zap className="size-4" />}
+        />
       </div>
 
       <Card>

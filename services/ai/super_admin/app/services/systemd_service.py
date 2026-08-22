@@ -54,6 +54,16 @@ not anything the platform depends on today. Adding them here would just be perma
 noise; flagged to the user instead of silently auto-including or auto-fixing them."""
 
 
+def _parse_int(value: str | None) -> int:
+    """systemd reports '[not set]' for accounting properties the unit doesn't enable
+    (MemoryAccounting=no, etc.) — that's a normal, expected value, not a parse failure, so it
+    must not blow up the whole status parse and hide ActiveState/SubState that DID parse fine."""
+    try:
+        return int(value or 0)
+    except ValueError:
+        return 0
+
+
 def get_systemd_status(unit_name: str) -> dict:
     """Return parsed systemd status for a unit."""
     try:
@@ -68,10 +78,10 @@ def get_systemd_status(unit_name: str) -> dict:
                 k, _, v = line.partition("=")
                 props[k] = v
 
-        memory_bytes = int(props.get("MemoryCurrent", 0) or 0)
+        memory_bytes = _parse_int(props.get("MemoryCurrent"))
         memory_mb = memory_bytes / 1024 / 1024 if memory_bytes > 0 else None
 
-        uptime_ns = int(props.get("CPUUsageNSec", 0) or 0)
+        uptime_ns = _parse_int(props.get("CPUUsageNSec"))
         uptime_s = uptime_ns // 1_000_000_000 if uptime_ns > 0 else None
 
         return {

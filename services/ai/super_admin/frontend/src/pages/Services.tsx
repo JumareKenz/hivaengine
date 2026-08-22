@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { ServicesOverview } from '../api/types';
-import { Card, Badge, Button, Spinner, ErrorNote } from '../components/ui';
+import { Card, PageHeader, Badge, Button, Spinner, ErrorNote } from '../components/ui';
 
 export default function Services() {
   const queryClient = useQueryClient();
@@ -28,12 +28,10 @@ export default function Services() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold text-slate-900">Services</h1>
-        <p className="text-sm text-slate-500">
-          {services.data.healthy_count} / {services.data.total_count} healthy · auto-refreshes every 20s
-        </p>
-      </div>
+      <PageHeader
+        title="Services"
+        description={`${services.data.healthy_count} / ${services.data.total_count} healthy · auto-refreshes every 20s`}
+      />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {services.data.services.map((svc) => {
@@ -53,7 +51,10 @@ export default function Services() {
 
               <dl className="mt-3 space-y-1 text-xs text-slate-500">
                 <Row label="systemd" value={isDocker ? 'docker container' : `${svc.systemd_state} / ${svc.systemd_sub_state}`} />
-                <Row label="HTTP status" value={svc.http_status_code ? String(svc.http_status_code) : 'unreachable'} />
+                {svc.port > 0 && (
+                  <Row label="HTTP status" value={svc.http_status_code ? String(svc.http_status_code) : 'unreachable'} />
+                )}
+                {svc.port === 0 && <Row label="Health signal" value="systemd state only (no HTTP endpoint)" />}
                 {svc.memory_mb !== null && <Row label="Memory" value={`${svc.memory_mb.toFixed(1)} MB`} />}
                 {svc.uptime_seconds !== null && <Row label="Uptime" value={formatUptime(svc.uptime_seconds)} />}
               </dl>

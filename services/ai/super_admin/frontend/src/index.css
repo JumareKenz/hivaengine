@@ -4,4 +4,5 @@
 
 body {
   @apply bg-slate-50 text-slate-900;
+  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
 }

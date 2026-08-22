@@ -2,12 +2,19 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { PlatformSetting } from '../api/types';
-import { Card, Table, Button, Spinner, ErrorNote } from '../components/ui';
+import { Card, PageHeader, Button, Spinner, ErrorNote } from '../components/ui';
 
 interface SettingsListResponse {
   settings: PlatformSetting[];
   total: number;
 }
+
+const GROUP_LABELS: Record<string, string> = {
+  billing: 'Billing',
+  llm: 'Language models',
+  rag: 'Retrieval (RAG)',
+  platform: 'Platform',
+};
 
 export default function Settings() {
   const queryClient = useQueryClient();
@@ -27,54 +34,45 @@ export default function Settings() {
   if (settings.isLoading) return <Spinner />;
   if (settings.isError || !settings.data) return <ErrorNote message="Failed to load settings." />;
 
+  const groups = new Map<string, PlatformSetting[]>();
+  for (const s of settings.data.settings) {
+    const group = s.key.split('.')[0] ?? 'other';
+    groups.set(group, [...(groups.get(group) ?? []), s]);
+  }
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold text-slate-900">Platform Settings</h1>
-        <p className="text-sm text-slate-500">Global configuration, applied live.</p>
-      </div>
+      <PageHeader title="Platform Settings" description="Global configuration, applied live." />
 
-      <Card>
-        <Table>
-          <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-            <tr>
-              <th className="px-4 py-2">Key</th>
-              <th className="px-4 py-2">Value</th>
-              <th className="px-4 py-2">Description</th>
-              <th className="px-4 py-2" />
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {settings.data.settings.map((s) => {
+      {[...groups.entries()].map(([group, items]) => (
+        <Card key={group}>
+          <h2 className="mb-4 font-medium text-slate-800">{GROUP_LABELS[group] ?? group}</h2>
+          <div className="divide-y divide-slate-100">
+            {items.map((s) => {
               const draft = drafts[s.key] ?? s.value;
               const dirty = draft !== s.value;
               return (
-                <tr key={s.id}>
-                  <td className="px-4 py-2 font-mono text-xs text-slate-700">{s.key}</td>
-                  <td className="px-4 py-2">
-                    <input
-                      value={draft}
-                      onChange={(e) => setDrafts((d) => ({ ...d, [s.key]: e.target.value }))}
-                      className="w-40 rounded-lg border border-slate-300 px-2 py-1 text-sm"
-                    />
-                  </td>
-                  <td className="max-w-sm px-4 py-2 text-xs text-slate-500">{s.description}</td>
-                  <td className="px-4 py-2">
-                    {dirty && (
-                      <Button
-                        onClick={() => save.mutate({ key: s.key, value: draft, valueType: s.value_type })}
-                        disabled={save.isPending}
-                      >
-                        Save
-                      </Button>
-                    )}
-                  </td>
-                </tr>
+                <div key={s.id} className="flex flex-wrap items-center gap-3 py-3">
+                  <div className="min-w-[220px] flex-1">
+                    <div className="font-mono text-xs text-slate-700">{s.key}</div>
+                    {s.description && <div className="mt-0.5 text-xs text-slate-400">{s.description}</div>}
+                  </div>
+                  <input
+                    value={draft}
+                    onChange={(e) => setDrafts((d) => ({ ...d, [s.key]: e.target.value }))}
+                    className="w-48 rounded-lg border border-slate-300 px-2 py-1.5 text-sm"
+                  />
+                  {dirty && (
+                    <Button onClick={() => save.mutate({ key: s.key, value: draft, valueType: s.value_type })} disabled={save.isPending}>
+                      Save
+                    </Button>
+                  )}
+                </div>
               );
             })}
-          </tbody>
-        </Table>
-      </Card>
+          </div>
+        </Card>
+      ))}
     </div>
   );
 }
