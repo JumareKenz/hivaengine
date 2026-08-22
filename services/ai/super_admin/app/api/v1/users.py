@@ -5,6 +5,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import bcrypt
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import desc, func, select, update
@@ -166,6 +167,16 @@ async def create_organization(
     admin: SuperAdmin = Depends(require_super_admin),
     db: AsyncSession = Depends(get_db),
 ):
+    """Creates the Organization row AND its first org_admin User (agency.py's own
+    `POST /agency/auth/signup` does the same two-row insert for self-service signups) —
+    without the User row an org created here would have a password nowhere to check it
+    against and could never actually log into the agency portal."""
+    existing_user = await db.execute(
+        text("SELECT id FROM users WHERE email = :email").bindparams(email=body.contact_email)
+    )
+    if existing_user.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="A user with this email already exists")
+
     org_id = str(uuid.uuid4())
     slug = body.name.lower().replace(" ", "-")[:100]
     now = datetime.now(timezone.utc)
@@ -173,17 +184,30 @@ async def create_organization(
         text(
             "INSERT INTO organizations (id, name, slug, state_code, contact_email, "
             "max_chatbots, is_active, org_role, created_at, updated_at) "
-            "VALUES (:id, :name, :slug, :state_code, :contact_email, "
+            "VALUES (CAST(:id AS uuid), :name, :slug, '', :contact_email, "
             ":max_chatbots, true, 'org_admin', :now, :now)"
         ).bindparams(
-            id=org_id, name=body.name, slug=slug, state_code=body.state_code,
+            id=org_id, name=body.name, slug=slug,
             contact_email=body.contact_email, max_chatbots=body.max_chatbots, now=now,
+        )
+    )
+    await db.execute(
+        text(
+            "INSERT INTO users (id, org_id, email, display_name, password_hash, role, "
+            "is_active, accepted_at, created_at, updated_at) "
+            "VALUES (CAST(:id AS uuid), CAST(:org_id AS uuid), :email, :display_name, "
+            ":password_hash, 'org_admin', true, :now, :now, :now)"
+        ).bindparams(
+            id=str(uuid.uuid4()), org_id=org_id, email=body.contact_email,
+            display_name=body.name,
+            password_hash=bcrypt.hashpw(body.password.encode(), bcrypt.gensalt()).decode(),
+            now=now,
         )
     )
     await db.commit()
     await write_audit_log(
         db, "CREATE_ORG", "organization", "POST", "/api/v1/admin/users",
-        new_value={"name": body.name, "state_code": body.state_code},
+        new_value={"name": body.name, "contact_email": body.contact_email},
     )
     row = await _get_org_or_404(uuid.UUID(org_id), db)
     return _row_to_org_response(row)
@@ -270,8 +294,8 @@ async def reset_api_key(
     await db.execute(
         text(
             "INSERT INTO api_keys (id, organization_id, key_hash, key_prefix, label, "
-            "is_active, created_at) VALUES (:id, :org_id, :key_hash, :prefix, 'admin-reset', "
-            "true, :now)"
+            "is_active, created_at) VALUES (CAST(:id AS uuid), CAST(:org_id AS uuid), :key_hash, "
+            ":prefix, 'admin-reset', true, :now)"
         ).bindparams(id=key_id, org_id=str(org_id), key_hash=key_hash, prefix=prefix, now=now)
     )
     await db.commit()

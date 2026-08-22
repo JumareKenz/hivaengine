@@ -20,7 +20,7 @@ export default function Organizations() {
   });
 
   const createOrg = useMutation({
-    mutationFn: (body: { name: string; state_code: string; contact_email: string; max_chatbots: number }) =>
+    mutationFn: (body: { name: string; contact_email: string; password: string; max_chatbots: number }) =>
       api.post('/users', body),
     onSuccess: () => {
       setShowCreate(false);
@@ -107,12 +107,12 @@ function CreateOrgForm({
   onSubmit,
   pending,
 }: {
-  onSubmit: (body: { name: string; state_code: string; contact_email: string; max_chatbots: number }) => void;
+  onSubmit: (body: { name: string; contact_email: string; password: string; max_chatbots: number }) => void;
   pending: boolean;
 }) {
   const [name, setName] = useState('');
-  const [stateCode, setStateCode] = useState('');
   const [contactEmail, setContactEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [maxChatbots, setMaxChatbots] = useState(5);
 
   return (
@@ -120,7 +120,7 @@ function CreateOrgForm({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          onSubmit({ name, state_code: stateCode, contact_email: contactEmail, max_chatbots: maxChatbots });
+          onSubmit({ name, contact_email: contactEmail, password, max_chatbots: maxChatbots });
         }}
         className="grid grid-cols-1 gap-3 sm:grid-cols-4"
       >
@@ -133,17 +133,19 @@ function CreateOrgForm({
         />
         <input
           required
-          placeholder="State code (e.g. NG-LA)"
-          value={stateCode}
-          onChange={(e) => setStateCode(e.target.value)}
+          type="email"
+          placeholder="Contact email (also the login)"
+          value={contactEmail}
+          onChange={(e) => setContactEmail(e.target.value)}
           className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
         />
         <input
           required
-          type="email"
-          placeholder="Contact email"
-          value={contactEmail}
-          onChange={(e) => setContactEmail(e.target.value)}
+          type="password"
+          minLength={8}
+          placeholder="Login password (min 8 chars)"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
           className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
         />
         <input

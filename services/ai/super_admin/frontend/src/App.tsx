@@ -9,6 +9,7 @@ import Organizations from './pages/Organizations';
 import OrganizationDetail from './pages/OrganizationDetail';
 import Services from './pages/Services';
 import Analytics from './pages/Analytics';
+import Capabilities from './pages/Capabilities';
 import Billing from './pages/Billing';
 import AuditLog from './pages/AuditLog';
 import Alerts from './pages/Alerts';
@@ -38,6 +39,7 @@ export default function App() {
         <Route path="organizations/:orgId" element={<OrganizationDetail />} />
         <Route path="services" element={<Services />} />
         <Route path="analytics" element={<Analytics />} />
+        <Route path="capabilities" element={<Capabilities />} />
         <Route path="billing" element={<Billing />} />
         <Route path="audit" element={<AuditLog />} />
         <Route path="alerts" element={<Alerts />} />

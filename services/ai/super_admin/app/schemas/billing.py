@@ -26,3 +26,30 @@ class OrgBillingRow(BaseModel):
     estimated_cost_usd: float
     estimated_margin_usd: float
     current_balance: int
+
+
+class CapabilityOrgUsage(BaseModel):
+    org_id: str
+    org_name: str
+    hius_consumed: int
+    estimated_spend_usd: float
+
+
+class CapabilityStats(BaseModel):
+    scope: str
+    display_name: str
+    hius_consumed: int
+    estimated_spend_usd: float
+    distinct_orgs: int
+    top_orgs: list[CapabilityOrgUsage]
+
+
+class AnswerQualityStats(BaseModel):
+    scored_message_count: int
+    total_message_count: int
+    avg_confidence_score: Optional[float]
+    grounded_message_count: int
+    grounded_pct: Optional[float]
+    satisfaction_ratings_collected: int
+    avg_satisfaction_rating: Optional[float]
+    note: str

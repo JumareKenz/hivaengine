@@ -8,8 +8,8 @@ from pydantic import BaseModel, EmailStr, Field
 
 class OrgCreate(BaseModel):
     name: str = Field(min_length=2, max_length=255)
-    state_code: str = Field(max_length=20)
     contact_email: EmailStr
+    password: str = Field(min_length=8, max_length=255)
     max_chatbots: int = Field(default=5, ge=1, le=50)
     plan_tier: Optional[str] = None
 

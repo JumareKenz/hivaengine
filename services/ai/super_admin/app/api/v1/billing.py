@@ -22,11 +22,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_super_admin
 from app.models.super_admin import SuperAdmin
-from app.schemas.billing import BillingOverview, OrgBillingRow
+from app.schemas.billing import (
+    AnswerQualityStats,
+    BillingOverview,
+    CapabilityOrgUsage,
+    CapabilityStats,
+    OrgBillingRow,
+)
 
 router = APIRouter(prefix="/billing", tags=["billing"])
 
 PAID_REASONS = ("paystack_topup", "stripe_topup")
+
+# The 5 real metered scopes today (shared/hiu/costs.py's HIU_COSTS keys) mapped to the product
+# names used elsewhere in this codebase/docs (REAL-DATA-VERIFICATION-2026-08.md) — "capability"
+# in the sense the user asked for ("HivaLink, Hivadox etc"), not the 13-category HIU_ACTIONS
+# reference table, since only these 5 are actually wired into metering.
+CAPABILITY_NAMES = {
+    "hivalink": "HivaLink",
+    "dhis2": "DHIS2 Intelligence",
+    "documents": "Hivadox",
+    "vetting": "HivaTrace",
+    "chatbots": "Hiva Assistant",
+}
 
 
 async def _get_cost_per_hiu(db: AsyncSession) -> float:
@@ -153,3 +171,112 @@ async def billing_by_org(
             current_balance=balance_row.scalar() or 0,
         ))
     return sorted(result, key=lambda r: r.revenue_usd, reverse=True)
+
+
+@router.get("/by-capability", response_model=list[CapabilityStats])
+async def billing_by_capability(
+    days: int = Query(30, ge=1, le=365),
+    top_n: int = Query(5, ge=1, le=20),
+    admin: SuperAdmin = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Usage/spend broken down per product capability — 'who's using HivaLink vs Hivadox vs
+    HivaTrace and how much are they spending' (each org's own top-line billing figures already
+    exist in /billing/by-org; this slices the same real hiu_transactions ledger by scope
+    instead of by org)."""
+    s = _since(days)
+    cost_per_hiu = await _get_cost_per_hiu(db)
+
+    rows = await db.execute(
+        text(
+            "SELECT t.scope, t.org_id, o.name as org_name, SUM(-t.delta) as consumed "
+            "FROM hiu_transactions t "
+            "LEFT JOIN organizations o ON o.id::text = t.org_id "
+            "WHERE t.delta < 0 AND t.created_at >= :s "
+            "GROUP BY t.scope, t.org_id, o.name"
+        ).bindparams(s=s)
+    )
+
+    by_scope: dict[str, list[dict]] = {}
+    for r in rows.mappings().all():
+        scope = r["scope"] or "unknown"
+        by_scope.setdefault(scope, []).append(
+            {"org_id": r["org_id"], "org_name": r["org_name"] or "(unknown org)", "consumed": int(r["consumed"] or 0)}
+        )
+
+    result = []
+    for scope, display_name in CAPABILITY_NAMES.items():
+        org_rows = sorted(by_scope.get(scope, []), key=lambda x: x["consumed"], reverse=True)
+        total_consumed = sum(x["consumed"] for x in org_rows)
+        result.append(CapabilityStats(
+            scope=scope,
+            display_name=display_name,
+            hius_consumed=total_consumed,
+            estimated_spend_usd=round(total_consumed * cost_per_hiu, 2),
+            distinct_orgs=len(org_rows),
+            top_orgs=[
+                CapabilityOrgUsage(
+                    org_id=x["org_id"], org_name=x["org_name"], hius_consumed=x["consumed"],
+                    estimated_spend_usd=round(x["consumed"] * cost_per_hiu, 2),
+                )
+                for x in org_rows[:top_n]
+            ],
+        ))
+    return sorted(result, key=lambda r: r.hius_consumed, reverse=True)
+
+
+@router.get("/answer-quality", response_model=AnswerQualityStats)
+async def answer_quality(
+    days: int = Query(30, ge=1, le=365),
+    admin: SuperAdmin = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Whether Hiva is 'giving the right answer' — the only real, already-collected signal for
+    this is `messages.confidence_score` (this service's own RAG retrieval confidence) and
+    `conversations.satisfaction_rating` (explicit user feedback, if ever submitted). Both are
+    scoped to chatbot_platform's own conversations (Hiva Assistant + Hivadox document Q&A) —
+    HivaLink and DHIS2 Intelligence run through admin_chat's separate `hiva_db` database, whose
+    conversation-quality data isn't reachable from here yet, so this deliberately does not
+    fabricate a number for those two."""
+    s = _since(days)
+
+    msg_row = await db.execute(
+        text(
+            "SELECT COUNT(*) as total, "
+            "COUNT(confidence_score) as scored, "
+            "AVG(confidence_score) as avg_conf, "
+            "COUNT(*) FILTER (WHERE is_grounded IS NOT NULL) as grounded_scored, "
+            "COUNT(*) FILTER (WHERE is_grounded) as grounded_true "
+            "FROM messages WHERE role = 'assistant' AND created_at >= :s"
+        ).bindparams(s=s)
+    )
+    m = msg_row.mappings().first()
+
+    sat_row = await db.execute(
+        text(
+            "SELECT COUNT(*) as rated, AVG(satisfaction_rating) as avg_sat "
+            "FROM conversations WHERE satisfaction_rating IS NOT NULL AND created_at >= :s"
+        ).bindparams(s=s)
+    )
+    sat = sat_row.mappings().first()
+    sat_count = int(sat["rated"] or 0) if sat else 0
+
+    grounded_scored = int(m["grounded_scored"] or 0)
+    note = (
+        "Reflects Hiva Assistant / Hivadox RAG confidence only (chatbot_platform's own data). "
+        "HivaLink and DHIS2 Intelligence conversation quality lives in admin_chat's separate "
+        "database and isn't wired into this dashboard yet."
+    )
+    if not sat_count:
+        note += " No user satisfaction ratings have been collected yet — that feature exists but isn't in use."
+
+    return AnswerQualityStats(
+        scored_message_count=int(m["scored"] or 0),
+        total_message_count=int(m["total"] or 0),
+        avg_confidence_score=round(float(m["avg_conf"]), 3) if m["avg_conf"] is not None else None,
+        grounded_message_count=int(m["grounded_true"] or 0),
+        grounded_pct=round(int(m["grounded_true"] or 0) / grounded_scored * 100, 1) if grounded_scored else None,
+        satisfaction_ratings_collected=sat_count,
+        avg_satisfaction_rating=round(float(sat["avg_sat"]), 2) if sat and sat["avg_sat"] is not None else None,
+        note=note,
+    )

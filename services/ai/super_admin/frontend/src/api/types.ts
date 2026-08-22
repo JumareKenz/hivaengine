@@ -151,6 +151,33 @@ export interface OrgBillingRow {
   current_balance: number;
 }
 
+export interface CapabilityOrgUsage {
+  org_id: string;
+  org_name: string;
+  hius_consumed: number;
+  estimated_spend_usd: number;
+}
+
+export interface CapabilityStats {
+  scope: string;
+  display_name: string;
+  hius_consumed: number;
+  estimated_spend_usd: number;
+  distinct_orgs: number;
+  top_orgs: CapabilityOrgUsage[];
+}
+
+export interface AnswerQualityStats {
+  scored_message_count: number;
+  total_message_count: number;
+  avg_confidence_score: number | null;
+  grounded_message_count: number;
+  grounded_pct: number | null;
+  satisfaction_ratings_collected: number;
+  avg_satisfaction_rating: number | null;
+  note: string;
+}
+
 export interface AuditLogEntry {
   id: string;
   admin_id: string | null;

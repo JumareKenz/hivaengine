@@ -102,8 +102,7 @@ async def daily_stats(
     rows = await db.execute(
         text(
             "SELECT DATE(created_at) as date, channel, "
-            "COUNT(*) as conv_count, SUM(message_count) as msg_count, "
-            "AVG(NULL) as avg_rt "
+            "COUNT(*) as conv_count, SUM(message_count) as msg_count "
             "FROM conversations WHERE created_at >= :s "
             "GROUP BY DATE(created_at), channel ORDER BY date DESC"
         ).bindparams(s=s)
