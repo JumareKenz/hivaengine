@@ -22,6 +22,21 @@ class Settings(BaseSettings):
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
 
+    # Self-service "Connect your HIVA product" flow (app/setup/) — the only code in this
+    # service that holds these two admin-level secrets, and only ever uses them after a
+    # verified email (see app/setup/otp.py). Must match the real values in admin_chat's and
+    # chatbot_platform's own .env files.
+    PLATFORM_MASTER_KEY: str = ""
+    PLATFORM_ADMIN_KEY: str = ""
+    INTERNAL_BRIDGE_SECRET: str = ""
+    SETUP_TOKEN_SECRET: str = ""
+    SETUP_STARTER_HIU: int = 50
+
+    # Resend — same account/pattern as chatbot_platform's app/services/email_service.py,
+    # just needs its own key here since this service has no email capability of its own yet.
+    RESEND_API_KEY: str = ""
+    RESEND_FROM_EMAIL: str = "hello@hiva.chat"
+
     class Config:
         env_file = ".env"
 

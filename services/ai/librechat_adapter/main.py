@@ -38,10 +38,12 @@ from app.schemas import (
     ModelCard,
     ModelList,
 )
+from app.setup.router import router as setup_router
 
 logger = logging.getLogger("hiva.librechat_adapter")
 
 app = FastAPI(title="HIVA LibreChat Adapter")
+app.include_router(setup_router)
 
 STATIC_MODELS = ["hiva-ask", "hivalink"]  # "hiva-assistant:<slug>" and "dhis2:<id>:<slug>" are dynamic
 

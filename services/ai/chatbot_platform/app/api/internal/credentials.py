@@ -38,16 +38,38 @@ router = APIRouter(prefix="/internal", tags=["internal"])
 
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
+# librechat_adapter (self-service setup flow, app/setup/router.py) calls these endpoints via
+# `host.docker.internal`, which Docker's bridge networking presents to this host process as
+# the CALLING CONTAINER'S OWN bridge IP (e.g. 172.20.0.4), never translated to loopback — so
+# a plain loopback-only check would always reject it. This one bridge network (the compose
+# project's own `hiva_hiva_network`, confirmed via `docker network inspect`) is trusted
+# specifically because it's not internet-reachable and the shared secret below is still
+# required regardless — this widens the network layer of the "network + secret" pair, not a
+# replacement for it.
+import ipaddress
+
+_TRUSTED_DOCKER_NETWORKS = [ipaddress.ip_network("172.20.0.0/16")]
+
+
+def _is_trusted_host(client_host: str) -> bool:
+    if client_host in _LOOPBACK:
+        return True
+    try:
+        ip = ipaddress.ip_address(client_host)
+    except ValueError:
+        return False
+    return any(ip in net for net in _TRUSTED_DOCKER_NETWORKS)
+
 
 # ── Auth helpers ──────────────────────────────────────────────────────────────
 
 def _require_internal(request: Request) -> None:
-    """Enforce loopback-only + shared secret. Raises 403/401 on violation."""
+    """Enforce loopback-or-trusted-docker-network + shared secret. Raises 403/401 on violation."""
     # Network check
     client_host = request.client.host if request.client else ""
-    if client_host not in _LOOPBACK:
+    if not _is_trusted_host(client_host):
         logger.warning(
-            "Internal endpoint accessed from non-loopback host: %s", client_host
+            "Internal endpoint accessed from untrusted host: %s", client_host
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

@@ -34,6 +34,7 @@ import { TokenCredits, AutoRefill } from './BillingControls';
 import SharedLinks from '../SettingsTabs/Data/SharedLinks';
 import { showThinkingAtom } from '~/store/showThinking';
 import CreateAssistant from '../SettingsTabs/Hiva/CreateAssistant';
+import HivaConnect from '../SettingsTabs/Hiva/Connect';
 import HivaBilling from '../SettingsTabs/Hiva/Billing';
 import ProviderKeys from '../SettingsTabs/ProviderKeys';
 import Avatar from '../SettingsTabs/Account/Avatar';
@@ -550,6 +551,15 @@ export const registry: SettingEntry[] = [
     labelKey: 'com_ui_settings_label_auto_refill',
     show: (ctx) => ctx.balanceEnabled,
     Component: AutoRefill,
+  },
+  // Account · Connect HIVA products
+  {
+    id: 'hivaConnect',
+    tab: ACCOUNT,
+    section: 'hivaConnect',
+    labelKey: 'com_hiva_connect_label',
+    keywords: ['connect', 'hivalink', 'dhis2', 'hivatrace', 'hivadox', 'database', 'api key'],
+    Component: HivaConnect,
   },
   // Account · HIU Balance & Billing
   {

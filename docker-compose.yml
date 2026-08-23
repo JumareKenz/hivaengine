@@ -771,6 +771,14 @@ services:
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      # Self-service "Connect your HIVA product" flow (app/setup/) — must match the real
+      # values in admin_chat's and chatbot_platform's own .env files.
+      PLATFORM_MASTER_KEY: ${SETUP_ADMIN_CHAT_MASTER_KEY:-}
+      PLATFORM_ADMIN_KEY: ${SETUP_CHATBOT_PLATFORM_ADMIN_KEY:-}
+      INTERNAL_BRIDGE_SECRET: ${SETUP_INTERNAL_BRIDGE_SECRET:-}
+      SETUP_TOKEN_SECRET: ${SETUP_TOKEN_SECRET:-}
+      RESEND_API_KEY: ${SETUP_RESEND_API_KEY:-}
+      RESEND_FROM_EMAIL: ${SETUP_RESEND_FROM_EMAIL:-hello@hiva.chat}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
