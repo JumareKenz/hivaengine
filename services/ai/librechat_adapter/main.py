@@ -23,11 +23,15 @@ scope for this first cut: HivaTrace, which needs a specific claim_id rather than
 natural-language question and doesn't fit the chat paradigm at all.
 """
 
+import json
 import logging
+import time
+import uuid
+from typing import AsyncIterator
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.backends import dhis2, hiva_ask, hiva_assistant, hivalink
 from app.schemas import (
@@ -78,7 +82,26 @@ def _last_user_message(req: ChatCompletionRequest) -> str:
     raise HTTPException(status_code=400, detail="No user message in request")
 
 
-@app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
+async def _sse_stream(model: str, answer: str) -> AsyncIterator[str]:
+    """LibreChat's agent framework (packages/api/src/endpoints/openai/config.ts) defaults
+    every custom-endpoint client to `streaming: true`, so it always sends `stream: true` and
+    expects an OpenAI-compatible SSE response here — never a plain JSON body, even though
+    none of our backends produce real token-by-token output. Without this, LibreChat's stream
+    reader gets a `Content-Type: application/json` body where it expects `text/event-stream`
+    and silently renders an empty assistant message (no error, no console log) instead of the
+    real, already-computed answer. One "delta" chunk carrying the full answer satisfies the
+    protocol; it just arrives all at once rather than word-by-word."""
+    chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    base = {"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model}
+    content_chunk = {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": answer}, "finish_reason": None}]}
+    stop_chunk = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    yield f"data: {json.dumps(content_chunk)}\n\n"
+    yield f"data: {json.dumps(stop_chunk)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+@app.post("/v1/chat/completions")
 async def chat_completions(
     req: ChatCompletionRequest,
     authorization: str = Header(default=""),
@@ -114,6 +137,8 @@ async def chat_completions(
     else:
         raise HTTPException(status_code=404, detail=f"Unknown model '{req.model}'")
 
+    if req.stream:
+        return StreamingResponse(_sse_stream(req.model, answer), media_type="text/event-stream")
     return ChatCompletionResponse.from_answer(req.model, answer)
 
 

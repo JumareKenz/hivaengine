@@ -808,6 +808,9 @@ services:
       CREDS_KEY: ${LIBRECHAT_CREDS_KEY:-changeme_32_byte_hex_creds_key___}
       CREDS_IV: ${LIBRECHAT_CREDS_IV:-changeme_16byteiv}
       CONFIG_PATH: /app/librechat.yaml
+      # No EMAIL_* vars configured below, so AuthService.js's checkEmailConfig() is false and
+      # new registrants get emailVerified:true immediately — no verification email needed.
+      ALLOW_REGISTRATION: "true"
       # Read by the backend (AuthService.js, TwoFactorController.js, config.js) for emails,
       # 2FA issuer naming, and the /api/config appTitle the frontend falls back to before its
       # own hardcoded "HIVA" defaults apply.
