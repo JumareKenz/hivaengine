@@ -81,7 +81,10 @@ function Billing() {
         ))}
       </div>
 
-      <div className="flex flex-col gap-2">
+      <span className="text-xs font-semibold uppercase tracking-wide text-text-tertiary">
+        {localize('com_hiva_billing_packs_label')}
+      </span>
+      <div className="flex max-h-64 flex-col gap-2 overflow-y-auto">
         {packsQuery.isLoading && <Spinner className="size-4" />}
         {packsQuery.data?.map((pack) => (
           <div

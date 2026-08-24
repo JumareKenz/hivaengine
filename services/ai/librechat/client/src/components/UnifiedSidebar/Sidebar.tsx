@@ -5,14 +5,14 @@ import ExpandedPanel from './ExpandedPanel';
 import { cn } from '~/utils';
 
 function Sidebar({
-  links,
+  allLinks,
   expanded,
   onCollapse,
   onExpand,
   onResizeStart,
   onResizeKeyboard,
 }: {
-  links: NavLink[];
+  allLinks: NavLink[];
   expanded: boolean;
   onCollapse: () => void;
   onExpand: () => void;
@@ -22,12 +22,7 @@ function Sidebar({
   return (
     <>
       <div className="flex h-full w-full overflow-hidden">
-        <ExpandedPanel
-          links={links}
-          expanded={expanded}
-          onCollapse={onCollapse}
-          onExpand={onExpand}
-        />
+        <ExpandedPanel expanded={expanded} onCollapse={onCollapse} onExpand={onExpand} />
         <nav
           className={cn(
             'min-h-0 flex-1 overflow-hidden bg-surface-primary-alt',
@@ -36,7 +31,7 @@ function Sidebar({
           style={{ transition: expanded ? 'opacity 200ms ease 80ms' : 'opacity 150ms ease' }}
           aria-hidden={!expanded}
         >
-          <SidePanelNav links={links} />
+          <SidePanelNav links={allLinks} />
         </nav>
       </div>
       <div

@@ -3,10 +3,12 @@ const multer = require('multer');
 const {
   createHivaAssistant,
   getHiuBalance,
+  getHiuUsage,
   initiateTopup,
   listHiuPacks,
   requestSetupOtp,
   verifySetupOtp,
+  issueSetupToken,
   createAdminChatAccount,
   createChatbotPlatformAccount,
   connectHivaLink,
@@ -116,6 +118,20 @@ router.get('/billing/balance', requireJwtAuth, async (req, res) => {
   }
 });
 
+router.get('/billing/usage', requireJwtAuth, async (req, res) => {
+  const apiKey = await resolveAnyHivaApiKey(req.user.id);
+  if (!apiKey) {
+    return res.status(400).send({ error: NO_KEY_ERROR });
+  }
+  try {
+    const usage = await getHiuUsage(apiKey);
+    res.status(200).send(usage);
+  } catch (error) {
+    const status = error instanceof HivaBillingError ? error.status : 502;
+    res.status(status).send({ error: error.message });
+  }
+});
+
 router.post('/billing/topup', requireJwtAuth, async (req, res) => {
   const { pack_hius: packHius, provider } = req.body ?? {};
   if (!packHius || !['paystack', 'stripe'].includes(provider)) {
@@ -138,9 +154,12 @@ router.post('/billing/topup', requireJwtAuth, async (req, res) => {
 
 // ── Self-service "Connect your HIVA product" flow ──────────────────────────────
 // Thin passthrough to librechat_adapter's app/setup/ package (packages/api/src/hiva/setup.ts).
-// requireJwtAuth here means "must be logged into LibreChat" (this panel only renders inside
-// the app anyway) — it is not the HIVA account being created, which is bootstrapped fresh by
-// these calls and has no relationship to the caller's LibreChat identity.
+// requireJwtAuth means the caller already has a real, authenticated LibreChat session — the
+// UI (SettingsTabs/Hiva/Connect.tsx, components/Hiva/Marketplace.tsx) uses that session's own
+// req.user.email via POST /setup/token below rather than asking the user to type and re-verify
+// an email LibreChat already verified at login. otp/request+otp/verify still work (an
+// independent, OTP-gated path for a caller with no LibreChat session at all) but nothing in
+// this app's own UI calls them anymore.
 
 router.post('/setup/otp/request', requireJwtAuth, async (req, res) => {
   const { email } = req.body ?? {};
@@ -163,6 +182,15 @@ router.post('/setup/otp/verify', requireJwtAuth, async (req, res) => {
     res.status(200).send(await verifySetupOtp(email, code));
   } catch (error) {
     sendSetupError(res, error, 'Invalid or expired code.');
+  }
+});
+
+router.post('/setup/token', requireJwtAuth, async (req, res) => {
+  try {
+    const setupToken = await issueSetupToken(req.user.email);
+    res.status(200).send({ ...setupToken, email: req.user.email });
+  } catch (error) {
+    sendSetupError(res, error, 'Failed to start setup.');
   }
 });
 

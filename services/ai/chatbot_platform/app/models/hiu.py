@@ -9,9 +9,9 @@ not assume it is always the authoritative source of what orgs exist.
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import BigInteger, DateTime, Integer, String
+from sqlalchemy import BigInteger, Date, DateTime, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -23,6 +23,15 @@ class HiuBalance(Base):
 
     org_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     balance: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    # Free-plan orgs only (see app/services/hiu_ledger.py's debit()): a resetting daily quota
+    # instead of the running `balance` above. NULL means "not on a daily cap" — pure
+    # balance billing, the only mode that existed before this. Set at self-service signup
+    # (POST /internal/hiu/daily-allowance) and cleared back to NULL the moment an org makes a
+    # real HIU purchase (hiu_ledger.credit()) — free and paid are mutually exclusive, not
+    # stacked, so there's exactly one number to reason about at a time.
+    daily_allowance: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    daily_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_reset_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),

@@ -303,15 +303,24 @@ async def debit_hiu_action(user: OrgUser, surface: str, *, category: str, action
     service. Fails OPEN if the ledger service is unreachable — only a genuine 402 (balance
     actually insufficient) blocks the call."""
     from app.core.config import settings
-    from shared.hiu import HiuClient, HiuInsufficientBalance  # lazy: shared may be unmounted locally
+    from shared.hiu import (  # lazy: shared may be unmounted locally
+        HiuClient,
+        HiuDailyAllowanceExhausted,
+        HiuInsufficientBalance,
+    )
 
     client = HiuClient(settings.PLATFORM_8400_INTERNAL_URL, settings.INTERNAL_BRIDGE_SECRET or "")
     try:
         await client.debit(user.org_id, surface, reference=user.user_id, category=category, action=action)
+    except HiuDailyAllowanceExhausted as exc:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={"message": str(exc), "code": "daily_allowance_exhausted", "resets_at": exc.resets_at},
+        )
     except HiuInsufficientBalance as exc:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail={"message": str(exc), "balance": exc.balance},
+            detail={"message": str(exc), "code": "insufficient_balance", "balance": exc.balance},
         )
 
 

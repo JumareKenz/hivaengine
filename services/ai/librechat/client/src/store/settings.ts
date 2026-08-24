@@ -12,6 +12,14 @@ const staticAtoms = {
     default: SettingsViews.default,
   }),
   showPopover: atom<boolean>({ key: 'showPopover', default: false }),
+  // Lets Settings > Tools launchers (SettingsTabs/Tools/ToolsPanel.tsx) close the Settings
+  // dialog themselves after jumping the user to a tool panel — previously local state owned
+  // only by AccountSettings.tsx, which no other component could reach.
+  settingsDialogOpen: atom<boolean>({ key: 'settingsDialogOpen', default: false }),
+  // One-shot search text applied the next time the Settings dialog opens (see Settings/Dialog.tsx)
+  // — lets the HIVA Marketplace page's "Connect" buttons open Settings scoped straight to the
+  // "Connect HIVA Products" entry instead of making the user find it themselves.
+  settingsInitialQuery: atom<string>({ key: 'settingsInitialQuery', default: '' }),
 };
 
 const localStorageAtoms = {

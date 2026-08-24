@@ -34,6 +34,7 @@ export type SectionId =
   | 'hiva'
   | 'hivaBilling'
   | 'hivaConnect'
+  | 'tools'
   | 'about';
 
 export interface SettingsContextValue {
@@ -129,6 +130,7 @@ export const TABS: TabMeta[] = [
       { id: 'hivaConnect', labelKey: 'com_ui_settings_section_hiva_connect' },
       { id: 'hivaBilling', labelKey: 'com_ui_settings_section_hiva_billing' },
       { id: 'hiva', labelKey: 'com_ui_settings_section_hiva' },
+      { id: 'tools', labelKey: 'com_ui_settings_section_tools' },
       { id: 'danger', labelKey: 'com_ui_settings_section_danger_zone', danger: true },
     ],
   },

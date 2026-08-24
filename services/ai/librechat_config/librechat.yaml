@@ -134,3 +134,16 @@ modelSpecs:
       description: "Health-indicator trends, data quality, and analytics for your DHIS2 data."
       preset:
         endpoint: "DHIS2 Intelligence"
+
+# modelSelect: false hides the raw endpoint+model dropdown/menu (client/src/hooks/Endpoint/
+# useEndpoints.ts's filteredEndpoints becomes []) so switching products only happens through
+# the four modelSpecs above — reached from the chat header's spec picker or the sidebar's
+# product-launcher icons (useHivaProductLinks.ts), not a second, more confusing raw picker.
+# Trade-off: an org with MORE THAN ONE HivaLink connection, Hiva Assistant chatbot, or DHIS2
+# connection loses the per-org dynamic model list this raw dropdown used to expose (each
+# product's dynamically-fetched "hiva-assistant:<slug>"/"dhis2:<id>:<slug>" entries) — there is
+# currently no other in-chat way to pick among several of the same product. Revisit if/when an
+# org actually has multiple of one product (e.g. a picker inside that product's own settings
+# panel, or restoring modelSelect for just that case).
+interface:
+  modelSelect: false

@@ -1,7 +1,7 @@
 import React from 'react';
 import { RecoilRoot } from 'recoil';
 import '@testing-library/jest-dom/extend-expect';
-import { MessagesSquare, NotebookPen } from 'lucide-react';
+import { MemoryRouter } from 'react-router-dom';
 import { render, fireEvent, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { MutableSnapshot } from 'recoil';
@@ -54,19 +54,6 @@ jest.mock('~/components/Nav/AccountSettings', () => ({
 import ExpandedPanel from '../ExpandedPanel';
 import store from '~/store';
 
-const createLinks = () => [
-  {
-    title: 'com_ui_chat_history' as const,
-    icon: MessagesSquare,
-    id: DEFAULT_PANEL,
-  },
-  {
-    title: 'com_ui_prompts' as const,
-    icon: NotebookPen,
-    id: 'prompts',
-  },
-];
-
 const createQueryClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
 function renderPanel({
@@ -87,18 +74,15 @@ function renderPanel({
   }
 
   const result = render(
-    <QueryClientProvider client={createQueryClient()}>
-      <RecoilRoot initializeState={initializeState}>
-        <ActivePanelProvider>
-          <ExpandedPanel
-            links={createLinks()}
-            expanded={expanded}
-            onCollapse={onCollapse}
-            onExpand={onExpand}
-          />
-        </ActivePanelProvider>
-      </RecoilRoot>
-    </QueryClientProvider>,
+    <MemoryRouter>
+      <QueryClientProvider client={createQueryClient()}>
+        <RecoilRoot initializeState={initializeState}>
+          <ActivePanelProvider>
+            <ExpandedPanel expanded={expanded} onCollapse={onCollapse} onExpand={onExpand} />
+          </ActivePanelProvider>
+        </RecoilRoot>
+      </QueryClientProvider>
+    </MemoryRouter>,
   );
 
   return { ...result, onCollapse, onExpand };
@@ -110,35 +94,25 @@ describe('ExpandedPanel', () => {
     localStorage.clear();
   });
 
-  describe('NavIconButton collapse toggle', () => {
-    it('collapses sidebar when clicking the active icon while expanded', () => {
+  describe('sidebar toggle', () => {
+    it('collapses when expanded and the toggle is clicked', () => {
       const { onCollapse } = renderPanel({ expanded: true });
-      const activeButton = screen.getByRole('button', { name: 'com_ui_chat_history' });
-      fireEvent.click(activeButton);
+      fireEvent.click(screen.getByTestId('close-sidebar-button'));
       expect(onCollapse).toHaveBeenCalledTimes(1);
     });
 
-    it('switches panel when clicking an inactive icon while expanded', () => {
-      const { onCollapse } = renderPanel({ expanded: true });
-      const inactiveButton = screen.getByRole('button', { name: 'com_ui_prompts' });
-      fireEvent.click(inactiveButton);
-      expect(onCollapse).not.toHaveBeenCalled();
-      expect(localStorage.getItem('side:active-panel')).toBe('prompts');
-    });
-
-    it('expands sidebar when clicking any icon while collapsed', () => {
+    it('expands when collapsed and the toggle is clicked', () => {
       const { onExpand } = renderPanel({ expanded: false });
-      const activeButton = screen.getByRole('button', { name: 'com_ui_chat_history' });
-      fireEvent.click(activeButton);
+      fireEvent.click(screen.getByTestId('open-sidebar-button'));
       expect(onExpand).toHaveBeenCalledTimes(1);
     });
+  });
 
-    it('sets active panel and expands when clicking an inactive icon while collapsed', () => {
-      const { onExpand } = renderPanel({ expanded: false });
-      const inactiveButton = screen.getByRole('button', { name: 'com_ui_prompts' });
-      fireEvent.click(inactiveButton);
-      expect(onExpand).toHaveBeenCalledTimes(1);
-      expect(localStorage.getItem('side:active-panel')).toBe('prompts');
+  describe('Marketplace link', () => {
+    it('links to /hiva-marketplace', () => {
+      renderPanel({ expanded: true });
+      const link = screen.getByRole('link', { name: 'com_hiva_market_title' });
+      expect(link).toHaveAttribute('href', '/hiva-marketplace');
     });
   });
 

@@ -60,6 +60,23 @@ async def get_hiu_balance(
     return {"balance": balance}
 
 
+@router.get("/hiu-usage")
+async def get_hiu_usage(
+    org: Organization = Depends(get_current_org),
+    db: AsyncSession = Depends(get_db),
+):
+    """Everything the Settings > Usage page's quota bar needs: for a free-plan org, its daily
+    allowance/used/reset time; for a paid org (daily_allowance is null), just the running
+    balance — there's no fixed ceiling to draw a bar against once real HIU has been bought."""
+    summary = await hiu_ledger.get_usage_summary(db, str(org.id))
+    return {
+        "balance": summary.balance,
+        "daily_allowance": summary.daily_allowance,
+        "daily_used": summary.daily_used,
+        "resets_at": summary.resets_at,
+    }
+
+
 @router.post("/topup", response_model=TopupResponse)
 async def initiate_topup(
     body: TopupRequest,

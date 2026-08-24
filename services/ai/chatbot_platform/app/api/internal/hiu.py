@@ -61,7 +61,7 @@ async def debit(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> BalanceResponse:
-    from shared.hiu import HiuInsufficientBalance  # lazy: see hiu_ledger.py's import convention
+    from shared.hiu import HiuDailyAllowanceExhausted, HiuInsufficientBalance  # lazy: see hiu_ledger.py's import convention
 
     _require_internal(request)
     try:
@@ -69,12 +69,37 @@ async def debit(
             db, body.org_id, body.scope,
             reference=body.reference, category=body.category, action=body.action,
         )
+    except HiuDailyAllowanceExhausted as exc:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={"message": str(exc), "code": "daily_allowance_exhausted", "resets_at": exc.resets_at},
+        )
     except HiuInsufficientBalance as exc:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail={"message": str(exc), "balance": exc.balance},
+            detail={"message": str(exc), "code": "insufficient_balance", "balance": exc.balance},
         )
     return BalanceResponse(org_id=body.org_id, balance=new_balance)
+
+
+class DailyAllowanceRequest(BaseModel):
+    org_id: str
+    amount: int
+
+
+@router.post(
+    "/daily-allowance",
+    summary="[INTERNAL] Put an org on the free daily-quota plan (self-service starter grant)",
+    include_in_schema=False,
+)
+async def daily_allowance(
+    body: DailyAllowanceRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    _require_internal(request)
+    await hiu_ledger.set_daily_allowance(db, body.org_id, body.amount)
+    return {"org_id": body.org_id, "daily_allowance": body.amount}
 
 
 @router.post(

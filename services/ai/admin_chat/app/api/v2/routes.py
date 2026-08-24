@@ -615,17 +615,26 @@ async def require_platform_api_key(
     # this service. Fails open if the ledger service itself is unreachable (see HiuClient's
     # docstring); only a genuine 402 (balance actually insufficient) blocks the call here.
     from app.core.config import settings as _hiu_settings
-    from shared.hiu import HiuClient, HiuInsufficientBalance  # lazy: shared may be unmounted locally
+    from shared.hiu import (  # lazy: shared may be unmounted locally
+        HiuClient,
+        HiuDailyAllowanceExhausted,
+        HiuInsufficientBalance,
+    )
 
     hiu_client = HiuClient(
         _hiu_settings.PLATFORM_8400_INTERNAL_URL, _hiu_settings.INTERNAL_BRIDGE_SECRET or ""
     )
     try:
         await hiu_client.debit(row["org_id"], "hivalink", reference=row["id"])
+    except HiuDailyAllowanceExhausted as exc:
+        raise HTTPException(
+            status_code=402,
+            detail={"message": str(exc), "code": "daily_allowance_exhausted", "resets_at": exc.resets_at},
+        )
     except HiuInsufficientBalance as exc:
         raise HTTPException(
             status_code=402,
-            detail={"message": str(exc), "balance": exc.balance},
+            detail={"message": str(exc), "code": "insufficient_balance", "balance": exc.balance},
         )
 
     # Fire-and-forget last_used_at update

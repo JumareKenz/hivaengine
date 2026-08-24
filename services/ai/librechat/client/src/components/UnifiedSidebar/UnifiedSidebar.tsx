@@ -47,7 +47,7 @@ function UnifiedSidebar() {
   const [isResizing, setIsResizing] = useState(false);
   const resizeHandlers = useRef<{ move: (e: MouseEvent) => void; up: () => void } | null>(null);
 
-  const links = useUnifiedSidebarLinks();
+  const allLinks = useUnifiedSidebarLinks();
 
   const handleCollapse = useCallback(() => {
     startTransition(() => {
@@ -148,9 +148,9 @@ function UnifiedSidebar() {
         >
           <SidebarChatProvider>
             <ActivePanelProvider>
-              <ExpandedPanel links={links} onCollapse={handleCollapse} />
+              <ExpandedPanel onCollapse={handleCollapse} />
               <nav className="min-h-0 flex-1 overflow-hidden bg-surface-primary-alt">
-                <SidePanelNav links={links} />
+                <SidePanelNav links={allLinks} />
               </nav>
             </ActivePanelProvider>
           </SidebarChatProvider>
@@ -190,7 +190,7 @@ function UnifiedSidebar() {
           aria-label={localize('com_nav_control_panel')}
         >
           <Sidebar
-            links={links}
+            allLinks={allLinks}
             expanded={expanded}
             onCollapse={handleCollapse}
             onExpand={handleExpand}

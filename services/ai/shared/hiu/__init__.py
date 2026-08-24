@@ -19,7 +19,7 @@ Two separable concerns, deliberately not solved by the same mechanism:
 """
 
 from .costs import HIU_ACTIONS, HIU_COSTS, HIU_PACKS, HIU_PLANS, cost_for, cost_for_action
-from .client import HiuClient, HiuInsufficientBalance
+from .client import HiuClient, HiuDailyAllowanceExhausted, HiuInsufficientBalance
 
 __all__ = [
     "HIU_ACTIONS",
@@ -29,5 +29,6 @@ __all__ = [
     "cost_for",
     "cost_for_action",
     "HiuClient",
+    "HiuDailyAllowanceExhausted",
     "HiuInsufficientBalance",
 ]

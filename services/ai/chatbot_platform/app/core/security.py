@@ -176,17 +176,22 @@ def require_scoped_org(
 
         org = await _load_active_org(db_key.organization_id, db)
 
-        from shared.hiu import HiuInsufficientBalance  # lazy: see module docstring
+        from shared.hiu import HiuDailyAllowanceExhausted, HiuInsufficientBalance  # lazy: see module docstring
 
         try:
             await hiu_ledger.debit(
                 db, str(org.id), scope,
                 reference=str(db_key.id), category=hiu_category, action=hiu_action,
             )
+        except HiuDailyAllowanceExhausted as exc:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail={"message": str(exc), "code": "daily_allowance_exhausted", "resets_at": exc.resets_at},
+            )
         except HiuInsufficientBalance as exc:
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail={"message": str(exc), "balance": exc.balance},
+                detail={"message": str(exc), "code": "insufficient_balance", "balance": exc.balance},
             )
 
         return org

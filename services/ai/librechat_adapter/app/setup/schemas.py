@@ -20,6 +20,14 @@ class OtpVerifyOut(BaseModel):
     setup_token: str
 
 
+class TokenIn(BaseModel):
+    email: EmailStr
+
+
+class TokenOut(BaseModel):
+    setup_token: str
+
+
 class AccountIn(BaseModel):
     setup_token: str
     org_name: str = Field(min_length=2, max_length=255)

@@ -540,8 +540,9 @@ async def _debit_chat_hiu(
     sees the chatbot's own configured fallback_message — the same graceful degradation this
     engine already uses for an off-topic refusal above — never a raw billing error; a low
     balance is the org's own problem to see on their dashboard, not the anonymous visitor's."""
-    from shared.hiu import HiuInsufficientBalance  # lazy: matches this module's existing
-    # shared.* import convention (see _get_translation_mw's own lazy shared.middleware import)
+    from shared.hiu import HiuDailyAllowanceExhausted, HiuInsufficientBalance  # lazy: matches
+    # this module's existing shared.* import convention (see _get_translation_mw's own lazy
+    # shared.middleware import)
 
     try:
         await hiu_ledger.debit(
@@ -549,7 +550,7 @@ async def _debit_chat_hiu(
             category=category, action=action, reference=reference,
         )
         return None
-    except HiuInsufficientBalance:
+    except (HiuInsufficientBalance, HiuDailyAllowanceExhausted):
         logger.info(
             "hiu_insufficient_balance chatbot_id=%s org_id=%s action=%s.%s — returning fallback_message",
             chatbot.id, chatbot.organization_id, category, action,

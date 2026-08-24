@@ -71,6 +71,20 @@ export const verifySetupOtp = (email: string, code: string): Promise<{ setup_tok
     'Invalid or expired code.',
   );
 
+/**
+ * Used from LibreChat itself instead of requestSetupOtp/verifySetupOtp: the caller already has
+ * a real, authenticated LibreChat session (api/server/routes/hiva.js's requireJwtAuth already
+ * ran), so re-verifying that same email by OTP would just be proving something login already
+ * proved. Only meant to be called with the session's own req.user.email, never a client-
+ * supplied one — see hiva.js's /setup/token route.
+ */
+export const issueSetupToken = (email: string): Promise<{ setup_token: string }> =>
+  post<{ setup_token: string }, { email: string }>(
+    '/v1/setup/token',
+    { email },
+    'Failed to start setup.',
+  );
+
 export const createAdminChatAccount = (setupToken: string, orgName: string): Promise<AccountResult> =>
   post<AccountResult, { setup_token: string; org_name: string }>(
     '/v1/setup/account/admin_chat',

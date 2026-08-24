@@ -68,6 +68,36 @@ export async function getHiuBalance(apiKey: string): Promise<number> {
   }
 }
 
+export interface HiuUsage {
+  balance: number;
+  dailyAllowance: number | null;
+  dailyUsed: number;
+  resetsAt: string | null;
+}
+
+/** `dailyAllowance` is non-null only for free-plan orgs (app/models/hiu.py's HiuBalance) — a
+ * paid org has no fixed daily ceiling to draw a quota bar against, just its running balance. */
+export async function getHiuUsage(apiKey: string): Promise<HiuUsage> {
+  try {
+    const { data } = await axios.get<{
+      balance: number;
+      daily_allowance: number | null;
+      daily_used: number;
+      resets_at: string | null;
+    }>(`${CHATBOT_PLATFORM_BASE_URL}/api/v1/billing/hiu-usage`, {
+      headers: { 'X-API-Key': apiKey },
+    });
+    return {
+      balance: data.balance,
+      dailyAllowance: data.daily_allowance,
+      dailyUsed: data.daily_used,
+      resetsAt: data.resets_at,
+    };
+  } catch (error) {
+    throw toBillingError(error, 'Failed to load your HIU usage.');
+  }
+}
+
 export interface InitiateTopupParams {
   apiKey: string;
   packHius: number;

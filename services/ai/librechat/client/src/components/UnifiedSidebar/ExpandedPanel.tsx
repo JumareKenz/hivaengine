@@ -1,13 +1,13 @@
 import { memo, useCallback, lazy, Suspense } from 'react';
 import { useRecoilValue } from 'recoil';
-import { SquarePen } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { SquarePen, Store } from 'lucide-react';
 import { QueryKeys } from 'librechat-data-provider';
 import { useQueryClient } from '@tanstack/react-query';
 import { Skeleton, Sidebar, Button, TooltipAnchor } from '@librechat/client';
-import type { NavLink } from '~/common';
 import { useShortcutAriaKey, useShortcutHint } from '~/hooks/useKeyboardShortcuts';
-import { useActivePanel, resolveActivePanel, DEFAULT_PANEL } from '~/Providers';
 import { CLOSE_SIDEBAR_ID } from '~/components/Chat/Menus/OpenSidebar';
+import { useActivePanel, DEFAULT_PANEL } from '~/Providers';
 import { useLocalize, useNewConvo } from '~/hooks';
 import { clearMessagesCache, cn } from '~/utils';
 import store from '~/store';
@@ -15,8 +15,10 @@ import store from '~/store';
 const AccountSettings = lazy(() => import('~/components/Nav/AccountSettings'));
 
 const NewChatButton = memo(function NewChatButton({
+  expanded,
   setActive,
 }: {
+  expanded: boolean;
   setActive: (id: string) => void;
 }) {
   const localize = useLocalize();
@@ -42,101 +44,72 @@ const NewChatButton = memo(function NewChatButton({
     [queryClient, conversation?.conversationId, newConversation, switchToHistory, setActive],
   );
 
-  return (
-    <TooltipAnchor
-      side="right"
-      description={tooltipDescription}
-      render={
-        <a
-          href="/c/new"
-          data-testid="new-chat-button"
-          aria-label={localize('com_ui_new_chat')}
-          aria-keyshortcuts={ariaKey}
-          className="flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-surface-hover"
-          onClick={handleClick}
-        >
-          <SquarePen className="h-5 w-5 text-text-primary" />
-        </a>
-      }
-    />
+  const link = (
+    <a
+      href="/c/new"
+      data-testid="new-chat-button"
+      aria-label={localize('com_ui_new_chat')}
+      aria-keyshortcuts={ariaKey}
+      className={cn(
+        'flex items-center rounded-lg text-text-primary transition-colors hover:bg-surface-hover',
+        expanded ? 'h-8 gap-2.5 px-3' : 'h-9 w-9 justify-center',
+      )}
+      onClick={handleClick}
+    >
+      <SquarePen className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+      {expanded && <span className="truncate text-sm font-medium">{localize('com_ui_new_chat')}</span>}
+    </a>
   );
+
+  if (expanded) {
+    return link;
+  }
+  return <TooltipAnchor side="right" description={tooltipDescription} render={link} />;
 });
 
-const NavIconButton = memo(function NavIconButton({
-  link,
-  isActive,
-  expanded,
-  setActive,
-  onExpand,
-  onCollapse,
-}: {
-  link: NavLink;
-  isActive: boolean;
-  expanded: boolean;
-  setActive: (id: string) => void;
-  onExpand?: () => void;
-  onCollapse?: () => void;
-}) {
+const MarketplaceButton = memo(function MarketplaceButton({ expanded }: { expanded: boolean }) {
   const localize = useLocalize();
+  const label = localize('com_hiva_market_title');
 
-  const handleClick = useCallback(
-    (e: React.MouseEvent<HTMLButtonElement>) => {
-      if (link.onClick) {
-        link.onClick(e);
-        return;
-      }
-      if (isActive && expanded) {
-        onCollapse?.();
-        return;
-      }
-      if (!isActive) {
-        setActive(link.id);
-      }
-      if (!expanded) {
-        onExpand?.();
-      }
-    },
-    [link, isActive, setActive, expanded, onExpand, onCollapse],
+  const link = (
+    <Link
+      to="/hiva-marketplace"
+      aria-label={label}
+      className={cn(
+        'flex items-center rounded-lg text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary',
+        expanded ? 'h-8 gap-2.5 px-3' : 'h-9 w-9 justify-center',
+      )}
+    >
+      <Store className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+      {expanded && <span className="truncate text-sm font-medium">{label}</span>}
+    </Link>
   );
 
-  return (
-    <TooltipAnchor
-      description={localize(link.title)}
-      side="right"
-      render={
-        <Button
-          size="icon"
-          variant="ghost"
-          aria-label={localize(link.title)}
-          aria-pressed={isActive}
-          data-testid={`nav-panel-${link.id}`}
-          className={cn(
-            'h-9 w-9 rounded-lg',
-            isActive ? 'bg-surface-active-alt text-text-primary' : 'text-text-secondary',
-          )}
-          onClick={handleClick}
-        >
-          <link.icon className="h-5 w-5" aria-hidden="true" />
-        </Button>
-      }
-    />
-  );
+  if (expanded) {
+    return link;
+  }
+  return <TooltipAnchor side="right" description={label} render={link} />;
 });
 
+/**
+ * The sidebar's only fixed row of buttons — New Chat and the HIVA Marketplace — plus the
+ * toggle and Account at the bottom. Everything else (Conversations, and Settings > Tools'
+ * on-demand panels) renders in the adjacent content pane (Sidebar.tsx's SidePanelNav), not
+ * here — this used to also render one button per NavLink (HIVA products, generic tools),
+ * which is why the sidebar looked "jampacked": most of that moved to the HIVA Marketplace
+ * page and Settings > Tools, so there's nothing left to list here.
+ */
 function ExpandedPanel({
-  links,
   expanded = true,
   onCollapse,
   onExpand,
 }: {
-  links: NavLink[];
   expanded?: boolean;
   onCollapse?: () => void;
   onExpand?: () => void;
 }) {
   const localize = useLocalize();
-  const { active, setActive } = useActivePanel();
-  const effectiveActive = resolveActivePanel(active, links);
+  const { setActive } = useActivePanel();
 
   const toggleLabel = expanded ? 'com_nav_close_sidebar' : 'com_nav_open_sidebar';
   const toggleClick = expanded ? onCollapse : onExpand;
@@ -144,7 +117,12 @@ function ExpandedPanel({
   const toggleSidebarAriaKey = useShortcutAriaKey('toggleSidebar');
 
   return (
-    <div className="flex h-full flex-shrink-0 flex-col gap-2 border-r border-border-light bg-surface-primary-alt px-2 py-2">
+    <div
+      className={cn(
+        'flex h-full flex-shrink-0 flex-col gap-2 bg-surface-primary-alt px-2 py-2 transition-[width] duration-200',
+        expanded ? 'w-52' : 'w-[52px]',
+      )}
+    >
       <TooltipAnchor
         side="right"
         description={toggleSidebarHint}
@@ -164,21 +142,9 @@ function ExpandedPanel({
           </Button>
         }
       />
-      <NewChatButton setActive={setActive} />
+      <NewChatButton expanded={expanded} setActive={setActive} />
+      <MarketplaceButton expanded={expanded} />
       <div className="mx-2 border-b border-border-light" />
-      <div className="flex flex-col gap-1 overflow-y-auto">
-        {links.map((link) => (
-          <NavIconButton
-            key={link.id}
-            link={link}
-            isActive={link.id === effectiveActive}
-            expanded={expanded ?? true}
-            setActive={setActive}
-            onExpand={onExpand}
-            onCollapse={onCollapse}
-          />
-        ))}
-      </div>
 
       <div className="mt-auto">
         <Suspense fallback={<Skeleton className="h-9 w-9 rounded-lg" />}>

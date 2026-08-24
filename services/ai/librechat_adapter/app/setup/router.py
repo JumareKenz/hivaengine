@@ -26,6 +26,8 @@ from app.setup.schemas import (
     OtpRequestIn,
     OtpVerifyIn,
     OtpVerifyOut,
+    TokenIn,
+    TokenOut,
 )
 
 router = APIRouter(prefix="/v1/setup", tags=["setup"])
@@ -68,6 +70,17 @@ async def verify_otp(body: OtpVerifyIn):
     return OtpVerifyOut(setup_token=otp.issue_setup_token(body.email))
 
 
+@router.post("/token", response_model=TokenOut)
+async def issue_token(body: TokenIn):
+    """No OTP: this whole /v1/setup router is only reachable on the private Docker network
+    (never through a public nginx vhost — confirmed, no vhost references port 8500), and
+    every call into it from LibreChat already passed api/server/routes/hiva.js's
+    requireJwtAuth. That Express layer is the only caller expected to hit this path, sending
+    the already-authenticated LibreChat session's own email — re-verifying it by OTP would be
+    proving something already proven at login, not an extra safeguard."""
+    return TokenOut(setup_token=otp.issue_setup_token(body.email))
+
+
 # ── Account provisioning ──────────────────────────────────────────────────────
 
 @router.post("/account/admin_chat", response_model=AccountOut)
@@ -90,12 +103,15 @@ async def create_admin_chat_account(body: AccountIn):
     if settings.INTERNAL_BRIDGE_SECRET and settings.SETUP_STARTER_HIU > 0:
         # hiu_balances/hiu_transactions live in chatbot_platform regardless of which service
         # issued the org_id (see app/models/hiu.py's own docstring: org_id is a plain string,
-        # not an FK, precisely so admin_chat-issued orgs like this one can be credited too).
+        # not an FK, precisely so admin_chat-issued orgs like this one can be put on a plan
+        # too). A resetting daily allowance, not a one-time credit — see set_daily_allowance()
+        # and HiuBalance.daily_allowance's docstring for why free and paid billing are
+        # mutually exclusive rather than stacked.
         async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
             await client.post(
-                f"{settings.CHATBOT_PLATFORM_BASE_URL}/internal/hiu/credit",
+                f"{settings.CHATBOT_PLATFORM_BASE_URL}/internal/hiu/daily-allowance",
                 headers={"X-Internal-Secret": settings.INTERNAL_BRIDGE_SECRET},
-                json={"org_id": data["org_id"], "amount": settings.SETUP_STARTER_HIU, "reason": "self_service_starter_credit"},
+                json={"org_id": data["org_id"], "amount": settings.SETUP_STARTER_HIU},
             )
 
     return AccountOut(
@@ -140,9 +156,9 @@ async def create_chatbot_platform_account(body: AccountIn):
     if settings.INTERNAL_BRIDGE_SECRET and settings.SETUP_STARTER_HIU > 0:
         async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
             await client.post(
-                f"{settings.CHATBOT_PLATFORM_BASE_URL}/internal/hiu/credit",
+                f"{settings.CHATBOT_PLATFORM_BASE_URL}/internal/hiu/daily-allowance",
                 headers={"X-Internal-Secret": settings.INTERNAL_BRIDGE_SECRET},
-                json={"org_id": org["id"], "amount": settings.SETUP_STARTER_HIU, "reason": "self_service_starter_credit"},
+                json={"org_id": org["id"], "amount": settings.SETUP_STARTER_HIU},
             )
 
     agency_password = _random_password()

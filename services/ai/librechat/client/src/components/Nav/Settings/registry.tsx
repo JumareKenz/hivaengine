@@ -36,6 +36,8 @@ import { showThinkingAtom } from '~/store/showThinking';
 import CreateAssistant from '../SettingsTabs/Hiva/CreateAssistant';
 import HivaConnect from '../SettingsTabs/Hiva/Connect';
 import HivaBilling from '../SettingsTabs/Hiva/Billing';
+import Usage from '../SettingsTabs/Hiva/Usage';
+import ToolsPanel from '../SettingsTabs/Tools/ToolsPanel';
 import ProviderKeys from '../SettingsTabs/ProviderKeys';
 import Avatar from '../SettingsTabs/Account/Avatar';
 import About from '../SettingsTabs/About/About';
@@ -563,6 +565,14 @@ export const registry: SettingEntry[] = [
   },
   // Account · HIU Balance & Billing
   {
+    id: 'hivaUsage',
+    tab: ACCOUNT,
+    section: 'hivaBilling',
+    labelKey: 'com_hiva_usage_label',
+    keywords: ['usage', 'quota', 'daily', 'hiu'],
+    Component: Usage,
+  },
+  {
     id: 'hivaBilling',
     tab: ACCOUNT,
     section: 'hivaBilling',
@@ -578,6 +588,15 @@ export const registry: SettingEntry[] = [
     labelKey: 'com_hiva_assistant_create_label',
     keywords: ['assistant', 'chatbot', 'beneficiary', 'staff'],
     Component: CreateAssistant,
+  },
+  // Account · Tools
+  {
+    id: 'tools',
+    tab: ACCOUNT,
+    section: 'tools',
+    labelKey: 'com_hiva_tools_label',
+    keywords: ['agents', 'files', 'memories', 'bookmarks', 'prompts', 'skills', 'parameters', 'mcp'],
+    Component: ToolsPanel,
   },
   // Account · Danger zone
   {

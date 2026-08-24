@@ -35,6 +35,19 @@ class HiuInsufficientBalance(Exception):
         )
 
 
+class HiuDailyAllowanceExhausted(Exception):
+    """Distinct from HiuInsufficientBalance: a free-plan org used up today's quota, not a real
+    balance shortfall — the fix is waiting for the daily reset, not buying a pack."""
+
+    def __init__(self, org_id: str, scope: str, resets_at: str):
+        self.org_id = org_id
+        self.scope = scope
+        self.resets_at = resets_at
+        super().__init__(
+            f"Org {org_id} has used its daily HIU allowance for '{scope}' — resets {resets_at}"
+        )
+
+
 class HiuClient:
     def __init__(self, base_url: str, service_key: str, *, timeout: float = 3.0):
         self._base_url = base_url.rstrip("/")
@@ -74,10 +87,13 @@ class HiuClient:
                 )
             if resp.status_code == 402:
                 body = resp.json()
-                raise HiuInsufficientBalance(org_id, scope, body.get("balance", 0))
+                detail = body.get("detail", body)
+                if detail.get("code") == "daily_allowance_exhausted":
+                    raise HiuDailyAllowanceExhausted(org_id, scope, detail.get("resets_at", ""))
+                raise HiuInsufficientBalance(org_id, scope, detail.get("balance", 0))
             resp.raise_for_status()
             return resp.json()["balance"]
-        except HiuInsufficientBalance:
+        except (HiuInsufficientBalance, HiuDailyAllowanceExhausted):
             raise
         except Exception as exc:
             logger.warning(
